@@ -17,6 +17,8 @@ const AGENT_EVENT_NAME: &str = "agent_event";
 const SYSTEM_PROMPT: &str = include_str!("agent_assets/SYSTEM.md");
 const DUCKLE_SKILL: &str = include_str!("agent_assets/skills/duckle-etl/SKILL.md");
 const DUCKLE_BRIDGE_EXTENSION: &str = include_str!("agent_assets/duckle-bridge.ts");
+const PROCESS_TITLE_PRELOAD: &str = include_str!("agent_assets/process-title.cjs");
+const PROCESS_TITLE_FILE: &str = "process-title.cjs";
 /// Subagent definitions for the bridge's `duckle_subagent` tool, by file name.
 const SUBAGENT_DEFINITIONS: &[(&str, &str)] = &[
     (
@@ -99,7 +101,14 @@ impl AgentBackend for PiBackend {
             .env("PI_CODING_AGENT_DIR", &config.agent_dir)
             .env("DUCKLE_AGENT_WORKSPACE", &config.workspace)
             .env("PI_OFFLINE", "1")
-            .env("PI_TELEMETRY", "0");
+            .env("PI_TELEMETRY", "0")
+            .env(
+                "NODE_OPTIONS",
+                node_options_with_preload(
+                    std::env::var("NODE_OPTIONS").ok().as_deref(),
+                    &config.agent_dir.join(PROCESS_TITLE_FILE),
+                ),
+            );
         if let Some(parent) = config.node_bin.parent() {
             let path_var = std::env::var_os("PATH").unwrap_or_default();
             let joined = std::env::join_paths(
@@ -402,7 +411,21 @@ fn write_pi_config(config: &AgentConfig) -> Result<(), String> {
     write_duckle_skill(config)?;
     write_duckle_bridge(&config.agent_dir)?;
     write_subagent_definitions(&config.agent_dir)?;
+    std::fs::write(config.agent_dir.join(PROCESS_TITLE_FILE), PROCESS_TITLE_PRELOAD).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// `NODE_OPTIONS` with `--require <preload>` added, so Pi and the subagents it
+/// spawns (which inherit the environment) show as "Otter ETL Agent" instead of
+/// "pi". Node unquotes the value itself: backslashes and quotes are escaped so
+/// Windows paths and paths with spaces survive.
+fn node_options_with_preload(existing: Option<&str>, preload: &Path) -> String {
+    let quoted = preload.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+    let require = format!("--require \"{quoted}\"");
+    match existing.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(other) => format!("{other} {require}"),
+        None => require,
+    }
 }
 
 fn write_models_config(config: &AgentConfig) -> Result<(), String> {
@@ -1341,6 +1364,17 @@ mod tests {
         assert!(agent_dir.join("extensions/duckle-bridge/index.ts").exists());
         assert!(agent_dir.join("agents/pipeline-checker.md").exists());
         assert!(agent_dir.join("skills/duckle-etl/SKILL.md").exists());
+        assert!(agent_dir.join(PROCESS_TITLE_FILE).exists());
+    }
+
+    #[test]
+    fn node_options_keep_existing_flags_and_quote_the_preload() {
+        let unix = node_options_with_preload(None, Path::new("/a b/process-title.cjs"));
+        assert_eq!(unix, r#"--require "/a b/process-title.cjs""#);
+        let kept = node_options_with_preload(Some(" --max-old-space-size=4096 "), Path::new("/p.cjs"));
+        assert_eq!(kept, r#"--max-old-space-size=4096 --require "/p.cjs""#);
+        let windows = node_options_with_preload(Some(""), Path::new(r#"C:\Users\x"y\p.cjs"#));
+        assert_eq!(windows, r#"--require "C:\\Users\\x\"y\\p.cjs""#);
     }
 }
 
