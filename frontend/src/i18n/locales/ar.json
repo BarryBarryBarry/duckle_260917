@@ -16,13 +16,16 @@
   "sidebar": {
     "ariaLabel": "الشريط الجانبي",
     "project": "مشروع",
-    "components": "مكونات"
+    "components": "مكونات",
+    "importJob": "Talend",
+    "importJobTitle": "استيراد مهمة Talend بصيغة .item"
   },
   "editorTabs": {
     "ariaLabel": "مشاهدات المحرر",
     "canvas": "نظام Canvas",
     "plan": "خطة",
-    "run": "اجري"
+    "run": "تشغيل",
+    "history": "السجل"
   },
   "header": {
     "unsavedChanges": "لم يتم حفظ التغييرات ",
@@ -46,7 +49,14 @@
     "exportJson": "تصدير باسم .etl.json",
     "exportJsonDesc": "قم بتنزيل العقد + الحواف كجسون محمول",
     "importJson": "استيراد .etl.json...",
-    "importJsonDesc": "فتح JSON محمول كخط أنابيب جديد"
+    "importJsonDesc": "فتح JSON محمول كخط أنابيب جديد",
+    "live": "مباشر",
+    "liveTooltip": "معاينة مباشرة: التشغيل حتى عقدة عند تحديدها أو تحريرها",
+    "liveOnTooltip": "المعاينة المباشرة مفعّلة - تحديد عقدة أو تحريرها يشغّل خط الأنابيب حتى تلك العقدة",
+    "generateDocs": "إنشاء التوثيق",
+    "generateDocsDesc": "صفحة HTML تتضمن كل خطوة وإعداد وعمود",
+    "importJob": "استيراد مهمة Talend...",
+    "importJobDesc": "تحويل مهمة Talend بصيغة .item إلى خط أنابيب"
   },
   "palette": {
     "sources": "المصادر",
@@ -157,7 +167,7 @@
     "collapse": "لوحة الطي",
     "noProblems": "!",
     "noProblemsDesc": "الخصائص المطلوبة، والحواف المتدلية، والدورات، وأخطاء التنفيذ تظهر هنا. يتم تشغيل التحقق من الصحة مباشرة أثناء تعديلك لخط الأنابيب.",
-    "running": "الركض",
+    "running": "جارٍ التشغيل...",
     "runningDesc": "تنفيذ خط الأنابيب من خلال محرك DuckDB.",
     "noRunYet": "لا يوجد مخرجات تشغيل حتى الآن",
     "noRunYetDesc": "اضغط على F5 أو انقر فوق تشغيل لتنفيذ خط الأنابيب. تتدفق السجلات وعدد الصفوف لكل عقدة وتوقيتات التنفيذ هنا.",
@@ -170,10 +180,11 @@
     "ready": "جاهز",
     "consoleDesc": "سجل التنفيذ. قم بتشغيل خط أنابيب وستظهر حالة كل مرحلة وعدد الصفوف والتوقيت - بالإضافة إلى أي أخطاء - هنا.",
     "pipelineFinished": "تم الانتهاء من خط الأنابيب",
-    "pipelineLabel": "الإمداد"
+    "pipelineLabel": "خط الأنابيب",
+    "dismissError": "إغلاق الخطأ"
   },
   "status": {
-    "pipelineLabel": "الإمداد",
+    "pipelineLabel": "خط الأنابيب:",
     "untitled": "غير معنون- 1",
     "error": "عطل",
     "errors": "أخطاء",
@@ -197,11 +208,14 @@
     "custom": "المخصص",
     "needsConfig": "الحقول المطلوبة مفقودة - افتح علامة التبويب الأساسية لتكوينها",
     "disabled": "معطّل",
-    "running": "الركض",
+    "running": "قيد التشغيل",
     "failed": "فشل",
     "ok": "مؤكد",
     "colsSingular": "مضيق بين قمتين",
-    "colsPlural": "اعمدة"
+    "colsPlural": "اعمدة",
+    "rowsSingular": "صف",
+    "rowsPlural": "صفوف",
+    "rowsIn": "{{rows}} {{unit}} في {{ms}} ms"
   },
   "common": {
     "save": "[ترجمة المصطلح: Save]",
@@ -214,5 +228,29 @@
     "loading": "جاري التحميل...",
     "error": "خطأ",
     "success": "ناجحة"
+  },
+  "import": {
+    "reportTitle": "تم استيراد المهمة",
+    "reportCounts": "تم تحويل {{translated}} من أصل {{total}} مكوّنًا",
+    "reportNotReady": "خط الأنابيب هذا ليس جاهزًا للتشغيل بعد. راجع القائمة أدناه أولًا.",
+    "reportClean": "تم تحويل كل المكوّنات ولم يبقَ شيء دون حل.",
+    "reportNeedsAttention": "يحتاج إلى مراجعة ({{n}})",
+    "reportComponentsSeen": "المكوّنات في ملف المهمة",
+    "failed": "لم يُستورد أي شيء"
+  },
+  "launcher": {
+    "title": "الرئيسية",
+    "goHome": "الرئيسية",
+    "subtitle": "اختر ما تريد القيام به",
+    "subtitleWs": "مساحة العمل: {{name}}",
+    "planned": "مخطط له",
+    "showOnStartup": "عرض هذا عند فتح Duckle",
+    "readyCount": "{{n}} متاح الآن",
+    "groupCount": "{{ready}} من {{total}} جاهز",
+    "group": {
+      "build": "البناء",
+      "operate": "التشغيل",
+      "govern": "الحوكمة"
+    }
   }
 }

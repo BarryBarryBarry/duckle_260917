@@ -14,7 +14,8 @@ import RunView from './RunView';
 import RunHistoryView from './RunHistoryView';
 import TestsView from './TestsView';
 import type { EngineId } from './EngineSelector';
-import type { DuckleNodeData } from '../pipeline-types';
+import type { DuckleNodeData, NoteData } from '../pipeline-types';
+import type { PipelineGroup } from '../canvas/groups';
 import type { ComponentDef } from './palette-data';
 import type { ConnectionType } from '../canvas/connection-types';
 import type { LayoutDirection } from '../canvas/layout';
@@ -34,6 +35,8 @@ type Props = {
     nodes: Node<DuckleNodeData>[];
     /** Nodes with ${...} placeholders resolved, for the Plan preview (#105). */
     planNodes: Node<DuckleNodeData>[];
+    notes: Node<NoteData>[];
+    groups: PipelineGroup[];
     edges: Edge[];
     runResult: RunResult | null;
     isRunning: boolean;
@@ -41,16 +44,20 @@ type Props = {
     workspacePath: string | null;
     pipelineId: string | null;
     onNodesChange: (changes: NodeChange[]) => void;
+    onNotesChange: (changes: NodeChange[]) => void;
+    onGroupsChange: (update: (groups: PipelineGroup[]) => PipelineGroup[]) => void;
     onEdgesChange: (changes: EdgeChange[]) => void;
     onConnectWithType: (connection: Connection, type: ConnectionType) => void;
     onSelectionChange: (params: OnSelectionChangeParams) => void;
     onDropComponent: (component: ComponentDef, position: DropPosition) => void;
     onSetActiveContext?: (id: string) => void;
+    onSaveAsSubflow?: (nodeIds: string[]) => void;
     onNodeAction: (action: NodeAction, nodeId: string) => void;
     onPaneAction: (action: PaneAction) => void;
     onEdgeChangeType: (edgeId: string, newType: ConnectionType) => void;
     onEdgeDelete: (edgeId: string) => void;
     onEdgeEdit: (edgeId: string) => void;
+    onEdgeBreakpoint: (edgeId: string, remove?: boolean) => void;
     nodeAutodetectAvailable: (nodeId: string) => boolean;
     /** Bumped after an auto-layout so the canvas fits the new arrangement. */
     fitRequest?: number;
@@ -65,20 +72,26 @@ export default function EditorTabs({
     runResult,
     isRunning,
     planNodes,
+    notes,
+    groups,
     nodeLabels,
     workspacePath,
     pipelineId,
     onNodesChange,
+    onNotesChange,
+    onGroupsChange,
     onEdgesChange,
     onConnectWithType,
     onSelectionChange,
     onDropComponent,
     onSetActiveContext,
+    onSaveAsSubflow,
     onNodeAction,
     onPaneAction,
     onEdgeChangeType,
     onEdgeDelete,
     onEdgeEdit,
+    onEdgeBreakpoint,
     nodeAutodetectAvailable,
     fitRequest,
     layoutDirection,
@@ -132,19 +145,25 @@ export default function EditorTabs({
                 <div className={'tab-panel' + (active === 'canvas' ? ' tab-panel-active' : '')}>
                     <Canvas
                         nodes={nodes}
+                        notes={notes}
+                        groups={groups}
+                        onGroupsChange={onGroupsChange}
                         edges={edges}
                         pipelineId={pipelineId}
                         onNodesChange={onNodesChange}
+                        onNotesChange={onNotesChange}
                         onEdgesChange={onEdgesChange}
                         onConnectWithType={onConnectWithType}
                         onSelectionChange={onSelectionChange}
                         onDropComponent={onDropComponent}
                         onSetActiveContext={onSetActiveContext}
+                        onSaveAsSubflow={onSaveAsSubflow}
                         onNodeAction={onNodeAction}
                         onPaneAction={onPaneAction}
                         onEdgeChangeType={onEdgeChangeType}
                         onEdgeDelete={onEdgeDelete}
                         onEdgeEdit={onEdgeEdit}
+                        onEdgeBreakpoint={onEdgeBreakpoint}
                         nodeAutodetectAvailable={nodeAutodetectAvailable}
                         fitRequest={fitRequest}
                         layoutDirection={layoutDirection}

@@ -1,7 +1,7 @@
 //! Backfill support: inspect, set, and clear the persisted state that a node
 //! advances only on a fully successful run.
 //!
-//! State lives at `<workspace>/state/<pipeline>/<node_id>.json`, and SIX
+//! State lives at `<workspace>/state/<pipeline>/<node_id>.json`, and NINE
 //! different node kinds write there, each with its own shape:
 //!
 //! | kind          | written by             | shape                                    |
@@ -9,9 +9,14 @@
 //! | `incremental` | `xf.incremental`       | `{ value, type }`                        |
 //! | `snapshot`    | `src.ducklake.changes` | `{ snapshot_id }`                        |
 //! | `kafka`       | `src.kafka`            | `{ topic, partition, next_offset }`      |
+//! |               | (every partition)      | `{ topic, partitions }`                  |
+//! | `pulsar`      | `src.pulsar`           | `{ topic, message_id }`                  |
 //! | `spool`       | `src.spool`            | `{ path, next_offset }`                  |
 //! | `tumble`      | `xf.tumble`            | `{ buffer, watermark, emitted_through }` |
 //! | `pg_lsn`      | `src.postgres.cdc`     | `{ slot, lsn }`                          |
+//! | `mssql_lsn`   | `src.sqlserver.cdc`    | `{ lsn, captureInstance }`               |
+//! | `mongo_token` | `src.mongodb.cdc`      | `{ resumeToken, collection }`            |
+//! | `mysql_binlog`| `src.mysql.cdc`        | `{ file, pos }`                          |
 //!
 //! Editing this lets an operator replay from an earlier point ("backfill from
 //! date X", "re-read from snapshot N") or clear it to force a full reload,
@@ -54,14 +59,28 @@ pub struct WatermarkEntry {
 pub fn kind_of(v: &Value) -> &'static str {
     if v.get("buffer").is_some() && v.get("watermark").is_some() {
         "tumble"
-    } else if v.get("next_offset").is_some() && v.get("topic").is_some() {
+    } else if v.get("topic").is_some() && (v.get("next_offset").is_some() || v.get("partitions").is_some()) {
         "kafka"
+    } else if v.get("topic").is_some() && v.get("message_id").is_some() {
+        "pulsar"
     } else if v.get("next_offset").is_some() {
         "spool"
     } else if v.get("lsn").is_some() && v.get("slot").is_some() {
         // Listed, never hand-editable: PostgreSQL will not move a slot back,
         // and moving one forward by hand skips changes nobody received.
         "pg_lsn"
+    } else if v.get("lsn").is_some() && v.get("captureInstance").is_some() {
+        // Listed, never hand-editable: an LSN set by hand skips or repeats
+        // changes, and one older than CDC keeps fails the next run.
+        "mssql_lsn"
+    } else if v.get("resumeToken").is_some() {
+        // Listed, never hand-editable: a resume token is the server's own
+        // opaque position, with nothing a person could write in its place.
+        "mongo_token"
+    } else if v.get("file").is_some() && v.get("pos").is_some() {
+        // Listed, never hand-editable: a position set by hand can land inside
+        // an event, and one in a purged file fails the next run.
+        "mysql_binlog"
     } else if v.get("snapshot_id").is_some() {
         "snapshot"
     } else if v.get("value").is_some() {
@@ -123,15 +142,29 @@ pub fn list(workspace: &Path, pipeline: &str) -> Vec<WatermarkEntry> {
         let value = match kind {
             "snapshot" => as_str(v.get("snapshot_id")),
             "incremental" => as_str(v.get("value")),
+            // A node reading every partition: each one's point, in turn.
+            "kafka" if v.get("partitions").is_some() => {
+                let points = v.get("partitions").and_then(Value::as_object);
+                let each: Vec<String> = points
+                    .into_iter()
+                    .flatten()
+                    .map(|(p, o)| format!("[{}] @ {}", p, as_str(Some(o))))
+                    .collect();
+                format!("{}{}", as_str(v.get("topic")), each.join(", "))
+            }
             "kafka" => format!(
                 "{}[{}] @ {}",
                 as_str(v.get("topic")),
                 as_str(v.get("partition")),
                 as_str(v.get("next_offset"))
             ),
+            "pulsar" => format!("{} after {}", as_str(v.get("topic")), as_str(v.get("message_id"))),
             "spool" => format!("byte {}", as_str(v.get("next_offset"))),
             "tumble" => format!("watermark {}", as_str(v.get("watermark"))),
             "pg_lsn" => format!("slot {} @ {}", as_str(v.get("slot")), as_str(v.get("lsn"))),
+            "mssql_lsn" => format!("{} @ {}", as_str(v.get("captureInstance")), as_str(v.get("lsn"))),
+            "mongo_token" => format!("{} after {}", as_str(v.get("collection")), as_str(v.pointer("/resumeToken/_data"))),
+            "mysql_binlog" => format!("{}:{}", as_str(v.get("file")), as_str(v.get("pos"))),
             _ => text.trim().chars().take(120).collect(),
         };
         out.push(WatermarkEntry {
@@ -371,10 +404,12 @@ pub fn clear(workspace: &Path, pipeline: &str, node_id: &str) -> std::io::Result
         let _ = std::fs::remove_dir_all(&buffers);
     }
     match std::fs::remove_file(&path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
+    drop_unrecorded(&path);
+    Ok(())
 }
 
 fn write_state(
@@ -389,7 +424,17 @@ fn write_state(
     }
     let text = serde_json::to_string_pretty(value)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    std::fs::write(&path, text)
+    std::fs::write(&path, text)?;
+    drop_unrecorded(&path);
+    Ok(())
+}
+
+/// A position a run kept because it could not record it (#406) waits for the
+/// next run to put it in place. Setting or clearing the position decides where
+/// the node resumes, so the kept one goes - only once that change has landed,
+/// so a set that failed leaves it waiting.
+fn drop_unrecorded(path: &Path) {
+    let _ = std::fs::remove_file(crate::unrecorded_path(path));
 }
 
 /// Filesystem-safe single path segment - keep alphanumerics, space, dash,
@@ -448,6 +493,34 @@ mod tests {
         let p = state_path(ws.path(), "My Pipe", "node/1");
         // pipeline + node sanitized; under <ws>/state/.
         assert!(p.ends_with("state/My Pipe/node_1.json") || p.ends_with("state\\My Pipe\\node_1.json"));
+    }
+
+    /// #406: a position a run kept because it could not record it would be put
+    /// in place by the next run, on top of what the operator just chose. Setting
+    /// or clearing the position drops it, and listing does not mistake it for a
+    /// node.
+    #[test]
+    fn setting_or_clearing_a_position_drops_one_a_failed_run_kept() {
+        let ws = tempfile::tempdir().unwrap();
+        let kept = crate::unrecorded_path(&state_path(ws.path(), "orders", "inc1"));
+        let keep = || {
+            std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+            std::fs::write(&kept, r#"{"prior":null,"value":{"value":"5","type":"BIGINT"}}"#).unwrap();
+        };
+
+        keep();
+        assert!(list(ws.path(), "orders").is_empty(), "the kept file is not a node");
+        set_incremental(ws.path(), "orders", "inc1", "1", Some("BIGINT")).unwrap();
+        assert!(!kept.exists(), "a set must drop the kept position");
+
+        set_snapshot(ws.path(), "orders", "cdc1", 7).unwrap();
+        keep();
+        clear(ws.path(), "orders", "inc1").unwrap();
+        assert!(!kept.exists(), "a clear must drop the kept position");
+
+        keep();
+        clear(ws.path(), "orders", "inc1").unwrap();
+        assert!(!kept.exists(), "even when there was no position left to clear");
     }
 }
 
@@ -575,6 +648,9 @@ mod shape_tests {
         write(d.path(), "p", "kaf", r#"{"topic":"orders","partition":0,"next_offset":991}"#);
         write(d.path(), "p", "spl", r#"{"path":"/spool/a.ndjson","next_offset":4096}"#);
         write(d.path(), "p", "pgc", r#"{"slot":"duckle_orders","lsn":"0/15260B8"}"#);
+        write(d.path(), "p", "mss", r#"{"lsn":"0x0000002A000001A80003","captureInstance":"dbo_orders"}"#);
+        write(d.path(), "p", "mgo", r#"{"resumeToken":{"_data":"8263A1B2"},"collection":"shop.orders"}"#);
+        write(d.path(), "p", "mys", r#"{"file":"binlog.000003","pos":1234}"#);
         write(
             d.path(),
             "p",
@@ -593,6 +669,9 @@ mod shape_tests {
                 ("cdc", "snapshot"),
                 ("inc", "incremental"),
                 ("kaf", "kafka"),
+                ("mgo", "mongo_token"),
+                ("mss", "mssql_lsn"),
+                ("mys", "mysql_binlog"),
                 ("pgc", "pg_lsn"),
                 ("spl", "spool"),
                 ("tum", "tumble"),
@@ -607,6 +686,12 @@ mod shape_tests {
         assert!(kaf.value.contains("orders") && kaf.value.contains("991"), "{}", kaf.value);
         let pgc = got.iter().find(|e| e.node_id == "pgc").unwrap();
         assert!(pgc.value.contains("duckle_orders") && pgc.value.contains("0/15260B8"), "{}", pgc.value);
+        let mgo = got.iter().find(|e| e.node_id == "mgo").unwrap();
+        assert!(mgo.value.contains("shop.orders") && mgo.value.contains("8263A1B2"), "{}", mgo.value);
+        let mys = got.iter().find(|e| e.node_id == "mys").unwrap();
+        assert_eq!(mys.value, "binlog.000003:1234");
+        let mss = got.iter().find(|e| e.node_id == "mss").unwrap();
+        assert!(mss.value.contains("dbo_orders") && mss.value.contains("0x0000002A000001A80003"), "{}", mss.value);
     }
 
     /// THE data-loss guard. `{value,type}` written over a tumbling window's
@@ -638,6 +723,31 @@ mod shape_tests {
         write(d.path(), "p", "kaf", r#"{"topic":"orders","partition":0,"next_offset":991}"#);
         assert!(set_incremental(d.path(), "p", "kaf", "5", None).is_err());
         assert!(set_snapshot(d.path(), "p", "kaf", 5).is_err());
+    }
+
+    /// A node reading every partition keeps a point per partition. That is Kafka
+    /// state as much as the one-partition shape: listed as it, showing each
+    /// partition's point, and never hand-set.
+    #[test]
+    fn a_resume_point_for_every_partition_is_kafka_state() {
+        let d = ws();
+        write(d.path(), "p", "kaf", r#"{"topic":"orders","partitions":{"0":991,"1":17}}"#);
+        let got = list(d.path(), "p");
+        assert_eq!((got[0].kind.as_str(), got[0].editable), ("kafka", false));
+        assert_eq!(got[0].value, "orders[0] @ 991, [1] @ 17");
+        assert!(set_incremental(d.path(), "p", "kaf", "5", None).is_err());
+    }
+
+    /// A Pulsar read keeps the message it starts after next run: listed as such,
+    /// and never hand-set, since no value typed in means a place in the topic.
+    #[test]
+    fn a_pulsar_resume_point_is_listed_and_never_hand_set() {
+        let d = ws();
+        write(d.path(), "p", "pul", r#"{"topic":"persistent/public/default/orders","message_id":"CAsQAjAA"}"#);
+        let got = list(d.path(), "p");
+        assert_eq!((got[0].kind.as_str(), got[0].editable), ("pulsar", false));
+        assert_eq!(got[0].value, "persistent/public/default/orders after CAsQAjAA");
+        assert!(set_incremental(d.path(), "p", "pul", "5", None).is_err());
     }
 
     /// Same kind is a normal edit, and a node with no state yet takes any -

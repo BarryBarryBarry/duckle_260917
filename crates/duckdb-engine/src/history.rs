@@ -577,6 +577,8 @@ mod incomplete_record_tests {
             duration_ms: 1,
             nodes: Default::default(),
             preview: Vec::new(),
+            link_previews: Vec::new(),
+            stopped_at: None,
             error: None,
             category: None,
             unchanged: false,
@@ -850,6 +852,8 @@ mod tests {
             duration_ms: 150,
             nodes,
             preview: Vec::new(),
+            link_previews: Vec::new(),
+            stopped_at: None,
             error: None,
             category: None,
             unchanged: false,
@@ -1105,6 +1109,8 @@ mod run_metrics_fields_tests {
             incomplete_reason: None,
             artifacts: Vec::new(),
             artifacts_truncated: false,
+            link_previews: Vec::new(),
+            stopped_at: None,
         }
     }
 

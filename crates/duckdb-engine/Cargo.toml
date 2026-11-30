@@ -27,6 +27,9 @@ duckle-secrets = { workspace = true }
 # raw gzip bytes and JSON parsing dies with "expected value at line 1 column 1"
 # on any result that splits into >1 partition (GitHub #24).
 ureq = { version = "2.10", default-features = false, features = ["tls", "json", "gzip"] }
+# Resolves a redirect's Location against the URL that was asked (#398), the
+# same crate ureq resolves it with.
+url = "2"
 # TLS trust roots for the HTTP clients above. We build one rustls config
 # that unions the bundled Mozilla roots (webpki-roots, the prior default)
 # with the OS native store (rustls-native-certs) so connections succeed
@@ -37,6 +40,11 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 webpki-roots = "1.0"
 rustls-native-certs = "0.8"
 rustls-pemfile = "2"
+# src.ldap: LDAP and Active Directory. Its rustls feature takes Duckle's own
+# client config (set_config), so it trusts what every other connector trusts.
+ldap3 = { version = "0.12.1", default-features = false, features = ["sync", "tls-rustls-ring"] }
+# src.mysql.cdc: the binlog, read the way a replica reads it, over rustls on ring.
+mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust", "binlog", "rustls-tls", "ring", "tls12"] }
 # Snowflake JWT RS256 auth path. Reads a PEM-encoded private key,
 # derives the public-key fingerprint, and signs the standard
 # Snowflake claims (iss / sub / iat / exp). PAT bearer auth is also
@@ -118,6 +126,10 @@ rskafka = { version = "0.6", features = ["transport-tls"] }
 # Kafka topics that publish Avro-encoded payloads, and reads the
 # .avro / .ocf files that exporters drop on object storage.
 apache-avro = "0.22"
+# Apache ORC reader/writer for src.orc and snk.orc. Pure Rust, on the same
+# arrow major as the engine, so batches go straight to and from Parquet.
+# Without default features: the async reader is not used.
+orc-rust = { version = "0.9", default-features = false }
 # NATS / JetStream. Pure-Rust client by the NATS team.
 async-nats = "0.50"
 # XML reader/writer. Used by src.xml (walks a row path, emits each
@@ -167,7 +179,7 @@ suppaftp = { version = "12", default-features = false, features = ["rustls-ring"
 # async; run_sftp_source wraps it in block_on like the mongo / tiberius
 # sources to stay synchronous. Host-key/fingerprint is enforced in russh's
 # check_server_key callback.
-russh = { version = "0.64", default-features = false, features = ["ring", "flate2", "rsa"] }
+russh = { version = "0.65.1", default-features = false, features = ["ring", "flate2", "rsa"] }
 russh-sftp = "2.3"
 # System clipboard reader (src.clipboard). Text-only - image-data is
 # off because we never round-trip images through pipelines. arboard
@@ -236,8 +248,16 @@ parquet = { workspace = true }
 # unifies with the workspace arrow pins; do_get RecordBatches stream to a Parquet
 # temp file + materialize via DuckDB read_parquet, like the ADBC source.
 arrow-flight = "59"
+# src.arrow / snk.arrow: Arrow IPC files (Feather v2) and streams. Already in the
+# lock through arrow-flight, its lz4 and zstd codecs with it.
+arrow-ipc = { version = "59", features = ["lz4", "zstd"] }
 tonic = { version = "0.14", features = ["transport", "tls-ring", "tls-native-roots"] }
 prost = "0.14"
+# src.grpc: the reflection protocol's client (no server side), and messages
+# built from the descriptors a server reflects, to and from JSON. Both ship
+# their generated code, so neither needs protoc.
+tonic-reflection = { version = "0.14", default-features = false }
+prost-reflect = { version = "0.16", features = ["serde"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 
 # Linux-only: on top of the base odbc-sys above, request its `static` /
@@ -275,6 +295,9 @@ required-features = ["oracle"]
 
 [dev-dependencies]
 tempfile = "3.10"
+# A real gRPC server for the src.grpc tests: the health service, reflected.
+tonic-health = "0.14"
+tonic-reflection = "0.14"
 # Re-imported as dev-deps so the integration tests can BUILD the archives they
 # then read back through xf.archive.extract. Same versions as the lib deps.
 zip = { version = "9", default-features = false, features = ["deflate"] }

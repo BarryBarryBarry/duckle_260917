@@ -654,7 +654,7 @@ mod plan_arms {
 /// available.
 #[test]
 fn every_available_component_is_one_the_engine_dispatches() {
-    const ENGINE_SOURCES: [&str; 10] = [
+    const ENGINE_SOURCES: [&str; 11] = [
         "crates/duckdb-engine/src/plan/builders.rs",
         "crates/duckdb-engine/src/plan/mod.rs",
         "crates/duckdb-engine/src/plan/graph.rs",
@@ -665,9 +665,11 @@ fn every_available_component_is_one_the_engine_dispatches() {
         "crates/duckdb-engine/src/capabilities.rs",
         "crates/duckdb-engine/src/format.rs",
         "crates/duckdb-engine/src/props.rs",
+        "crates/duckdb-engine/src/subflow.rs",
     ];
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
-    let id_lit = regex::Regex::new(r#""((?:src|snk|xf|ctl|code|qa)\.[a-z0-9_.]+)""#).unwrap();
+    // A hyphen too: src.excel-online is an id the engine names.
+    let id_lit = regex::Regex::new(r#""((?:src|snk|xf|ctl|code|qa)\.[a-z0-9_.-]+)""#).unwrap();
     let mut named: BTreeSet<String> = BTreeSet::new();
     for rel in ENGINE_SOURCES {
         let Ok(src) = std::fs::read_to_string(root.join(rel)) else { continue };
@@ -1012,9 +1014,22 @@ fn every_field_the_form_calls_a_secret_is_one_the_redactor_knows() {
         marked.len()
     );
 
+    // `uri` is marked on the MongoDB nodes, whose URI carries their login. The same key is a
+    // LanceDB dataset path, so the engine finds that login by value (`url_passwords`) rather
+    // than by key. The exception has to be earned: a password written into one is refused.
+    const BY_VALUE: &[&str] = &["uri"];
+    for key in BY_VALUE {
+        let mut props = serde_json::Map::new();
+        props.insert(key.to_string(), serde_json::json!("mongodb://app:s3cret@db:27017/shop"));
+        let doc = serde_json::json!({ "nodes": [{ "id": "n", "data": { "label": "n", "properties": props } }] });
+        assert!(
+            !duckle_duckdb_engine::literal_secrets(&doc).is_empty(),
+            "{key} is excused from the key rule, but a password written into it is not caught by value"
+        );
+    }
     let unprotected: Vec<&String> = marked
         .iter()
-        .filter(|k| !duckle_duckdb_engine::is_secret_prop_key(k))
+        .filter(|k| !duckle_duckdb_engine::is_secret_prop_key(k) && !BY_VALUE.contains(&k.as_str()))
         .collect();
     assert!(
         unprotected.is_empty(),
@@ -1022,4 +1037,55 @@ fn every_field_the_form_calls_a_secret_is_one_the_redactor_knows() {
          their values are neither scrubbed from run logs nor blocked at packaging: \
          {unprotected:?}"
     );
+}
+
+/// A key-value field either NAMES things in its pairs - headers, driver and storage
+/// options, parameters - so a pair called `Authorization` holds a credential, or pairs
+/// COLUMNS, where a column called `api_key` is data. The engine scans the first kind for
+/// typed-in credentials (NAMED_PAIR_PROPS) and leaves the second alone. A new key-value
+/// field has to take a side: left out of both, a credential typed into it would be
+/// neither refused at deploy nor scrubbed from a log, and nothing would say so.
+#[test]
+fn every_key_value_field_is_scanned_for_credentials_or_pairs_columns() {
+    // key = column, value = column / expression / check.
+    const PAIRS_COLUMNS: &[&str] = &["multipleKeys", "expressions", "columns", "rules", "branches"];
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("duckle-mcp")
+        .join("catalog.json");
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("catalog")).expect("json");
+    let mut key_value: BTreeSet<String> = BTreeSet::new();
+    for c in v["components"].as_array().expect("components") {
+        for section in c["manifest"]["sections"].as_array().into_iter().flatten() {
+            for f in section["fields"].as_array().into_iter().flatten() {
+                if f["kind"] == "key-value" {
+                    key_value.insert(f["key"].as_str().expect("a field key").to_string());
+                }
+            }
+        }
+    }
+    assert!(
+        key_value.len() >= 10,
+        "only {} key-value fields found, so this check has stopped matching",
+        key_value.len()
+    );
+
+    let scanned = duckle_duckdb_engine::NAMED_PAIR_PROPS;
+    let unplaced: Vec<&String> = key_value
+        .iter()
+        .filter(|k| !scanned.contains(&k.as_str()) && !PAIRS_COLUMNS.contains(&k.as_str()))
+        .collect();
+    assert!(
+        unplaced.is_empty(),
+        "these key-value fields are neither scanned for credentials (NAMED_PAIR_PROPS in \
+         util.rs) nor listed here as pairing columns: {unplaced:?}"
+    );
+    let stale: Vec<&&str> = scanned
+        .iter()
+        .chain(PAIRS_COLUMNS)
+        .filter(|k| !key_value.contains(**k))
+        .collect();
+    assert!(stale.is_empty(), "no component declares these key-value fields: {stale:?}");
 }

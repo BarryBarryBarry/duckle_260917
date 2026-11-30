@@ -105,13 +105,16 @@
   "sidebar": {
     "ariaLabel": "סרגל צד",
     "project": "פּרוֹיֶקט",
-    "components": "רכיבים"
+    "components": "רכיבים",
+    "importJob": "Talend",
+    "importJobTitle": "ייבוא משימת Talend בפורמט .item"
   },
   "editorTabs": {
     "ariaLabel": "תצוגות עורך",
     "canvas": "בַּד",
     "plan": "לְתַכְנֵן",
-    "run": "לָרוּץ"
+    "run": "הרצה",
+    "history": "היסטוריה"
   },
   "header": {
     "unsavedChanges": "שינויים שלא נשמרו",
@@ -119,7 +122,7 @@
     "newPipeline": "צינור חדש",
     "stop": "לְהַפְסִיק",
     "stopTooltip": "עצירת צינור (F6)",
-    "run": "לָרוּץ",
+    "run": "הפעל",
     "runTooltip": "הפעלת צינור (F5)",
     "save": "לְהַצִיל",
     "saveTooltip": "שמור (Ctrl+S)",
@@ -135,7 +138,14 @@
     "exportJson": "ייצא כ-.etl.json",
     "exportJsonDesc": "הורד צמתים + קצוות כ-JSON נייד",
     "importJson": "ייבוא ​​‎.etl.json...",
-    "importJsonDesc": "פתח JSON נייד כצינור חדש"
+    "importJsonDesc": "פתח JSON נייד כצינור חדש",
+    "live": "חי",
+    "liveTooltip": "תצוגה מקדימה חיה: הרצה עד צומת כשבוחרים או עורכים אותו",
+    "liveOnTooltip": "תצוגה מקדימה חיה פעילה - בחירה או עריכה של צומת מריצה את הצינור עד אליו",
+    "generateDocs": "יצירת תיעוד",
+    "generateDocsDesc": "דף HTML עם כל שלב, הגדרה ועמודה",
+    "importJob": "ייבוא משימת Talend...",
+    "importJobDesc": "המרת משימת Talend בפורמט .item לצינור"
   },
   "properties": {
     "nothingSelected": "שום דבר לא נבחר",
@@ -169,7 +179,7 @@
     "collapse": "כווץ לוח",
     "noProblems": "לא זוהו בעיות",
     "noProblemsDesc": "מאפיינים נדרשים, קצוות משתלשלים, מחזורים ושגיאות ביצוע מופיעים כאן. אימות פועל בזמן שאתה עורך את הצינור.",
-    "running": "רִיצָה...",
+    "running": "פועל...",
     "runningDesc": "ביצוע הצינור דרך מנוע DuckDB.",
     "noRunYet": "עדיין אין פלט הפעלה",
     "noRunYetDesc": "הקש F5 או לחץ על הפעל כדי להפעיל את הצינור. יומנים, ספירת שורות לכל צומת ותזמוני ביצוע זורמים כאן.",
@@ -182,7 +192,8 @@
     "ready": "[מוּכָן]",
     "consoleDesc": "יומן הביצוע. הפעל צינור והסטטוס, ספירת השורות והתזמון של כל שלב - בתוספת שגיאות כלשהן - מופיעים כאן.",
     "pipelineFinished": "צינור הסתיים",
-    "pipelineLabel": "צינור"
+    "pipelineLabel": "צינור",
+    "dismissError": "סגירת השגיאה"
   },
   "status": {
     "pipelineLabel": "צינור:",
@@ -209,10 +220,37 @@
     "custom": "מִנְהָג",
     "needsConfig": "שדות חובה חסרים - פתח את הכרטיסייה Basic כדי להגדיר",
     "disabled": "נָכֶה",
-    "running": "רִיצָה",
+    "running": "פועל",
     "failed": "נִכשָׁל",
     "ok": "בְּסֵדֶר",
     "colsSingular": "קול",
-    "colsPlural": "קולס"
+    "colsPlural": "קולס",
+    "rowsSingular": "שורה",
+    "rowsPlural": "שורות",
+    "rowsIn": "{{rows}} {{unit}} ב-{{ms}} ms"
+  },
+  "import": {
+    "reportTitle": "המשימה יובאה",
+    "reportCounts": "{{translated}} מתוך {{total}} רכיבים הומרו",
+    "reportNotReady": "הצינור הזה עדיין לא מוכן להרצה. עברו קודם על הרשימה שלמטה.",
+    "reportClean": "כל הרכיבים הומרו ולא נותר דבר לא פתור.",
+    "reportNeedsAttention": "דורש תשומת לב ({{n}})",
+    "reportComponentsSeen": "רכיבים בקובץ המשימה",
+    "failed": "לא יובא דבר"
+  },
+  "launcher": {
+    "title": "בית",
+    "goHome": "בית",
+    "subtitle": "בחרו מה ברצונכם לעשות",
+    "subtitleWs": "סביבת עבודה: {{name}}",
+    "planned": "מתוכנן",
+    "showOnStartup": "הצג זאת כש-Duckle נפתח",
+    "readyCount": "{{n}} זמינים כעת",
+    "groupCount": "{{ready}} מתוך {{total}} מוכנים",
+    "group": {
+      "build": "בנייה",
+      "operate": "תפעול",
+      "govern": "ממשל"
+    }
   }
 }

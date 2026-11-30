@@ -8,14 +8,17 @@ import {
     ChevronDown,
     ChevronUp,
     Copy,
+    Map as MapIcon,
     PlayCircle,
     Terminal,
     X,
 } from 'lucide-react';
-import type { RunResult } from '../tauri-bridge';
+import type { NodePreview, RunResult } from '../tauri-bridge';
 import type { ValidationResult } from '../validation';
 import { friendlyError } from '../errors';
 import { consoleLines, consoleText, formatOffset, runPlan, stepTag, type RunPlan } from '../run-timeline';
+import { GeoMap } from '../geo/GeoMap';
+import { geometryColumns } from '../geo/map-view';
 
 type TabId = 'problems' | 'output' | 'console';
 
@@ -33,6 +36,10 @@ export type Props = {
     /** Sends the failed run to the Agent to diagnose. Absent where the Agent
      *  is not available. */
     onAskAgent?: () => void;
+    /** The one link selected on the canvas and the rows it carried in the last run. */
+    link?: { label: string; preview: NodePreview } | null;
+    /** Bumped to bring the Output tab forward, as clicking a link after a run does. */
+    openOutputRequest?: number;
 };
 
 export default function BottomPanel({
@@ -43,6 +50,8 @@ export default function BottomPanel({
     validation,
     openProblemsRequest,
     onAskAgent,
+    link,
+    openOutputRequest,
 }: Props) {
     const { t } = useTranslation();
     const [tab, setTab] = useState<TabId>('problems');
@@ -63,6 +72,13 @@ export default function BottomPanel({
             setCollapsed(false);
         }
     }, [runResult, isRunning]);
+
+    useEffect(() => {
+        if (openOutputRequest && openOutputRequest > 0) {
+            setTab('output');
+            setCollapsed(false);
+        }
+    }, [openOutputRequest]);
 
     // Auto-expand Problems tab when Validate is clicked.
     useEffect(() => {
@@ -171,6 +187,7 @@ export default function BottomPanel({
                             nodeLabels={nodeLabels}
                             terminalNodeIds={terminalNodeIds}
                             onAskAgent={onAskAgent}
+                            link={link}
                         />
                     ) : null}
                     {tab === 'console' ? (
@@ -272,12 +289,14 @@ function OutputTab({
     nodeLabels,
     terminalNodeIds,
     onAskAgent,
+    link,
 }: {
     runResult: RunResult | null;
     isRunning: boolean;
     nodeLabels: Record<string, string>;
     terminalNodeIds: string[];
     onAskAgent?: () => void;
+    link?: { label: string; preview: NodePreview } | null;
 }) {
     const { t } = useTranslation();
     // Let the user dismiss the run-error banner. Reset on every new run
@@ -323,7 +342,11 @@ function OutputTab({
             <div className="bottom-output-summary">
                 <span className={'bottom-status status-' + runResult.status}>
                     {runResult.status === 'ok' ? <CheckCircle2 size={12} /> : <AlertCircle size={12} />}
-                    {runResult.status === 'ok' ? t('bottom.runSucceeded') : t('bottom.runFailed')}
+                    {runResult.status === 'ok'
+                        ? t('bottom.runSucceeded')
+                        : runResult.status === 'stopped'
+                          ? 'Stopped at a breakpoint'
+                          : t('bottom.runFailed')}
                 </span>
                 {onAskAgent && hasFailure(runResult) ? (
                     <AskAgentButton onClick={onAskAgent} />
@@ -385,6 +408,14 @@ function OutputTab({
                     </div>
                 ))}
             </div>
+            {runResult.stopped_at ? (
+                <div className="bottom-output-stopped-banner">
+                    Stopped after <b>{nodeLabels[runResult.stopped_at.source] ?? runResult.stopped_at.source}</b>: on the link to{' '}
+                    <b>{nodeLabels[runResult.stopped_at.target] ?? runResult.stopped_at.target}</b>,{' '}
+                    {runResult.stopped_at.matched.toLocaleString()} row{runResult.stopped_at.matched === 1 ? '' : 's'} match{' '}
+                    <code>{runResult.stopped_at.condition}</code>. Nothing past the link ran.
+                </div>
+            ) : null}
             {runResult.error && !errorDismissed ? (
                 <div className="bottom-output-error-banner">
                     <span className="bottom-output-error-banner-text">
@@ -401,8 +432,20 @@ function OutputTab({
                     </button>
                 </div>
             ) : null}
-            {terminalPreviews.length > 0 ? (
+            {link || runResult.stopped_at || terminalPreviews.length > 0 ? (
                 <div className="bottom-output-previews">
+                    {link ? <PreviewTable preview={link.preview} label={'Link · ' + link.label} /> : null}
+                    {runResult.stopped_at ? (
+                        <PreviewTable
+                            preview={runResult.stopped_at.preview}
+                            label={
+                                'Rows that matched the breakpoint · ' +
+                                (nodeLabels[runResult.stopped_at.source] ?? runResult.stopped_at.source) +
+                                ' → ' +
+                                (nodeLabels[runResult.stopped_at.target] ?? runResult.stopped_at.target)
+                            }
+                        />
+                    ) : null}
                     {terminalPreviews.map(p => (
                         <PreviewTable key={p.node_id} preview={p} label={nodeLabels[p.node_id]} />
                     ))}
@@ -412,19 +455,50 @@ function OutputTab({
     );
 }
 
-function PreviewTable({
-    preview,
-    label,
-}: {
-    preview: { node_id: string; columns: { name: string; type: string }[]; rows: Record<string, unknown>[] };
-    label?: string;
-}) {
+/** Rows a preview table draws; a run-to-here for the map can return many more. */
+const PREVIEW_TABLE_ROWS = 500;
+
+function PreviewTable({ preview, label }: { preview: NodePreview; label?: string }) {
     const { t } = useTranslation();
+    const [showMap, setShowMap] = useState(false);
+    const [selectedRow, setSelectedRow] = useState<number | null>(null);
+    const tbodyRef = useRef<HTMLTableSectionElement>(null);
+    useEffect(() => setSelectedRow(null), [preview]);
+    useEffect(() => {
+        if (selectedRow !== null) tbodyRef.current?.children[selectedRow]?.scrollIntoView({ block: 'nearest' });
+    }, [selectedRow]);
+    const mappable = geometryColumns(preview.columns).length > 0;
+    const sqlTypeOf = (column: string) => {
+        const at = preview.columns.findIndex(c => c.name === column);
+        return at >= 0 ? preview.sql_types?.[at] : undefined;
+    };
+    const shownRows =
+        preview.rows.length > PREVIEW_TABLE_ROWS ? preview.rows.slice(0, PREVIEW_TABLE_ROWS) : preview.rows;
     return (
         <div className="bottom-preview">
             <div className="bottom-preview-head">
                 {t('bottom.preview')} · <b>{label ?? preview.node_id}</b> · {preview.rows.length} rows
+                {mappable ? (
+                    <button
+                        type="button"
+                        className={'preview-map-toggle' + (showMap ? ' is-on' : '')}
+                        onClick={() => setShowMap(on => !on)}
+                        title="Draw this preview's geometry on a map"
+                    >
+                        <MapIcon size={11} /> {showMap ? 'Hide map' : 'View on map'}
+                    </button>
+                ) : null}
             </div>
+            {mappable && showMap ? (
+                <GeoMap
+                    columns={preview.columns}
+                    rows={preview.rows}
+                    sqlTypeOf={sqlTypeOf}
+                    selectedRow={selectedRow}
+                    onSelectRow={setSelectedRow}
+                    height={220}
+                />
+            ) : null}
             <div className="bottom-preview-scroll">
                 <table className="bottom-preview-table">
                     <thead>
@@ -437,9 +511,13 @@ function PreviewTable({
                             ))}
                         </tr>
                     </thead>
-                    <tbody>
-                        {preview.rows.map((r, i) => (
-                            <tr key={i}>
+                    <tbody ref={tbodyRef}>
+                        {shownRows.map((r, i) => (
+                            <tr
+                                key={i}
+                                className={i === selectedRow ? 'is-selected' : undefined}
+                                onClick={showMap ? () => setSelectedRow(i) : undefined}
+                            >
                                 {preview.columns.map(c => (
                                     <td key={c.name} title={formatCell(r[c.name])}>
                                         {formatCell(r[c.name])}
@@ -449,6 +527,12 @@ function PreviewTable({
                         ))}
                     </tbody>
                 </table>
+                {shownRows.length < preview.rows.length ? (
+                    <div className="bottom-preview-more">
+                        The table shows the first {shownRows.length.toLocaleString()} of{' '}
+                        {preview.rows.length.toLocaleString()} rows.
+                    </div>
+                ) : null}
             </div>
         </div>
     );

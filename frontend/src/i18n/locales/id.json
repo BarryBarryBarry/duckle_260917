@@ -58,7 +58,7 @@
       "debug": "Men-debug",
       "routing": "Rute",
       "timing": "Waktu",
-      "pipelines": "Saluran pipa",
+      "pipelines": "Pipeline",
       "errorHandling": "Penanganan Kesalahan",
       "validation": "Validasi",
       "profiling": "Pembuatan profil",
@@ -82,8 +82,8 @@
     "installCta": "Instal (~ 1,1 GB)",
     "installFailedTitle": "Instalasi gagal",
     "retry": "Coba lagi",
-    "emptyTitle": "Jelaskan pipa",
-    "emptyHint": "Asisten mengeluarkan pipa Otter ETL agent yang dapat Anda klik untuk dimasukkan ke dalam kanvas.",
+    "emptyTitle": "Jelaskan pipeline",
+    "emptyHint": "Asisten mengeluarkan pipeline Otter ETL agent yang dapat Anda klik untuk dimasukkan ke dalam kanvas.",
     "insertIntoCanvas": "Masukkan ke dalam kanvas",
     "thinking": "Berpikir...",
     "placeholder": "Jelaskan apa yang perlu Anda lakukan",
@@ -105,26 +105,29 @@
   "sidebar": {
     "ariaLabel": "Bilah samping",
     "project": "Proyek",
-    "components": "Komponen"
+    "components": "Komponen",
+    "importJob": "Talend",
+    "importJobTitle": "Impor job Talend .item"
   },
   "editorTabs": {
     "ariaLabel": "Tampilan editor",
     "canvas": "Kanvas",
     "plan": "Rencana",
-    "run": "Berlari"
+    "run": "Jalankan",
+    "history": "Riwayat"
   },
   "header": {
     "unsavedChanges": "perubahan yang belum disimpan",
-    "closeTab": "Tutup {{nama}}",
-    "newPipeline": "Pipa baru",
+    "closeTab": "Tutup {{name}}",
+    "newPipeline": "Pipeline baru",
     "stop": "Berhenti",
-    "stopTooltip": "Hentikan pipa (F6)",
-    "run": "Berlari",
-    "runTooltip": "Jalankan pipa (F5)",
+    "stopTooltip": "Hentikan pipeline (F6)",
+    "run": "Jalankan",
+    "runTooltip": "Jalankan pipeline (F5)",
     "save": "Menyimpan",
     "saveTooltip": "Simpan (Ctrl+S)",
     "validate": "Mengesahkan",
-    "validateTooltip": "Validasi alur",
+    "validateTooltip": "Validasi pipeline",
     "autoLayout": "Tata letak otomatis",
     "more": "Lagi",
     "moreTooltip": "Lebih banyak tindakan",
@@ -135,7 +138,14 @@
     "exportJson": "Ekspor sebagai .etl.json",
     "exportJsonDesc": "Unduh node + edge sebagai JSON portabel",
     "importJson": "Impor .etl.json...",
-    "importJsonDesc": "Buka JSON portabel sebagai saluran baru"
+    "importJsonDesc": "Buka JSON portabel sebagai pipeline baru",
+    "live": "Langsung",
+    "liveTooltip": "Pratinjau langsung: jalankan hingga sebuah node saat Anda memilih atau mengeditnya",
+    "liveOnTooltip": "Pratinjau langsung aktif - memilih atau mengedit node menjalankan pipeline hingga node itu",
+    "generateDocs": "Buat dokumentasi",
+    "generateDocsDesc": "Halaman HTML berisi setiap langkah, pengaturan, dan kolom",
+    "importJob": "Impor job Talend...",
+    "importJobDesc": "Terjemahkan job Talend .item menjadi pipeline"
   },
   "properties": {
     "nothingSelected": "Tidak ada yang dipilih",
@@ -168,11 +178,11 @@
     "expand": "Perluas panel",
     "collapse": "Ciutkan panel",
     "noProblems": "Tidak ada masalah yang terdeteksi",
-    "noProblemsDesc": "Properti yang diperlukan, tepi yang menjuntai, siklus, dan kesalahan eksekusi muncul di sini. Validasi berjalan langsung saat Anda mengedit alur.",
-    "running": "Berlari...",
+    "noProblemsDesc": "Properti yang diperlukan, tepi yang menjuntai, siklus, dan kesalahan eksekusi muncul di sini. Validasi berjalan langsung saat Anda mengedit pipeline.",
+    "running": "Berjalan...",
     "runningDesc": "Mengeksekusi pipeline melalui mesin DuckDB.",
     "noRunYet": "Belum ada keluaran yang dijalankan",
-    "noRunYetDesc": "Tekan F5 atau klik Jalankan untuk menjalankan alur. Log, jumlah baris per node, dan waktu eksekusi dialirkan di sini.",
+    "noRunYetDesc": "Tekan F5 atau klik Jalankan untuk menjalankan pipeline. Log, jumlah baris per node, dan waktu eksekusi dialirkan di sini.",
     "runSucceeded": "Jalankan berhasil",
     "runFailed": "Jalankan gagal",
     "nodesLabel": "node",
@@ -180,12 +190,13 @@
     "total": "total",
     "preview": "Pratinjau",
     "ready": "[siap]",
-    "consoleDesc": "Log eksekusi. Jalankan alur dan status setiap tahap, jumlah baris, dan waktu - ditambah kesalahan apa pun - muncul di sini.",
-    "pipelineFinished": "Saluran pipa selesai",
-    "pipelineLabel": "Saluran pipa"
+    "consoleDesc": "Log eksekusi. Jalankan pipeline dan status setiap tahap, jumlah baris, dan waktu - ditambah kesalahan apa pun - muncul di sini.",
+    "pipelineFinished": "Pipeline selesai",
+    "pipelineLabel": "Pipeline",
+    "dismissError": "Tutup galat"
   },
   "status": {
-    "pipelineLabel": "Saluran pipa:",
+    "pipelineLabel": "Pipeline:",
     "untitled": "tanpa judul-1",
     "error": "kesalahan",
     "errors": "kesalahan",
@@ -209,10 +220,37 @@
     "custom": "Kebiasaan",
     "needsConfig": "Bidang yang wajib diisi tidak ada - buka tab Dasar untuk mengonfigurasi",
     "disabled": "dengan disabilitas",
-    "running": "Berlari",
+    "running": "Berjalan",
     "failed": "Gagal",
     "ok": "OKE",
     "colsSingular": "kol",
-    "colsPlural": "kol"
+    "colsPlural": "kol",
+    "rowsSingular": "baris",
+    "rowsPlural": "baris",
+    "rowsIn": "{{rows}} {{unit}} dalam {{ms}} ms"
+  },
+  "import": {
+    "reportTitle": "Job diimpor",
+    "reportCounts": "{{translated}} dari {{total}} komponen diterjemahkan",
+    "reportNotReady": "Pipeline ini belum siap dijalankan. Selesaikan dulu daftar di bawah.",
+    "reportClean": "Semua komponen diterjemahkan dan tidak ada yang belum terselesaikan.",
+    "reportNeedsAttention": "Perlu perhatian ({{n}})",
+    "reportComponentsSeen": "Komponen dalam file job",
+    "failed": "Tidak ada yang diimpor"
+  },
+  "launcher": {
+    "title": "Beranda",
+    "goHome": "Beranda",
+    "subtitle": "Pilih apa yang ingin Anda lakukan",
+    "subtitleWs": "Ruang kerja: {{name}}",
+    "planned": "Direncanakan",
+    "showOnStartup": "Tampilkan ini saat Duckle dibuka",
+    "readyCount": "{{n}} tersedia sekarang",
+    "groupCount": "{{ready}} dari {{total}} siap",
+    "group": {
+      "build": "Bangun",
+      "operate": "Operasikan",
+      "govern": "Tata kelola"
+    }
   }
 }

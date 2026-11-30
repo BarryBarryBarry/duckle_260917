@@ -38,6 +38,7 @@ mod pixeltable_engine;
 mod samples;
 mod secrets;
 mod self_update;
+mod swarm;
 mod update_check;
 mod workspace_git;
 use engine_manager::{EngineStatus, InstallProgress};
@@ -68,6 +69,12 @@ const EMBEDDED_MCP: &[u8] = include_bytes!(env!("DUCKLE_EMBEDDED_MCP"));
 /// src.lancedb / snk.lancedb work out of the box; absent -> the engine falls
 /// back to a duckle-lance on PATH.
 const EMBEDDED_LANCE: &[u8] = include_bytes!(env!("DUCKLE_EMBEDDED_LANCE"));
+
+/// The Delta Lake sidecar (duckle-delta), embedded the same way (build.rs
+/// embed_delta). Staged to a temp stub + DUCKLE_DELTA_BIN at startup so snk.delta's
+/// upsert / update / delete and object-storage writes work out of the box; absent
+/// -> the engine falls back to a duckle-delta on PATH.
+const EMBEDDED_DELTA: &[u8] = include_bytes!(env!("DUCKLE_EMBEDDED_DELTA"));
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 /// The GDK backend to ask for before GTK starts on Linux, or why there is no
@@ -209,6 +216,13 @@ pub fn run() {
                 match staged_lance() {
                     Ok(p) => std::env::set_var("DUCKLE_LANCE_BIN", p),
                     Err(e) => tracing::warn!("duckle-lance staging failed: {e}"),
+                }
+            }
+            // The Delta Lake sidecar, likewise.
+            if !EMBEDDED_DELTA.is_empty() {
+                match staged_delta() {
+                    Ok(p) => std::env::set_var("DUCKLE_DELTA_BIN", p),
+                    Err(e) => tracing::warn!("duckle-delta staging failed: {e}"),
                 }
             }
             // Boot the scheduler. The `.setup` hook runs on the main
@@ -365,6 +379,10 @@ pub fn run() {
             app_settings::settings_set_allow_unsigned,
             app_settings::settings_get_power,
             app_settings::settings_set_power,
+            gpu_status,
+            swarm::swarm_status,
+            swarm::swarm_run,
+            swarm::swarm_stop,
             app_settings::settings_get_context_file,
             app_settings::settings_set_context_file,
             app_settings::settings_load_context_vars,
@@ -445,6 +463,20 @@ fn engine() -> Result<DuckdbEngine, String> {
         .cloned()
         .ok_or_else(|| "Engine path not resolved yet".to_string())?;
     Ok(DUCKDB_ENGINE.get_or_init(|| DuckdbEngine::new(bin)).clone())
+}
+
+/// Whether runs on this machine can use the GPU (NVIDIA Sirius), and why not.
+/// Off the async runtime: on Linux with an NVIDIA driver the first check loads
+/// Sirius, which downloads its GPU backend once.
+#[tauri::command]
+async fn gpu_status(recheck: bool) -> Result<duckle_duckdb_engine::gpu::GpuStatus, String> {
+    let bin = DUCKDB_BIN
+        .get()
+        .cloned()
+        .ok_or_else(|| "Engine path not resolved yet".to_string())?;
+    tokio::task::spawn_blocking(move || duckle_duckdb_engine::gpu::status(&bin, recheck))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Inspect a source's schema. The frontend hands us a format string
@@ -581,7 +613,8 @@ async fn run_pipeline(
     workspace_path: Option<String>,
     params: Option<std::collections::HashMap<String, String>>,
 ) -> Result<RunResult, String> {
-    let engine = engine()?.for_new_run();
+    // A run started in the editor stops at breakpoints on links; nothing else does.
+    let engine = engine()?.for_new_run().with_breakpoints();
     *CURRENT_RUN.lock().unwrap_or_else(|p| p.into_inner()) = Some(engine.clone());
     // Resolve ${ENV:NAME} from the OS environment before running, so canvas runs
     // see process env vars like the headless runner does (issue #137). The
@@ -716,8 +749,16 @@ async fn run_pipeline_partial(
     pipeline_name: Option<String>,
     workspace_path: Option<String>,
     params: Option<std::collections::HashMap<String, String>>,
+    preview_rows: Option<usize>,
 ) -> Result<RunResult, String> {
-    let engine = engine()?.for_new_run();
+    // A run started in the editor stops at breakpoints on links; nothing else does.
+    let engine = engine()?.for_new_run().with_breakpoints();
+    // #372: a run-to-here that is mapping its target may keep more of its rows
+    // than the 100 every step keeps. Only the target grows.
+    let engine = match preview_rows {
+        Some(rows) => engine.with_target_preview_rows(rows),
+        None => engine,
+    };
     *CURRENT_RUN.lock().unwrap_or_else(|p| p.into_inner()) = Some(engine.clone());
     // Resolve ${ENV:NAME} from the OS environment before running (issue #137);
     // saved Salesforce connections resolve first (#166 stage 2).
@@ -2144,6 +2185,13 @@ fn staged_lance() -> Result<PathBuf, String> {
     stage_stub_bytes(EMBEDDED_LANCE, suffix, "lance-")
 }
 
+/// Write the embedded Delta Lake sidecar to a temp stub + return its path, for
+/// snk.delta. Caller checks EMBEDDED_DELTA is non-empty first.
+fn staged_delta() -> Result<PathBuf, String> {
+    let suffix = if cfg!(windows) { ".exe" } else { "" };
+    stage_stub_bytes(EMBEDDED_DELTA, suffix, "delta-")
+}
+
 /// Write the embedded LINUX runner bytes to a temp stub file and return the
 /// path. Used ONLY as the artifact --stub when Build Pipeline targets Linux
 /// from a non-Linux host; it is read as bytes (prepended to the artifact),
@@ -3157,6 +3205,8 @@ mod tests {
             incomplete_reason: None,
             artifacts: Vec::new(),
             artifacts_truncated: false,
+            link_previews: Vec::new(),
+            stopped_at: None,
         };
         record_history(&Some("orders".into()), &ws_str, &result, "manual", Some(&receipt.run_id));
         let history = duckle_duckdb_engine::load_run_history(ws.path(), "orders");
@@ -3417,5 +3467,56 @@ mod tests {
             .unwrap()
             .is_empty());
         assert!(plans_list(ws).unwrap().is_empty());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod fs_scope_tests {
+    /// The recycle bin is `.duckle/trash` inside the workspace, and the fs
+    /// plugin checks every call against Tauri's scope, whose `**` does not match
+    /// a folder named with a leading dot on macOS and Linux (dotfiles are hidden
+    /// there). This reads the real capability file into Tauri's own scope; CI
+    /// runs it on both.
+    #[test]
+    fn the_capability_scope_reaches_the_recycle_bin() {
+        let caps: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+        let allow: Vec<std::path::PathBuf> = caps["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["identifier"] == "fs:scope")
+            .expect("an fs:scope entry")["allow"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["path"].as_str().unwrap().into())
+            .collect();
+        let app = tauri::test::mock_app();
+        let scope_of = |allow: Vec<std::path::PathBuf>| {
+            tauri::scope::fs::Scope::new(
+                &app,
+                &tauri::utils::config::FsScope::Scope { allow, deny: vec![], require_literal_leading_dot: None },
+            )
+            .unwrap()
+        };
+        let scope = scope_of(allow);
+
+        let base = std::env::temp_dir().join(format!("duckle-scope-{}", std::process::id()));
+        let ws = base.join("workspace");
+        let trash = ws.join(".duckle").join("trash");
+        let entry = trash.join("1700000000000__p_x.json");
+        let pipeline = ws.join("pipelines").join("p_x.json");
+        std::fs::create_dir_all(&trash).unwrap();
+        std::fs::create_dir_all(pipeline.parent().unwrap()).unwrap();
+        std::fs::write(&entry, "{}").unwrap();
+        std::fs::write(&pipeline, "{}").unwrap();
+
+        let reached = [&pipeline, &trash, &entry].map(|p| scope.is_allowed(p));
+        // Why the two .duckle entries exist: `**` alone stops at the dot.
+        let star_only = scope_of(vec!["**".into()]).is_allowed(&entry);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(reached, [true, true, true], "a workspace pipeline, the bin, an entry in it");
+        assert!(!star_only, "`**` alone reached .duckle/trash, so the two entries are not needed");
     }
 }

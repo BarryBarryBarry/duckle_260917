@@ -10,7 +10,7 @@
 
 https://github.com/user-attachments/assets/8bfac3fa-3f91-4b43-b5d8-a526716c8ef1
 
-<a href="https://duckle.org/"><img src="website/assets/img/website-hero.gif" alt="Duckle connecting 190 sources and destinations - databases, warehouses, SaaS apps and the DuckDB ecosystem - all running locally on DuckDB" width="600"/></a>
+<a href="https://duckle.org/"><img src="website/assets/img/website-hero.gif" alt="Duckle connecting 236 sources and destinations - databases, warehouses, SaaS apps and the DuckDB ecosystem - all running locally on DuckDB" width="600"/></a>
 
 <p><sub><i>Duckle is an independent open-source project by SlothFlowLabs. It builds on the DuckDB engine but is not part of, affiliated with, or endorsed by DuckDB Labs or MotherDuck.</i></sub></p>
 
@@ -50,6 +50,9 @@ https://github.com/user-attachments/assets/8bfac3fa-3f91-4b43-b5d8-a526716c8ef1
 
 - [Where Duckle runs](#where-duckle-runs)
 - [What is Duckle?](#what-is-duckle)
+- [What's new in v0.9.1](#whats-new-in-v091)
+- [What's new in v0.9.0](#whats-new-in-v090)
+- [What's new in v0.8.0](#whats-new-in-v080)
 - [What's new in v0.7.4](#whats-new-in-v074)
 - [What's new in v0.7.3](#whats-new-in-v073)
 - [What's new in v0.7.2](#whats-new-in-v072)
@@ -61,6 +64,7 @@ https://github.com/user-attachments/assets/8bfac3fa-3f91-4b43-b5d8-a526716c8ef1
 - [Download / Install](#download--install)
 - [Build from source](#build-from-source)
 - [Run your first pipeline](#run-your-first-pipeline)
+- [Swarm mode](#swarm-mode-a-goal-in-a-tested-pipeline-out)
 
 </td>
 <td valign="top" width="25%">
@@ -135,11 +139,11 @@ In short: a free, open-source, single-engine alternative to hosted, per-row-pric
 Three things set it apart:
 
 1. **An AI assistant that ships in the box.** Describe the pipeline you want in English; Duckie can now drive **DeepSeek Harness + duckle-mcp** to create or update real pipeline files in your workspace, then open them in the GUI automatically. The legacy local-Qwen and external OpenAI-compatible paths remain available in Settings.
-2. **400+ components ready at install time.** Files, lakehouses, SQL databases, warehouses, NoSQL, vector DBs, streaming brokers, SaaS REST/GraphQL APIs, even FTP and IMAP - working today, not coming-soon.
+2. **443 components ready at install time.** Files, lakehouses, SQL databases, warehouses, NoSQL, vector DBs, streaming brokers, SaaS REST/GraphQL APIs, even FTP and IMAP - working today, not coming-soon.
 3. **A self-contained binary you can audit.** 73 to 110 MB depending on your platform. Engines install on first launch. Workspaces are plain files in a folder you choose. Diff them, branch them, ship them.
 
 <div align="center">
-<img src="docs/assets/flow.svg" alt="Sources flow through 50+ transforms into files, databases, object storage, vector stores, and AI" width="100%"/>
+<img src="docs/assets/flow.svg" alt="Sources flow through 145 transforms into files, databases, object storage, vector stores, and AI" width="100%"/>
 </div>
 
 ---
@@ -153,7 +157,7 @@ Three things set it apart:
 | **Single-file binary, no bundled DB** | 73 to 110 MB depending on platform (it embeds the headless runner + MCP server). DuckDB downloads on first launch with a guided step. AI engine is opt-in. |
 | **Native speed** | Execution runs through DuckDB: vectorized, columnar, local. A clean-and-export job that crawls in a spreadsheet finishes in milliseconds. |
 | **Git-friendly by design** | Pipelines, connections, contexts, and routines persist as plain files in a folder you pick. Diff them, branch them, review them. |
-| **400+ components ready today** | Files, databases, warehouses, lakehouses, object stores, SaaS APIs, NoSQL, streaming brokers, vector DBs, FTP, IMAP, SMTP. Each is covered by tests. |
+| **441 components ready today** | Files, databases, warehouses, lakehouses, object stores, SaaS APIs, NoSQL, streaming brokers, vector DBs, FTP, IMAP, SMTP. Each is covered by tests. |
 | **Honest about scope** | Single-machine and embedded by design. Built to make local and small-team data work fast, not to replace a distributed warehouse. |
 | **60 UI languages** | Topbar, palette, chat assistant, properties panel, and common dialogs ship localized. English, Spanish, Chinese (Simplified + Traditional), Hindi, Arabic, Portuguese (Brazil), Bengali, Russian, Japanese, Punjabi, German, Korean, French, Vietnamese, Telugu, Marathi, Turkish, Tamil, Urdu, Persian, Polish, Italian, Ukrainian, Indonesian, Thai, Dutch, Hebrew, Swedish, Greek, Czech, Hungarian, Romanian, Filipino, Malay, Norwegian, Danish, Finnish, Catalan, Bulgarian, Slovak, Croatian, Serbian, Slovenian, Lithuanian, Latvian, Estonian, Khmer, Burmese, Sinhala, Nepali, Swahili, Afrikaans, Welsh, Irish, Icelandic, Albanian, Azerbaijani, Mongolian, Kazakh. RTL (Arabic, Hebrew, Persian, Urdu) supported. Switch languages from the topbar globe. |
 | **Open source** | Dual-licensed MIT OR Apache-2.0. Yours to use, fork, and extend. |
@@ -212,11 +216,11 @@ That's a real, native ETL pipeline built and run in under a minute. CSV is just 
 
 ## Download / Install
 
-Pick the binary for your OS from the [latest release](https://github.com/slothflowlabs/duckle/releases/tag/v0.7.4):
+Pick the binary for your OS from the [latest release](https://github.com/slothflowlabs/duckle/releases/tag/v0.9.1):
 
 | OS | Asset | How to run |
 |---|---|---|
-| **Windows** | `Duckle-windows-x64.exe` | Double-click. Unsigned binary - Windows SmartScreen will warn the first time; click "More info" -> "Run anyway". |
+| **Windows** | `Duckle-windows-x64.exe` | Double-click. Unsigned binary - Windows SmartScreen will warn the first time; click "More info" -> "Run anyway". If **Smart App Control** blocks it instead, there is no "Run anyway": Smart App Control has no per-app allow, so the only way through is turning it off (Windows Security -> App & browser control -> Smart App Control settings). Recent Windows 11 updates let you turn it back on later; on older builds it stays off until Windows is reset. |
 | **macOS** (Apple Silicon) | `Duckle-macos-arm64` | `chmod +x Duckle-macos-arm64 && ./Duckle-macos-arm64`. Right-click -> Open the first time to bypass Gatekeeper. |
 | **Linux** (x86_64) | `Duckle-linux-x64` | `chmod +x Duckle-linux-x64 && ./Duckle-linux-x64`. Requires WebKitGTK 4.1 (`libwebkit2gtk-4.1-0` on Debian / Ubuntu) and a desktop session, X11 or Wayland with or without XWayland. On a server with no display, `./Duckle-linux-x64 serve` runs the scheduler and web console without a window. |
 
@@ -237,6 +241,35 @@ Paste this into Claude Code, Cursor, or Codex:
 > Run `uvx duckle quickstart` to build my first pipeline and run it
 
 Nothing to install first. The agent fetches Duckle and the DuckDB engine on demand, runs a real pipeline, and shows you the rows.
+
+### Swarm mode: a goal in, a tested pipeline out
+
+Press **Swarm** in the top bar, give it a mission, and a crew of agents builds the pipeline in front of you, in six stages:
+
+| Stage | Built-in agent | What it does |
+|---|---|---|
+| **Discover** | Scout | Reads the workspace's data: files, columns, types, sample values. |
+| **Design** | Architect | Plans the pipeline, and the quality gates that will prove it right. |
+| **Build** | Builder | Writes it. It appears on the canvas step by step. |
+| **Test** | Tester | Runs it, and checks every gate and the output it wrote. |
+| **Repair** | Fixer | Fixes what the tests found; Test runs again, up to two rounds. |
+| **Review** | Reviewer | Reports back: what it does, where the output is, and the evidence. |
+
+The crew has no fixed size. In the **Crew** tab, add as many agents as you like to any stage, each with its own name and brief, or one click from the specialists offered (Data Profiler, Join Scout, Edge-case Tester, PII Guardian, Performance Critic, Docs Writer). Discover and Review only read, so their agents work side by side, six at a time; in the other stages they take turns, each starting from the notes of every agent before it. Every Test and Review agent must pass for the mission to pass. The one rule: somebody has to be in Build.
+
+Every step is a call to Duckle's own MCP tools, so a swarm can do nothing an agent connected over MCP could not. It writes one new pipeline of its own (`pipelines/swarm_*.json`) and never one you made, and its tools read only the workspace. Its checks are Duckle quality gates (`qa.unique`, `qa.notnull`, `qa.reconcile` and the like), so they stay in the pipeline and run every time it does. The canvas follows along: steps appear as they are written, and each run lights them up with their row counts.
+
+Any model that can call tools:
+
+- **Claude**, through **your Anthropic account** or an **API key**. The account route uses Anthropic's own sign-in, [`ant auth login`](https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart) (Windows builds on [the releases page](https://github.com/anthropics/anthropic-cli/releases)): no key to paste, and Duckle never sees or stores a credential. Use is billed to your Claude Console organization; Max, Ultra and Team plans include monthly API credits you can claim for it. Claude runs with adaptive thinking, whose summaries stream into the swarm view, and with Anthropic's server-side fallback for a declined turn.
+- **OpenAI, Hugging Face** (its router), **OpenRouter**, or **any OpenAI-compatible endpoint**.
+- **A local model** through **Ollama** or **LM Studio**: no key, and nothing leaves the machine.
+
+A model that stalls cannot hang a run. An agent whose turn comes back with nothing in it is asked again, in smaller steps, and two such turns in a row end its part; a turn of an OpenAI-compatible model is capped at 16,384 tokens, and three cut off in a row fail the agent. How far a local model gets depends on the model and the machine: qwen3 8B on a 6 GB laptop GPU read the data every time, built the pipeline in one run of four, and finished none.
+
+A key you paste is used for that run only and never saved. A key in the environment (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `HF_TOKEN`, `OPENROUTER_API_KEY` and others) is only ever sent to its own provider, so a custom endpoint needs a key of its own.
+
+The desktop app and the web editor both have it; the work runs in `duckle-mcp swarm`, which the Docker image now ships beside the runner. `ant` is found on `PATH`, in `%LOCALAPPDATA%\Programs\anthropic-cli`, `~/go/bin`, `~/.local/bin` or Homebrew, or wherever `DUCKLE_ANT_BIN` points.
 
 ### CLI only (CI, cron, containers)
 
@@ -305,7 +338,7 @@ A worked example using the bundled `samples/orders.csv` data.
 
 - Open the **Components** sidebar (left). Click **Sources -> Files -> CSV**.
 - Drag it onto the canvas.
-- In the right-side Properties panel:
+- In the right-side Properties panel (double-click a node to open it):
   - **Path**: browse to `samples/orders.csv`
   - Click **Autodetect schema** - the **Schema** tab fills in column types from the file, the **Preview** tab shows the first 20 rows.
 
@@ -325,13 +358,19 @@ A worked example using the bundled `samples/orders.csv` data.
 
 ### 4. Run it
 
-- Press **Run** in the toolbar. Nodes light up in execution order; row counts appear under each.
+- Press **Run** in the toolbar. Nodes light up in execution order, and each shows the rows it produced; hover the count for how long the step took.
 - Open the **Output** tab (bottom panel) to see per-stage timing.
 - Click any node for sampled rows in its **Preview** tab; the **Plan** tab beside **Canvas** shows the generated SQL for every stage.
 
 ### 5. Iterate
 
 - Add a **Group By** before the sink to aggregate. Re-run. Sub-second on small data.
+- Right-click the canvas to **Add note** for whoever reads the pipeline next, or turn on **Snap to grid**. Select several nodes and right-click one to align or distribute them.
+- Select several nodes and right-click one to **Group** them: a named, coloured frame that moves its steps with it. Drag a group by its header, double-click the label to rename it, and use the arrow to **collapse** it to a card; links into and out of a collapsed group are drawn to the card. Deleting a group keeps its steps. Groups are saved in the pipeline file beside the nodes, and a run never reads them.
+- After a run, click a link to see the rows that went down it in the **Output** panel. A link from a step's main output shows that step's rows; a link from a **reject** or switch-case port shows the rows that port sent, which no step's preview holds.
+- Right-click a link and **Set breakpoint…** to give it a SQL condition, such as `amount < 0`. A run you start in the editor stops after the link's source step when any row going down the link matches, shows the rows that did, and runs nothing past it. Scheduled, headless and deployed runs ignore breakpoints, so a pipeline can be deployed with them still set.
+- Right-click the pipeline in the project tree and choose **Generate documentation…** for one HTML page with every step, setting and column, in the order they run. Credentials are left out, so the page can be shared.
+- Deleting a pipeline, folder, connection or other item from the project tree moves it to the **Bin** at the top of the tree, with its file and its place in the tree. **Restore** puts it back, a folder with what was in it; **Delete forever** removes it for good.
 - Cancel mid-run with the **Stop** button - the DuckDB process is killed cleanly.
 - Save your work: **Cmd/Ctrl-S** writes a JSON pipeline file to your workspace folder.
 
@@ -518,6 +557,26 @@ That ordering is the difference between a correct micro-batch loop and a lossy
 one, so it is covered by a regression test that fails if the position ever
 advances past a batch that did not land.
 
+#### Broadcasting rows to WebSocket consumers
+
+The **WebSocket server** sink (`snk.wsserver`) holds a port open and sends each
+row a pass produces, as one JSON message, to every consumer connected to
+`ws://host:port/path`: a browser dashboard, another service. The follow loop owns
+the listener, so the port stays open and consumers stay connected from one pass
+to the next; a single run has nobody to send to and refuses the step.
+
+What it promises is stated rather than left to be discovered:
+
+- **A broadcast is not a delivery.** A consumer that connects late, or is
+  dropped, misses those rows, and there is no replay. For rows that must arrive,
+  publish them somewhere durable.
+- **A slow consumer cannot stall the pipeline.** Each consumer has a bounded
+  queue (**Queue per consumer**, 1,000 by default), and one that cannot keep up
+  loses its oldest queued rows. The pass report says how many. Waiting instead
+  would hold the pass, and with it the follower's position, so one slow browser
+  could stop ingestion.
+- **Nobody connected is a successful pass.** The position moves on either way.
+
 ### Masking what you look at, not what you write
 
 A pipeline's sinks can be perfectly governed and its data still be read off a
@@ -601,6 +660,37 @@ nothing, which looks exactly like no exclusion at all until the day arrives.
 Real holiday calendars vary by country, region and year; a first version that
 tried to know them would be wrong somewhere and confidently so. A date list is
 something an operator can check by reading it.
+
+### When a run is still going, or was missed
+
+Each schedule says what becomes of an occurrence that comes due while its previous run is still going:
+
+| `overlap` | what happens |
+|---|---|
+| `skip` (default) | it is recorded as skipped, with the reason. What every schedule did before. |
+| `queue` | it waits, and runs once the previous run ends. One waits at most: a scheduled run is not told which occurrence it is, so a second waiting run would repeat the first with the same inputs. |
+| `replace` | the previous run is stopped and this one runs. Only a run a schedule started is stopped: a run a person started finishes, and the occurrence waits for it. |
+| `allow` | it runs alongside. Resource pools still apply. |
+
+And of the cron occurrences that came due while nothing was there to run them, the server down or the app closed:
+
+| `misfire` | what happens |
+|---|---|
+| `skip` (default) | each is recorded as skipped. |
+| `latest` | only the newest runs. |
+| `all` | each runs, oldest first, within `catchup: { maxCatchupRuns: 31, maxCatchupAgeDays: 45 }`. When there are more, the newest are kept. |
+
+A machine that slept with the scheduler running still runs the occurrence it was waiting for when it wakes; `misfire` decides the ones after it.
+
+Every outcome of a cron schedule goes into the occurrence ledger (`.duckle/occurrences.ndjson`), so "it was skipped" and "nothing happened" are never the same silence. A waiting occurrence is held there too, not in memory, so one that was waiting when the server stopped still runs when it comes back; that is the only record an interval schedule writes, since a sub-minute one would otherwise add a line per tick. The policies are set on the console's Schedules tab, through the schedule API, or in the `schedule` of a deploy. A value that is not one of a policy's names is refused, not read as the default:
+
+```bash
+curl -X POST https://duckle.internal/api/schedules \
+  -H "Authorization: Bearer $DUCKLE_TOKEN" \
+  -d '{"id":"orders-load","enabled":true,"cron":"0 3 * * *","overlap":"queue","misfire":"latest"}'
+```
+
+`duckle-runner serve` honours all of them, and so does the desktop app's own scheduler, set in its Schedules dialog. The desktop works out what it missed from the last occurrence that ran or was skipped on the workspace, whichever scheduler decided it, and records each missed one, skipped or run, in the same ledger. A waiting occurrence is kept there as well, so one left waiting when the app closed runs when it starts again.
 
 ### Typed pipeline parameters
 
@@ -1455,6 +1545,35 @@ One field rather than a checkbox and a column, because a checkbox ticked with no
 column chosen is a state the engine would have to guess at, and guessing which
 column holds the geometry is how the wrong one gets sorted on.
 
+### A map of a GEOMETRY column
+
+A preview with a `GEOMETRY` column offers **View on map**: in a node's
+**Preview** tab, in the run **Output** panel and in a dive. Points, lines and
+polygons are drawn and fitted to their extent; the wheel zooms and a drag pans.
+Clicking a shape selects its row in the table and shows that row's values, and
+clicking a row selects its shape. The CRS comes from the column's type
+(`GEOMETRY('EPSG:4326')`) and is shown when there is one.
+
+By default there is no basemap. Tiles come from a third-party server, and
+opening a preview should not reach the network unasked, so the shapes are drawn
+on a plain background, with longitude narrowed by the cosine of the latitude so
+they keep their shape.
+
+To draw longitude/latitude shapes over a basemap, give an XYZ tile URL under
+**Settings -> Map tiles**, for example
+`https://tile.openstreetmap.org/{z}/{x}/{y}.png`, and the credit its terms ask
+for, which is shown on the map. The shapes are then drawn in Web Mercator, the
+projection tiles are cut in, so each sits on the ground the tiles show. The
+server sees the area you look at, so use one whose terms allow it. Shapes in a
+projected CRS stay on the plain background.
+
+A run keeps 100 rows of each step, which is a sample rather than a map.
+**Feature limit** caps how many shapes are drawn (1,000 by default, up to
+10,000), and **Load N rows** runs to the step again keeping that many of its
+rows. Only that step grows: the steps above it still keep 100, so a bigger map
+does not make every preview bigger. A value that is not WKT, such as a masked
+one, is counted under the map rather than drawn.
+
 ### A watcher is not a run
 
 `follow` polls continuously, and most polls find nothing. A source checked every
@@ -1858,7 +1977,7 @@ than on every evaluation after the recovery.
 ### The connector matrix, generated (`capabilities`)
 
 A hand-maintained feature table drifts from the code the week after it is
-written, and a prose list of ~400 components cannot answer "which sources do
+written, and a prose list of 446 components cannot answer "which sources do
 incremental?". So it is derived from the same manifests the editor renders forms
 from:
 
@@ -1965,8 +2084,9 @@ whether the deletion runs, so the two cannot disagree about what would go.
 
 ### Reports CI already understands (`--format`)
 
-`validate`, `test` and `review` emit the shapes CI systems and agents actually
-consume, so nothing has to scrape console text:
+`validate`, `test`, `review`, `contracts check` and `policy check` emit the
+shapes CI systems and agents actually consume, so nothing has to scrape console
+text:
 
 ```bash
 duckle-runner validate --format json    # versioned envelope
@@ -1974,6 +2094,7 @@ duckle-runner validate --format junit   # every CI renders this as a test report
 duckle-runner validate --format sarif   # GitHub Code Scanning, and most editors
 duckle-runner test     --format junit   # the same three, from the same module
 duckle-runner review --before old.json --after new.json --format junit
+duckle-runner policy check --format sarif
 ```
 
 For `review` the gate is the after side: a `--before` version that does not
@@ -2089,6 +2210,87 @@ without one it stops with an error asking for `REPLICA IDENTITY FULL` on the
 table. Changes recorded before that setting still lack the value, so reload
 the table and recreate the slot in that case.
 
+### SQL Server change data capture (`src.sqlserver.cdc`)
+
+Every insert, update and delete SQL Server's change data capture recorded for
+one table, in commit order, read from the capture instance's change table
+between where the last successful run stopped and the newest change there is.
+No JVM, no Kafka, no Debezium: the node reads the change table over TDS, as
+Debezium does.
+
+Each change is one row: `_op` (`insert` / `update` / `delete`), `_lsn` and
+`_seq` (as hex), `_commit_ts` (in the time zone of the server), then the row
+itself, typed as the table declares it. An update is its new values; a delete
+carries the values the row had. A run with no new changes is a table of those
+columns with no rows.
+
+**Nothing is lost when a run fails.** The LSN read through is saved only when
+the whole run succeeds, so a run that fails hands the same changes to the next
+one. *Changes per run* caps a run, and a run always ends on a whole
+transaction, so one is never split across two.
+
+**What the server needs.** Change data capture on for the database and the
+table (`EXEC sys.sp_cdc_enable_db`, then `EXEC sys.sp_cdc_enable_table`), and
+SQL Server Agent running the capture job that fills the change tables. CDC
+keeps changes for three days by default; changes cleaned up before a run read
+them fail that run rather than be skipped, and the error says so. Load the
+table again, then clear the node's position with `duckle-runner backfill
+clear` or the Backfill panel to start from the oldest change kept.
+
+### MongoDB change streams (`src.mongodb.cdc`)
+
+Every insert, update, replace and delete in one collection, in order, read
+through a MongoDB change stream with the driver `src.mongodb` uses. No JVM, no
+Kafka, no Debezium.
+
+Each change is one row of the same columns, whatever the documents hold: `_op`,
+`_token` (the resume token), `_ts` (the cluster time), `_id` (the document key),
+then `document`, `updated` and `removed` as JSON. An update carries the fields
+it set and the ones it removed, and by default the whole document as it is in
+the collection when the change is read; a delete carries only the key. A
+collection has no schema, so the document stays JSON, and a run with no
+changes has the columns a run with changes has.
+
+**Nothing is lost when a run fails.** The resume token is saved only when the
+whole run succeeds, so a run that fails hands the same changes to the next one.
+*Changes per run* caps a run, and the rest arrive on the next.
+
+**What the server needs.** A replica set or a sharded cluster: a standalone
+server has no change streams. A change stream starts where it is opened, so the
+first run reads what happens from then on; load the existing documents once
+with the MongoDB source. Changes older than the oplog keeps cannot be resumed
+from: a run whose saved token has fallen out of the oplog fails and says so.
+Load the collection again, then clear the node's position with
+`duckle-runner backfill clear` or the Backfill panel.
+
+### MySQL change data capture (`src.mysql.cdc`)
+
+Every insert, update and delete of one MySQL or MariaDB table, in commit order,
+read from the binary log the way a replica reads it, from where the last
+successful run stopped to the end of the log. No JVM, no Kafka, no Debezium.
+
+Each change is one row: `_op` (`insert` / `update` / `delete`), `_file` and
+`_pos` (where in the binary log), `_ts`, then the row itself, typed as the table
+declares it: unsigned integers as unsigned, `DECIMAL` as declared, `TIMESTAMP`
+with its time zone, `TIME` as an interval (it runs to 838 hours), `JSON` as
+JSON, `ENUM` and `SET` as their names, bytes as `BLOB`. An update is its new
+values; a delete carries the values the row had. A zero date reads as NULL. A
+run with no new changes is a table of those columns with no rows.
+
+**Nothing is lost when a run fails.** The position read through is saved only
+when the whole run succeeds, so a run that fails hands the same changes to the
+next one. *Changes per run* caps a run, and a run always ends on a whole
+transaction, so one is never split across two.
+
+**What the server needs.** The binary log on in `ROW` format with `FULL` row
+images, as MySQL 8 has it by default, and a user with `REPLICATION SLAVE` and
+`REPLICATION CLIENT`. The read registers as a replica with a server id of its
+own, made from the pipeline and node unless the node names one: it must differ
+from every other replica's. The first run starts at the end of the log, so load
+the table once with the MySQL source. A log purged before a run read it fails
+that run rather than skip its changes, and the error says so. TLS follows
+MySQL's `--ssl-mode`, preferred by default.
+
 ### Backfill without the desktop app (`backfill`)
 
 Production deployments are headless, so replaying from an earlier point should
@@ -2112,11 +2314,12 @@ the pipeline, and a CDC feed delivered again what the editor had applied. The
 first editor run, or Backfill panel, after upgrading moves that state across,
 node by node where the file name has none of its own yet.
 
-**Six node kinds keep state in that folder, and only two resume from a value a
+**Ten node kinds keep state in that folder, and only two resume from a value a
 person can write down.** `xf.incremental` (a watermark) and
 `src.ducklake.changes` (a snapshot id) can be set; a `src.kafka` resume offset,
-a `src.spool` byte position, an `xf.tumble` buffer pointer and a
-`src.postgres.cdc` slot position are listed and can be cleared, but `set` on
+a `src.pulsar` message id, a `src.spool` byte position, an `xf.tumble` buffer
+pointer, a `src.postgres.cdc` slot position, a `src.sqlserver.cdc` LSN, a
+`src.mongodb.cdc` resume token and a `src.mysql.cdc` binlog position are listed and can be cleared, but `set` on
 them is **refused**. A replication slot cannot be moved back, and moving one
 forward by hand would skip changes nobody received. Writing `{value,type}` over a
 tumbling window's state would drop the pointer to the rows it is holding and
@@ -2139,6 +2342,30 @@ Reading needs a viewer; changing what the next run processes needs an
 operator. All four surfaces - desktop panel, CLI, API, MCP - call the same
 engine functions, so the kind guard cannot be bypassed by picking a different
 one.
+
+### When the rows land and the position does not
+
+A node's position is saved after every sink has written, so a run that fails
+before that point leaves it where it was and the next run reads the same rows
+again: nothing is lost. A failure in the save itself comes after the rows have
+landed. A locked or read-only state file, or a full disk, fails the run with
+`the pipeline ran and wrote its output, but its state could not be recorded`,
+and starting the next run from the old position would read those rows a second
+time, so an appending sink would hold them twice.
+
+So the position that run reached is kept beside the state file, as
+`state/<pipeline>/<node>.json.unrecorded`, and goes in place before the next
+run reads anything. A retry by hand, the next scheduled run and the next
+`follow` pass all carry on from where the rows stopped. While the position
+still cannot be put in place, a run refuses to start rather than read them
+again. A change made to the position since then - through Backfill,
+`backfill set` or `backfill clear`, or by hand - wins, and the kept position
+is dropped. To read those rows again on purpose, delete the `.unrecorded` file
+first.
+
+When not even that file can be written, nothing stops the next run reading the
+rows again, and the error says so. A sink that upserts or merges on a key takes
+the repeat without duplicating it; one that appends does not.
 
 ### Push sources that do not lose what arrives (`listen` + `src.spool`)
 
@@ -2194,7 +2421,9 @@ The flags set the same variables the engine reads (`DUCKLE_MEMORY_LIMIT`,
 workspace-wide export and a per-stage setting all land in one place, with the
 most specific winning. Two more have no flag and need DuckDB 2.0:
 `DUCKLE_ASYNC_THREADS` and `DUCKLE_READ_AHEAD_DEPTH`, which bound the pool
-DuckDB reads object storage on and how far ahead it reads.
+DuckDB reads object storage on and how far ahead it reads. `--gpu
+auto|on|off` (`DUCKLE_GPU`) chooses GPU acceleration for the run; see
+[GPU acceleration (NVIDIA Sirius)](#gpu-acceleration-nvidia-sirius).
 
 ### Poll a remote source without downloading it (`src.changed`)
 
@@ -2877,6 +3106,10 @@ state:
 `DUCKLE_POLICY_FILE` points at the authoritative one, from outside the
 workspace. `.duckle/policy.yaml` may then add restrictions.
 
+The SQL nodes (Inline SQL, the SQL source and the SQL sink) run the SQL they
+are given, which no write rule can see into, so denying `code.sql` (or the
+whole `code.*` family) denies all three.
+
 Four things make it a boundary rather than a check:
 
 **Enforcement is at plan time, and again at the point of the act.** An agent
@@ -2892,7 +3125,7 @@ also holds where it is actually exercised:
 | rule | also enforced at |
 |---|---|
 | `network.allowedDomains` | every connection, every redirect hop, and DuckDB itself |
-| `state.allowMutation` | every component that advances saved state - incremental watermarks, DuckLake CDC snapshots, PostgreSQL CDC slot positions, Kafka offsets, the `src.changed` seen-map, spool and REST positions, tumble windows and stored baselines - so `duckle-runner backfill`, the API, MCP and the panel all meet the same refusal |
+| `state.allowMutation` | every component that advances saved state - incremental watermarks, DuckLake CDC snapshots, PostgreSQL CDC slot positions, SQL Server CDC positions, MongoDB change stream positions, MySQL CDC binlog positions, Kafka offsets, the `src.changed` seen-map, spool and REST positions, tumble windows and stored baselines - so `duckle-runner backfill`, the API, MCP and the panel all meet the same refusal |
 | `extensions.allowUnsigned` | the DuckDB launch, which can withhold `-unsigned` but never grant it |
 
 DuckDB is the reason that last one names two enforcers. Duckle's own HTTP
@@ -2931,6 +3164,22 @@ could switch the boundary off from inside the thing being bounded.
 A policy file that is named and cannot be read **refuses the run**. Falling back
 to "no policy" would mean a typo in the environment silently removes the
 boundary. With no policy configured at all, nothing else changes.
+
+**Check it in CI before anything runs** (`policy check`). Every pipeline in the
+workspace, or the ones you name, is checked against the effective policy the way
+a run checks it, with saved connections resolved and sub-flows expanded, and
+every violation is listed rather than the first:
+
+```bash
+duckle-runner policy check                                  # every pipeline in the workspace
+duckle-runner policy check --format sarif pipelines/load.json
+```
+
+It exits 1 on a violation, and 2 when there is no policy to check against: a
+gate with nothing to check would pass everything. It reports violations under
+`mode: report` too, so a policy can be tried in CI before it is enforced. A
+database's `host` counts as a domain, so a sink pointed at a server outside
+`network.allowedDomains` is refused when its pipeline is planned.
 
 ### Catch the run that looks fine and is not (`qa.baseline`)
 
@@ -3153,7 +3402,7 @@ Open `http://localhost:8080`. The panel has eight views:
 
 - **Overview** - every pipeline with its last status, duration and next scheduled run, and a Run button.
 - **Runs** - run history across every pipeline (status, duration, rows, errors) with expandable per-pipeline run logs and optional auto-refresh.
-- **Schedules** - an editable cron or interval schedule per pipeline, showing what is running now and what is due next. An interval runs on the clock rather than from whenever a process started: every 15 minutes means :00, :15, :30 and :45 UTC, and every 24 hours means midnight UTC. That is what lets everything scheduling a workspace agree on what is due, and a restart neither fires early nor pushes the next run back.
+- **Schedules** - an editable cron or interval schedule per pipeline, showing what is running now and what is due next. An interval runs on the clock rather than from whenever a process started: every 15 minutes means :00, :15, :30 and :45 UTC, and every 24 hours means midnight UTC. That is what lets everything scheduling a workspace agree on what is due, and a restart neither fires early nor pushes the next run back. Each row also says what happens when the last run is still going and to occurrences missed while the server was down (see [When a run is still going, or was missed](#when-a-run-is-still-going-or-was-missed)).
 - **Plans** - several pipelines in the order you chose. See [Plans](#plans-several-pipelines-in-an-order-you-chose).
 - **Catalog** - everything the workspace reads and writes, who owns it, and what is written but never read. See [Workspace catalog](#workspace-catalog-what-reads-and-writes-what).
 - **Batches** - work queued for workers: progress, what is running now, what failed, and a retry for the failures.
@@ -3548,11 +3797,10 @@ Duckle is in **public beta**. The visual designer, the DuckDB execution engine, 
 
 **Scope, stated plainly:** Duckle runs as a service on hardware you provision, and uses all of it. What it does not do is split one query across a cluster, so when a job outgrows the largest instance you want to pay for, push the work down into the source system or point the output at a warehouse, object store or lakehouse. It will not pretend to be a cluster.
 
-The component palette ships **384 nodes** so the roadmap is visible in the product itself:
+The component palette ships **446 components** so the roadmap is visible in the product itself:
 
-- **366 available** runs on the DuckDB engine today
-- **3 preview** is configurable in the designer (drag, wire, set properties); execution is being wired engine-by-engine
-- **15 planned** is reserved in the palette but not yet executable - see [`docs/roadmap.md`](docs/roadmap.md)
+- **441 available** runs on the DuckDB engine today
+- **5 planned** is reserved in the palette but not yet executable - see [`docs/roadmap.md`](docs/roadmap.md)
 
 ---
 
@@ -3562,11 +3810,11 @@ Duckle is not a CSV tool with extras. It reads a broad set of formats and source
 
 ### Sources
 
-**126 sources available today.**
+**147 sources available today.**
 
 | Group | Connectors | Status |
 |---|---|---|
-| **Files** | CSV, TSV, Parquet, JSON, JSONL / NDJSON, Excel (.xlsx), YAML, TOML, Fixed-width (mainframe / banking positional dumps), XML (slash-separated rowPath), Apache Avro (.avro / .ocf, pure-Rust, every column typed as the file's schema declares, decimals, dates and timestamps included) | Available |
+| **Files** | CSV, TSV, Parquet, JSON, JSONL / NDJSON, Excel (.xlsx), YAML, TOML, Fixed-width (mainframe / banking positional dumps), XML (slash-separated rowPath), Apache Avro (.avro / .ocf, pure-Rust, every column typed as the file's schema declares, decimals, dates and timestamps included), Apache ORC (.orc, pure-Rust `orc-rust`: every ORC type typed, lists, structs and maps included, timestamps to the microsecond; a pattern such as `sales/*.orc` reads every file it matches as one table), Arrow IPC / Feather (.arrow / .feather files and .arrows streams, as pandas, Polars and R write them, compressed or not: every Arrow type typed, decimals, zoned timestamps, lists and categorical columns included; a pattern reads several as one table), EDI (X12 and EDIFACT interchanges, a row a segment under its interchange, group and message control numbers, its elements as lists of components; the delimiters read from each ISA or UNA, a release character resolved, Latin-1 read as UNOC has it, and an interchange cut short before its trailer refused) | Available |
 | **Geospatial files** | GeoJSON, Shapefile, GeoPackage, KML, GPX, GML via the `spatial` extension | Available (lazy-loaded) |
 | **File Geodatabase** | Esri File Geodatabase (`.gdb`) feature classes via `ST_Read` with a per-layer selector | Available (lazy-loaded) |
 | **Hugging Face** | Hugging Face Hub datasets over `hf://` (Parquet / CSV / JSON, globs, revisions); token for private or gated datasets | Available |
@@ -3575,26 +3823,27 @@ Duckle is not a CSV tool with extras. It reads a broad set of formats and source
 | **Embedded databases** | SQLite (read tables), DuckDB (read tables or run a query) | Available |
 | **Microsoft Access** | `.accdb` / `.mdb`: a table, or on Windows a query in Access SQL. Windows reads through the Microsoft Access ODBC driver (Office, or the free Access Database Engine) with each column's own type and a database password if set; Linux and macOS read a table through mdbtools, which reads a zero-length text as NULL | Available |
 | **Network relational DBs** | PostgreSQL, MySQL, MariaDB, CockroachDB | Available (live CI for PG + MySQL) |
-| **Change data capture** | PostgreSQL log-based CDC (`src.postgres.cdc`): inserts, updates and deletes from a replication slot through the built-in `pgoutput` plugin, no JVM or Kafka; the position is saved only on a successful run, and the slot's WAL retention is reported on every run | Available |
-| **Network relational DBs** | SQL Server (TDS), Oracle (Instant Client at runtime), ClickHouse (HTTP API), **IBM DB2** (IBM Data Server ODBC driver), **SAP HANA** (on-premise or SAP HANA Cloud; pure-Rust driver built in - no SAP HANA Client to install; TLS on by default, port 443 for HANA Cloud; each column keeps the type HANA reports), **Turso / libSQL** (HTTP pipeline API - no driver install; `libsql://` URLs accepted) | Available |
+| **Change data capture** | PostgreSQL log-based CDC (`src.postgres.cdc`): inserts, updates and deletes from a replication slot through the built-in `pgoutput` plugin, no JVM or Kafka; the position is saved only on a successful run, and the slot's WAL retention is reported on every run; SQL Server CDC (`src.sqlserver.cdc`): the change table of a capture instance read over TDS, no JVM or Debezium, a run ending on a whole transaction, and changes cleaned up before a run read them failing it rather than skipped; MongoDB change streams (`src.mongodb.cdc`): a collection's inserts, updates, replaces and deletes with the document as JSON, resumed after the saved token; MySQL / MariaDB binlog CDC (`src.mysql.cdc`): a table's inserts, updates and deletes read from the binary log as a replica reads it, typed as the table declares them, ending each run on a whole transaction | Available |
+| **Network relational DBs** | SQL Server (TDS), Oracle (Instant Client at runtime), ClickHouse (HTTP API), **Apache Druid** (SQL API; columns typed from the SQL types Druid reports), **InfluxDB** (HTTP API with an API token: SQL on InfluxDB 3 answered as Parquet, so every column keeps the type InfluxDB has for it, or InfluxQL on 1.x, 2.x and 3, numbers as DOUBLE; a result the server cut short is refused), **Trino / Starburst / Presto** (the client REST protocol, every page followed; columns typed from the types the coordinator reports, decimals, zoned timestamps, binary and UUIDs included; password or bearer-token sign-in), **IBM DB2** (IBM Data Server ODBC driver), **SAP HANA** (on-premise or SAP HANA Cloud; pure-Rust driver built in - no SAP HANA Client to install; TLS on by default, port 443 for HANA Cloud; each column keeps the type HANA reports), **Turso / libSQL** (HTTP pipeline API - no driver install; `libsql://` URLs accepted) | Available |
 | **Network relational DBs** | generic JDBC | Planned |
 | **Object storage** | Amazon S3, Google Cloud Storage, Azure Blob, HTTP(S), MinIO, Cloudflare R2, Backblaze B2 | Available (live CI for MinIO) |
 | **Cloud warehouses** | MotherDuck, Snowflake (SQL API + PAT/JWT), BigQuery, Redshift (postgres ATTACH), Databricks SQL (Statement Execution + chunk follow), Azure Synapse (TDS), **Teradata** (ODBC, Windows / Linux), **DuckDB Quack** (May 2026 remote protocol - HTTP on :9494, SECRET-based token auth) | Available |
-| **Streaming** | Apache Kafka / Redpanda (pure-Rust `rskafka`), NATS JetStream, GCP Pub/Sub (REST + auto-ack), RabbitMQ (`lapin` AMQP), AWS Kinesis (HTTP + SigV4 - no AWS SDK), WebSocket (`ws://` / `wss://`, optional subscribe frame) | Available |
-| **Streaming** | Pulsar, Event Hubs, multi-shard Kinesis | Planned |
-| **APIs and SaaS (REST)** | Salesforce, HubSpot, Pipedrive, Zendesk, Intercom, Stripe, QuickBooks, Xero, Shopify, Notion, Airtable, Asana, Trello, ClickUp, Monday.com, GitHub, GitLab, Linear, Jira, Slack, Discord, Telegram, Twilio, Mailchimp, SendGrid, Segment - thin pre-configured wrappers over `src.rest` / `src.graphql`. `src.rest` takes a configurable API-key auth header name and offset pagination that stops on a body `total_count`. **Salesforce Bulk** (`src.salesforce.bulk`) - Bulk API 2.0 query source for migration-scale reads: SOQL as an async query job (query / queryAll), paged CSV result sets streamed to disk via `Sforce-Locator`, typed empty relations on 0 records | Available |
+| **Streaming** | Apache Kafka / Redpanda (pure-Rust `rskafka`), NATS JetStream, GCP Pub/Sub (REST + auto-ack), RabbitMQ (`lapin` AMQP), AWS Kinesis (HTTP + SigV4 - no AWS SDK), Azure Event Hubs (its namespace's Kafka endpoint, signed in with the connection string), WebSocket (`ws://` / `wss://`, optional subscribe frame), Apache Pulsar (its WebSocket API, served on the broker's HTTP port, so no client library or `protoc`; from the oldest or newest message, Resume keeping the place), Amazon SQS (HTTP + SigV4 - no AWS SDK; messages stay hidden while the run works and are deleted only once it succeeds, so a failed run leaves them to be delivered again), Azure Service Bus (queues and topic subscriptions over REST, signed with a SAS token from the connection string - no Azure SDK; messages taken under a peek-lock and completed only once the run succeeds, or removed as read), MQTT 3.1.1 (any 3.1.1 broker, tested against Mosquitto, through Duckle's own small client - no MQTT library; topic filters with + and #, each message a row with its topic, payload, QoS and retained flag; a kept session holds QoS 1 messages between runs; TLS for mqtts://) | Available |
+| **APIs and SaaS (REST)** | Salesforce, HubSpot, Pipedrive, Zendesk, Intercom, Stripe, QuickBooks, Xero, Shopify, Notion, Airtable, Asana, Trello, ClickUp, Monday.com, GitHub, GitLab, Linear, Jira, Slack, Discord, Telegram, Twilio, Mailchimp, SendGrid, Segment - thin pre-configured wrappers over `src.rest` / `src.graphql`. `src.rest` takes a configurable API-key auth header name and offset pagination that stops on a body `total_count`, and its offset and page styles can follow the API's own more-pages flag instead (a true/false at a JSON pointer such as `/data/pagination/hasMore`), which also reads an API that caps its page below the size asked for to the end. An API that takes the page in its POST body is paged there: write `{offset}`, `{page}` or `{page_size}` in Request body, and each request fills them in instead of adding a query parameter. A page that comes back without the more-pages flag fails the node naming the page, the request and the start of what came back, and when the records pointer finds no list in the first response, the node's note says what it found there. `src.graphql`, and the Linear and Monday.com tiles on it, read a paged connection to the end: name where a response gives the next cursor (such as `pageInfo.endCursor`) and it goes into a query variable, `after` unless another is named, for the next request, until `pageInfo.hasNextPage` (when named) is false or the cursor runs out, under Max pages. `src.gsheets` reads a range of a Google Sheet as rows through the Sheets API, values as they are rather than as displayed, signed in with a service account key (the sheet shared with its email) or with an API key for a sheet anyone with the link can view. `src.excel-online` reads a workbook in OneDrive or SharePoint Online through Microsoft Graph, signed in as an app registration with the Files.Read.All application permission. Graph's workbook API takes no app-only token, so the workbook is downloaded and read as `src.excel` reads one, its sheets, range and header row alike. **Salesforce Bulk** (`src.salesforce.bulk`) - Bulk API 2.0 query source for migration-scale reads: SOQL as an async query job (query / queryAll), paged CSV result sets streamed to disk via `Sforce-Locator`, typed empty relations on 0 records | Available |
 | **SharePoint Server** | On premises (2016 / 2019 / Subscription Edition), signed in with Windows authentication (NTLM, as `DOMAIN\user` or `user@domain`): a list's items as rows, every page followed, with optional `$select` / `$filter` done by SharePoint; or a file in a document library read by its format (CSV, TSV, Parquet, JSON, Excel). Not supported: Kerberos-only farms and IIS Extended Protection (channel binding) set to Required | Available |
-| **APIs (protocols)** | OData v4 (follows `@odata.nextLink`), SOAP / generic XML APIs (XML response parsing with namespace local-name match) | Available |
+| **APIs (protocols)** | OData v4 (follows `@odata.nextLink`), SOAP / generic XML APIs (XML response parsing with namespace local-name match), gRPC (one method through the server's reflection, so no .proto file or protoc: the request as JSON, each response a row, a server stream read up to Max messages) | Available |
 | **Health data (DHIS2)** | `src.dhis2` reads the DHIS2 Web API: aggregate `dataValueSets`, paged metadata lists, tracker exports, and `analytics/dataValueSet.json`. `snk.dhis2` imports back: chunked requests, `importStrategy` (CREATE_AND_UPDATE is DHIS2's upsert), `dryRun`, and real import-summary parsing, so conflicts and a non-zero `ignored` count fail the run instead of passing as a green HTTP 200. Auth via personal access token or HTTP Basic. Raw `/api/analytics` (columnar `headers[]` + `rows[][]`) is not supported | Available |
 | **NoSQL and search** | **Neo4j** (Cypher over the HTTP Query API - self-hosted or Aura, no Bolt driver; optional `$parameters`), MongoDB (official driver), Cassandra / ScyllaDB (CQL), Elasticsearch / OpenSearch (from+size + search_after), **Manticore Search** (HTTP JSON `/search`; `table` + limit/offset, and a window past the default 1000 best-ranked matches raises `max_matches` to suit), Redis (SCAN + GET), CouchDB (`_all_docs`), DynamoDB (HTTP + SigV4 - no AWS SDK; auto-unwraps typed attributes) | Available |
-| **Vector / AI databases** | pgvector (postgres ATTACH), Qdrant (`/points/scroll`), Weaviate (`/v1/objects`), Milvus (`/v1/vector/query`) | Available |
-| **Vector / AI databases** | Pinecone (no list-all-vectors API), Chroma, LanceDB | Preview |
+| **Vector / AI databases** | pgvector (postgres ATTACH), Qdrant (`/points/scroll`), Weaviate (`/v1/objects`), Milvus (`/v1/vector/query`), Chroma (HTTP API v2 `/get` by page, on your own server or Chroma Cloud; a collection longer than its pages fails the run rather than reading part of it), Pinecone (a serverless index's namespace: `/vectors/list` a page of ids at a time, then `/vectors/fetch`) | Available |
+| **Vector / AI databases** | LanceDB | Preview |
 | **File transfer** | FTP / FTPS (pure-Rust `suppaftp`) and SFTP (SSH, pure-Rust `russh` + `russh-sftp` on the ring backend; password or private-key auth) - one File Transfer component, pick the protocol. Glob filter, base64 content per file. **Host keys are verified**: pin a SHA256 fingerprint to accept only that key, or leave it empty and the first key seen for a host is recorded in `<workspace>/.duckle/known_hosts`, after which a different key is refused. A host that presents an OpenSSH certificate is accepted only when it certifies the key you pinned. `DUCKLE_SFTP_HOST_KEY_POLICY=accept-any` opts out for a host whose key changes per connection | Available |
-| **Mailbox** | IMAP (`mail-parser`) over Duckle's own TLS, so it trusts what the HTTP connectors trust, `DUCKLE_CA_CERT` included. TLS from the start on port 993, STARTTLS on any other, and a server that offers no STARTTLS is refused before the password is sent. Basic auth today, OAuth (gmail / o365) on the roadmap | Available |
+| **Mailbox** | IMAP (`mail-parser`) over Duckle's own TLS, so it trusts what the HTTP connectors trust, `DUCKLE_CA_CERT` included. TLS from the start on port 993, STARTTLS on any other, and a server that offers no STARTTLS is refused before the password is sent. Signed in with a password, or with OAuth2 (XOAUTH2) as Gmail and Microsoft 365 take it: a refresh token traded for an access token each run, or, for Microsoft 365, an app's client credentials | Available |
+| **Directory** | LDAP and Active Directory (`ldap3`) over Duckle's own TLS, so it trusts what the HTTP connectors trust, `DUCKLE_CA_CERT` included: ldaps:// or StartTLS. A simple bind with a DN and password, or anonymous. A search pages through its results with the paged results control and leaves referrals out. Each entry is a row: its DN and the attributes listed, each a list of its values, or every attribute as one JSON column. Values that are not text come as base64; objectGUID and objectSid come as Windows shows them. An attribute Active Directory sends in ranges fails the run rather than reading short | Available |
 | **Webhook listener** | Binds `127.0.0.1:port`, collects N inbound HTTP requests with a timeout, parses JSON-object / JSON-array bodies into rows | Available |
 | **Desktop** | System clipboard (pure-Rust `arboard`, auto-detects JSON-array shape) | Available |
 | **Repos** | Git (commit log or file tree from a local working copy; shells out to system `git` CLI) | Available |
 | **Generated data** | `src.generate` makes believable fake rows with nothing to connect to: people, emails, addresses, companies, numbers, dates, picks from a list and patterns, in 14 locales, using the lists of the `fake` library (the Rust port of Faker). It compiles to SQL, so 10 million rows take seconds and a preview is instant however large the node is. The same seed gives the same rows on every run and machine, and adding a column leaves the others as they were, so a test can rely on them. One row's email belongs to that row's person, and every address is at a domain reserved for examples, so nothing generated can reach a real mailbox | Available |
+| **SQL query** | `src.sql`: the rows a DuckDB query of your own returns - `read_csv`, `read_json`, `read_xlsx`, `read_text`, or a reader from an extension named in **Load extensions**, where one the core repository does not serve (`opendal`, `h3`, ...) installs from the community repository | Available |
 
 For CSV / TSV sources, the **Schema** panel accepts an optional per-column **Format** (a `strptime` token string such as `%d/%m/%Y`) on Date and Timestamp columns. Several date columns can each parse a different layout in one read - the column is read as text and re-parsed with its own format, working around DuckDB's single global date format. A value that does not match its format becomes null rather than failing the run. Set a Date or Timestamp column's Format to `excel` to convert Excel day-serials correctly. CSV sources also surface `ignoreErrors` (skip unparseable rows) and `nullPadding` (pad short rows with nulls) toggles in the GUI.
 
@@ -3620,7 +3869,7 @@ For JSON sources, a **Format** selector picks how the file is read (auto / array
 | **Pivot / shape** | Pivot, Unpivot, Denormalize, Normalize, Transpose |
 | **Quality gate** | Every check offers On failure: **reject** (route the bad rows to the reject port, the default), **warn**, or **fail** (stop the run). `fail` raises where the rows are counted, so a gate asked to stop a load stops it. A rejected row keeps its own columns and gains `__node_id`, `__error_code` and `__rejected_at`, so rejects can be grouped, routed or retried by code with ordinary components. The codes: `not_null`, `missing_value`, `out_of_range`, `pattern_mismatch`, `duplicate_key`, `orphan_key`, `outlier`, `parse_error` (a CSV/TSV row that does not fit its declared types) and `request_failed` (a REST-family parent request). A filter's or a join's reject is the data taking the other branch, not an error, and stays the bare row. Every check also says on its node how many rows it rejected, and when nothing is connected to its reject port it says those rows were dropped, as a warning - they used to vanish from a run that reported ok |
 | **CDC / SCD** | Incremental Load (watermark column; saves the high-water mark to workspace state and advances only on a fully successful run), Diff Detect, SCD Type 1, SCD Type 2 (valid_from / valid_to / is_current), Merge / Upsert (universal across embedded, network, warehouse and Mongo sinks, with optional delete propagation driven by a CDC change-type column), DuckLake CDC change-feed reader, Row Hash (md5 / sha1 / sha256 fingerprint), Audit Stamp (`_loaded_at` / `_loaded_date` / `_source` / `_batch_id`) |
-| **AI / Search** | **Vector Similarity Search** (cosine / L2 / inner product over FLOAT[N] via `vss`), **Full-Text Search** (BM25 via `fts`), **Embeddings** (OpenAI-compatible `/v1/embeddings`), **LLM Transform** (per-row chat completion with `{column}` templates), **Classify** (LLM-backed, normalizes to UNKNOWN), **Text Chunker** (RAG-ready, pure local), **PII Redact** (regex - emails / phones / SSNs / cards), **Semantic Dedupe** (cosine over precomputed embeddings) |
+| **AI / Search** | **Vector Similarity Search** (cosine / L2 / inner product over FLOAT[N] via `vss`), **Full-Text Search** (BM25 via `fts`), **Embeddings** (OpenAI-compatible `/v1/embeddings`), **LLM Transform** (per-row chat completion with `{column}` templates), **Classify** (LLM-backed, normalizes to UNKNOWN; or a typed choice from the Jev or self-hosted Kev decision model, with its probability), **Text Chunker** (RAG-ready, pure local), **PII Redact** (regex - emails / phones / SSNs / cards), **Semantic Dedupe** (cosine over precomputed embeddings) |
 | **Geospatial** | Spatial Distance, Length, Perimeter, Area (each auto-picks the planar or spheroidal function from the geometry CRS, and rejects geometry with no CRS), Spatial Buffer (ST_Buffer), Spatial Intersects (ST_Intersects), Flip Coordinates (ST_FlipCoordinates - fix lat,lon vs lon,lat order), Define Projection (ST_SetCRS - stamp a CRS without moving coordinates), Reproject Geometry (ST_Transform between CRS, target CRS preserved on the output), Create Geometry (from X/Y, WKT, or WKB), Clip Geometry and Erase Geometry (two-layer overlays; the second layer is dissolved with ST_Union_Agg so a feature spanning several polygons is not duplicated, and both refuse to run when the two layers carry different CRS) |
 | **Debug** | Log Rows, Assert (hard-fail on SQL predicate violation) |
 
@@ -3628,7 +3877,7 @@ For JSON sources, a **Format** selector picks how the file is read (auto / array
 
 ### Data quality
 
-**28 validators available today.**
+**30 validators available today.**
 
 Validators split their input: passing rows continue on the main port, failures route to a **reject** port you can sink, count, or inspect.
 
@@ -3666,33 +3915,35 @@ Validators split their input: passing rows continue on the main port, failures r
 
 ### Custom code
 
-**7 ways to drop into code available today.**
+**8 ways to drop into code available today.**
 
 | Capability | What it does |
 |---|---|
-| **Inline SQL** | Write a `SELECT`; the upstream node is exposed as `input`, result runs as a real materialized stage. A **raw SQL** mode runs verbatim SQL (a leading `WITH` / multiple CTEs / UNIONs) with no input-CTE wrapper, and takes any number of wired inputs, each named by its node id |
+| **Inline SQL** | Write a `SELECT`; the upstream node is exposed as `input`, result runs as a real materialized stage. A **raw SQL** mode runs verbatim SQL (a leading `WITH` / multiple CTEs / UNIONs) with no input-CTE wrapper, and takes any number of wired inputs, each named by its node id. **Load extensions** installs and loads DuckDB extensions before the SQL runs, a community one (`h3`, `a5`, `opendal`, ...) from the community repository. A statement where a query belongs (`COPY`, `INSTALL`, `INSERT` ...) is refused with what to use instead: the SQL sink, Load extensions, or **Pure SQL** mode, which runs statements as written |
 | **SQL Template** | Parameterized SQL with `${context.var}` substitution |
 | **SQL Routines** | Reusable, named SQL saved in the workspace |
 | **dbt** | Run a dbt project (or one inline model) as a node, against the pipeline's DuckDB. Wire several upstream sources in and the project reads them all via dbt `sources`, so one project models across Postgres, MySQL, files, and lakes at once. Powered by the dbt Fusion engine, fetched free at first launch (Apache dbt-core fallback); no Python setup. |
 | **Shell** | Run any shell command; emits `{stdout, stderr, exit_code, duration_ms}`. Platform-aware default shell. Optional `timeoutMs` kills the child. |
 | **WebAssembly UDF** | Per-row WASM transform via pure-Rust `wasmi`. Sandboxed (no fs / net / env). Works with any WASM toolchain (Rust, AssemblyScript, C, TinyGo). |
 | **JavaScript UDF** | Per-row JS transform via pure-Rust `boa` interpreter. Sandboxed. Define a `transform(row)` function. |
-| **Python / Rust UDFs** | Embedded-language stages | Planned |
+| **Python UDF** | A real Python 3 interpreter, packages included (`code.python`). Define `process(row)` to work a row at a time, `transform(table)` to be handed the whole table as a pyarrow Table (polars, pandas, ML), or `transform_batches(batch)` to stream it a RecordBatch at a time when it is larger than memory. Needs Python 3 on PATH or `DUCKLE_PYTHON_BIN` |
+| **Rust UDF** | Planned |
 
 ### Sinks
 
-**77 sinks available today.**
+**91 sinks available today.**
 
 | Group | Connectors | Status |
 |---|---|---|
-| **Files** | CSV, TSV, Parquet (ZSTD), JSON, JSONL / NDJSON, Excel (.xlsx), YAML, TOML, XML (configurable wrappers), Avro (schema inferred from first row). Parquet + CSV support Hive-partitioned writes. TSV and JSON write gzip or zstd when **Compression** says so, whatever the file is called; with None, a name ending `.gz` or `.zst` still compresses it. CSV, TSV, JSON Lines and JSON (not the array format) can **append**: the run's rows are written to a staging file, then added to the end of the destination, so a failed run leaves it as it was. The header is written only when the append makes the file, and rows whose header is not the file's are refused rather than added under the wrong columns. A compressed, partitioned or remote path cannot be appended to, and neither can Parquet, whose files cannot be added to in place: write one file per run and read the directory with a glob | Available |
+| **Files** | CSV, TSV, Parquet (ZSTD), JSON, JSONL / NDJSON, Excel (.xlsx), YAML, TOML, XML (configurable wrappers), Avro (schema inferred from first row), ORC (Snappy, ZSTD, ZLIB or LZ4; booleans, integers, floats, text, binary, dates and timestamps, and a DECIMAL, TIME or nested column is refused by name before anything is written), Arrow IPC / Feather (a Feather v2 file or a stream, uncompressed, LZ4 or ZSTD; types kept, lists and structs included, a HUGEINT as a 38-digit decimal rather than a DOUBLE). Parquet + CSV support Hive-partitioned writes. CSV and TSV take a **Quote character** (double, single or None) and an **Escape character** (the quote repeated, or a backslash); with None every value is written exactly as it is, a tab or a line break included. **Raw text** (`snk.text`) writes one column as plain lines, each value as it is: no header, no quoting, no escaping. TSV and JSON write gzip or zstd when **Compression** says so, whatever the file is called; with None, a name ending `.gz` or `.zst` still compresses it. CSV, TSV, JSON Lines and JSON (not the array format) can **append**: the run's rows are written to a staging file, then added to the end of the destination, so a failed run leaves it as it was. The header is written only when the append makes the file, and rows whose header is not the file's are refused rather than added under the wrong columns. A compressed, partitioned or remote path cannot be appended to, and neither can Parquet, whose files cannot be added to in place: write one file per run and read the directory with a glob | Available |
+| **SQL statements** | `snk.sql` runs your own statements with the upstream rows as `input`: `COPY ... TO` in any format DuckDB writes, `INSERT` into a database you `ATTACH`, several statements in a row; **Load extensions** as in Inline SQL | Available |
 | **Geospatial files** | GeoJSON, GeoPackage, Shapefile, KML, GPX via GDAL | Available (lazy-loaded) |
 | **Lakehouse** | Apache Iceberg (full table layout, or into an **Iceberg REST catalog**: the namespace and table are created when missing, **append** matches columns by name and **overwrite** drops and recreates, as two catalog commits because the catalog cannot replace a table in one; DuckDB 1.5.5's iceberg extension leaves an empty `data` folder in the working directory after such a write, which is harmless and upstream), DuckLake - modes: **overwrite**, **append**, **truncate**, **upsert** (set-based delete-by-key + re-insert), **merge** (partial-column `MERGE INTO` that preserves columns the source omits) with optional CDC delete propagation, plus **publish groups** - several DuckLake sinks sharing a group name commit as one snapshot, so readers see all of their tables update together or none of them, and a run that cannot honour the group is refused rather than publishing part of it | Available |
-| **Delta Lake** | Append to a local Delta table (`snk.delta`), creating it from the input's columns and types on the first run (naive timestamps under the `timestampNtz` feature), partitioned by the columns you name. Columns are matched by name, and a column missing on either side is refused by name rather than dropped or written as NULL. Append only: the DuckDB extension cannot replace a table. Object-storage paths are refused until writing there has been tested | Available (local) |
+| **Delta Lake** | Append, upsert, update or delete by key in a Delta table (`snk.delta`), local or on OneLake and ADLS (`abfss://`), Azure Blob (`az://`), S3 or GCS. A missing table is created from the input's columns and types (naive timestamps under the `timestampNtz` feature), partitioned by the columns you name. Upsert, update and delete commit as one Delta MERGE through the bundled `duckle-delta` sidecar (delta-rs), because the DuckDB extension can only insert; a delete flag column applies a change feed as it arrives and is never written. Columns are matched by name, and a column missing on either side is refused by name rather than dropped or written as NULL. Credentials come from the runner's `AZURE_*`, `AWS_*` and `GOOGLE_*` environment or the node's storage options. No overwrite mode. Remote writes are tested against S3-compatible (MinIO) and Azure Blob (Azurite) storage; OneLake itself has not yet been run against a live Fabric workspace | Available |
 | **Microsoft Access** | `.accdb` / `.mdb`, Windows only (Microsoft Access ODBC driver): the file and the table are created when missing; **append** or **overwrite** in one transaction, so a failed load leaves the table as it was; an upstream that produced no rows leaves the table alone; values are bound as typed parameters, so accents, quotes and the machine's decimal separator cannot change what lands | Available |
 | **Embedded databases** | SQLite, DuckDB - modes: **overwrite**, **append**, **upsert** (set-based delete-by-key + re-insert, no PK required), **merge** (partial-column `MERGE INTO` that preserves columns the source omits) with optional CDC delete propagation | Available |
 | **Network relational DBs** | PostgreSQL, MySQL, MariaDB, CockroachDB - modes: **overwrite**, **append**, **truncate**, **upsert** (ON CONFLICT / ON DUPLICATE KEY) with optional CDC delete propagation | Available (live CI for PG + MySQL) |
-| **Network relational DBs** | SQL Server / Azure Synapse (TDS, multi-row VALUES batched; auto-creates the table if absent; **upsert** via MERGE), Oracle (Instant Client; INSERT ALL, batched per statement; auto-creates the table if absent; **upsert** via MERGE), ClickHouse (HTTP JSONEachRow; upsert by pointing at a ReplacingMergeTree target table), **IBM DB2** (ODBC; auto-creates the table, booleans as SMALLINT 1/0 so DB2 for z/OS also accepts them), **SAP HANA** (auto-creates a column table; batched prepared INSERT; **upsert** via `UPSERT ... WHERE` on the key columns, with delete propagation), **Turso / libSQL** (HTTP pipeline API; auto-creates the table, values sent as bound parameters) - every MERGE sink supports **CDC delete propagation** (a delete-flag column removes matched rows) | Available (SQL Server + Oracle + MySQL upsert and delete propagation verified live in Docker) |
+| **Network relational DBs** | SQL Server / Azure Synapse (TDS, multi-row VALUES batched; auto-creates the table if absent; **upsert** via MERGE), Oracle (Instant Client; INSERT ALL, batched per statement; auto-creates the table if absent; **upsert** via MERGE), ClickHouse (HTTP JSONEachRow; upsert by pointing at a ReplacingMergeTree target table), **Apache Druid** (a native batch ingestion task carrying the rows inline, followed until it succeeds; append, or replace the time chunks the rows cover), **InfluxDB** (line protocol through /api/v2/write, which InfluxDB 2, 3 and 1.8+ take: a measurement fixed or from a column, tag and field columns, field types from the column types, a time column in ns, us, ms or s; every line built before the first write, so a row that cannot be one sends nothing), **IBM DB2** (ODBC; auto-creates the table, booleans as SMALLINT 1/0 so DB2 for z/OS also accepts them), **SAP HANA** (auto-creates a column table; batched prepared INSERT; **upsert** via `UPSERT ... WHERE` on the key columns, with delete propagation), **Turso / libSQL** (HTTP pipeline API; auto-creates the table, values sent as bound parameters) - every MERGE sink supports **CDC delete propagation** (a delete-flag column removes matched rows) | Available (SQL Server + Oracle + MySQL upsert and delete propagation verified live in Docker) |
 | **Network relational DBs** | generic JDBC | Planned |
 | **Object storage** | S3, GCS, Azure Blob via DuckDB `httpfs` (MinIO / R2 / B2 via endpoint) | Available |
 | **Hugging Face** | Push to a Hugging Face Hub dataset repo (`snk.huggingface`): the upstream is materialized to Parquet and committed over the Hub API (create-repo → preupload → git-LFS → commit); write token required, repo auto-created (public or private) | Available |
@@ -3700,19 +3951,19 @@ Validators split their input: passing rows continue on the main port, failures r
 | **HTTP APIs** | REST (POST/PUT/PATCH batched JSON-array; configurable API-key auth header name), Webhook (one POST per row), GraphQL mutations | Available |
 | **SharePoint Server** | On premises, NTLM sign-in: each row added as a list item (numbers as numbers, date/times as ISO 8601), or the output uploaded as a document library file (CSV, TSV, Parquet, JSON, Excel), replacing an existing one or refusing to. An upstream with no rows changes nothing | Available |
 | **SaaS / CRM** | Salesforce (`snk.salesforce`) - sObject Collections API: **insert / update / upsert (by external Id) / delete**, ≤200 records/request, Bearer token or OAuth 2.0 client-credentials (fresh token minted per run, same auth as `src.salesforce`). **Salesforce Bulk** (`snk.salesforce.bulk`) - Bulk API 2.0 for migration-scale loads: **insert / update / upsert / delete / hardDelete**, DuckDB streams to CSV and each ≤90 MB part runs as an async job | Available |
+| **Google Sheets** | `snk.gsheets` - rows into a sheet through the Sheets API: replace a range (cleared, then a header and the rows) or append below the table already there. Values go as they are, so one that looks like a formula stays text, a null is an empty cell, and calls stay under 2 MiB. A service account key, the sheet shared with its email as an editor | Available |
 | **Email (SMTP)** | Per-row SMTP send via pure-Rust `lettre` + rustls. Plain text v1; HTML + attachments follow. | Available |
 | **NoSQL** | **Neo4j** (rows as nodes over the HTTP Query API; one `UNWIND $rows` round trip per batch, `mergeKeys` switches CREATE to MERGE so re-runs update rather than duplicate), MongoDB (insert_many batched; **upsert** via replace_one on a key, plus delete propagation via delete_one), Cassandra / ScyllaDB (CQL), Elasticsearch / OpenSearch (`_bulk` NDJSON), **Manticore Search** (HTTP JSON `/bulk`; the doc rides inside the action line, insert or replace, and a batch the server rejects at HTTP 200 fails the run), Redis (pipelined SET) | Available |
 | **NoSQL** | DynamoDB | Planned |
-| **Streaming** | Kafka / Redpanda (`rskafka`), NATS JetStream, GCP Pub/Sub (REST + OAuth2), RabbitMQ (`lapin`), WebSocket (`ws://` / `wss://`) | Available |
-| **Streaming** | Pulsar, Kinesis | Planned |
-| **Vector / AI databases** | pgvector, Pinecone (`/vectors/upsert`), Qdrant (`/points` PUT), Weaviate (`/v1/batch/objects`), Milvus (`/v1/vector/insert`) | Available |
-| **Vector / AI databases** | Chroma, LanceDB | Preview (need vendor SDK) |
+| **Streaming** | Kafka / Redpanda (`rskafka`), NATS JetStream, GCP Pub/Sub (REST + OAuth2), RabbitMQ (`lapin`), AWS Kinesis (PutRecords over HTTP + SigV4; records a shard refuses are sent again), WebSocket (`ws://` / `wss://`), WebSocket server (broadcast under `duckle-runner follow`), Apache Pulsar (its WebSocket API; every message acknowledged before the run succeeds), Amazon SQS (SendMessageBatch over HTTP + SigV4, the row as JSON or one column as the body, a FIFO queue's group and deduplication id from columns; what SQS fails on its side is sent again), Azure Service Bus (REST batches of up to 256 KiB, the row as JSON or one column as the body, message and session ids from columns; a busy namespace is asked again), MQTT (one message a row, to a fixed topic or to one from a column, retained if asked; at QoS 1 the broker acknowledges every message before the run succeeds) | Available |
+| **Vector / AI databases** | pgvector, Pinecone (`/vectors/upsert`), Qdrant (`/points` PUT), Weaviate (`/v1/batch/objects`), Milvus (`/v1/vector/insert`), Chroma (`/upsert` of id, embedding and document, the other columns as metadata; the collection made if it is not there) | Available |
+| **Vector / AI databases** | LanceDB | Preview (need vendor SDK) |
 
 Database sinks support an optional **dead-letter (validate-before-insert)** step: rows that do not match the declared column types are split off to a dead-letter file (parquet / csv / json) and only the clean rows are inserted.
 
 ### Control flow
 
-**18 control-flow components available today.**
+**24 control-flow components available today.**
 
 | Component | What it does |
 |---|---|
@@ -3723,13 +3974,18 @@ Database sinks support an optional **dead-letter (validate-before-insert)** step
 | **Throttle** | Inter-stage delay derived from a rows-per-second target |
 | **Set Run Variable** | Work out a value while the run is under way and let later steps read it as `${name}` (`ctl.setvar`), in this pipeline and in the jobs it goes on to run. Wired to rows the expression is read against them and the first row decides, so use an aggregate to read the whole input; wired to nothing it stands on its own. The value is held in the run's own database, so it survives whichever way the engine executes the stages |
 | **Checkpoint** | Pass rows through and also write a parquet snapshot to a path |
+| **File Operation** | Copy, move or delete one file, such as staging a file between a landing area and a working area, the same way on every platform (`ctl.file`) |
 | **Dead Letter Queue** | Terminal sink for rejected rows (JSON / CSV / Parquet) |
 | **Run Pipeline** | Inline-execute another pipeline file (`ctl.runpipeline`) |
+| **Trigger Pipeline** | The same as Run Pipeline, under the name other ETL tools give it (`ctl.trigger`) |
 | **Run Job** | Call a child pipeline (picked from the workspace) passing parent context variables; chain several to build a Master Job (`ctl.runjob`). The child runs in its own temporary database. It can take the caller's input rows (**Pass this node's input rows**, read in the child as `${DUCKLE_INPUT}`, for example by a Parquet source) and hand rows back (**Take the rows the child returns**, written by the child to `${DUCKLE_RETURN}`). With both on, a child is a reusable block that several pipelines call |
+| **Sub-flow** | Run another pipeline as one step of this one, its rows passing through it: a reusable piece several pipelines share, like a Talend joblet. Its ways in and out are the sub-flow's **Sub-flow input** and **Sub-flow output** nodes, which become this node's ports by name. Before the run is planned, the sub-flow's steps take the node's place, so the plan, previews and masking see every step, and a sub-flow can call another (`ctl.subflow`) |
+| **Sub-flow input** | A sub-flow's way in: the rows a calling pipeline wires to its port. Run on its own, the sub-flow reads the sample file set here instead, so it can be previewed and tested by itself (`ctl.subflow.in`) |
+| **Sub-flow output** | A sub-flow's way out: the rows a calling pipeline takes from its port (`ctl.subflow.out`) |
 | **Parallelize** | Run the downstream branches wired to its outputs concurrently; branches are unlimited (`ctl.parallelize`) |
+| **Sequence Anchor** | Does no work itself: ordering links attach to it, to say what runs after it or what must finish first. It never joins the data flow (`ctl.anchor`) |
 | **Iterate** | Run a sub-pipeline N times with `${ITER_INDEX}` substitution |
 | **For Each** | Run a sub-pipeline once per input row with `${ITER_ITEM_<FIELD>}` substitution; an optional item key column names each run so per-row watermarks stay separate |
-
 | **Try / Catch** | Install a fallback sub-pipeline if the wrapped stage fails |
 | **Retry** | Per-stage retry policy (configure on Advanced tab) |
 | **Log Message** | Emit an info log line (`{rows}` = upstream count), pass rows through (`ctl.log`) |
@@ -3750,6 +4006,21 @@ levels down. A value named on the call itself still wins, since naming one there
 a parent says which value to run the child with. A name whose value came out NULL is
 not passed: it has no value, and an unset `${...}` is left as it is rather than arriving
 as the word NULL.
+
+A **sub-flow** is a pipeline made to be one step of others. Inside it, a **Sub-flow
+input** node stands for the rows a caller wires in and a **Sub-flow output** node for
+the rows it hands back, each named by its port (`main` unless set). In the caller, a
+**Sub-flow** node picks the pipeline and shows one port per input and output, by those
+names. Before the run is planned, the sub-flow's steps take the node's place, so they
+run as steps of the caller, named `<node>__<step>` in its previews and run log, and the
+plan, its SQL and masking see every one. A sub-flow can call another; one that calls
+itself, directly or through others, is refused. Its file is read the way a Run Job's
+child is, so the workspace's context variables, `${workspace}` and whatever the caller
+was handed (a For Each item's variables, say) all reach its steps. To make one from
+steps you already have, select them, right-click and choose **Save as a sub-flow**:
+they move into a new pipeline beside this one, wired through inputs and outputs, and a
+Sub-flow node takes their place. Give a Sub-flow input a sample file to preview and test
+the sub-flow on its own.
 
 A sub-pipeline runs under its own name, so its run log lands in
 `logs/<child>/` and an `xf.incremental` watermark inside it is saved to
@@ -3883,7 +4154,7 @@ Every node has an **Advanced** tab with fields the engine honours at run time:
 | **One REST node per parent row** | Real APIs are rarely one endpoint: `/companies` gives you ids, and the data you want is at `/companies/{id}/officers`. Give `src.rest` a *URL per upstream row* and wire a parent into its input, and it makes one request per row, substituting `{column}` from that row, unioning every result into its one output table. The shared connection, the single OAuth mint, the auth headers and all five pagination strategies are reused per request rather than re-done. *Carry upstream column* stamps the parent's key onto each child row so the two can be joined back together, and chaining three nodes main-to-main gives three real relations rather than one opaque loop. Unwired, the node is the plain source it has always been |
 | **Runs that outlive the request** | A backfill can run for hours, and a synchronous HTTP call is the wrong place to keep it: clients, proxies and load balancers all time out while the pipeline is still legitimately working. `POST /api/run/async` answers `202` with a `runId` straight away; `GET /api/run/status?runId=` reports `queued`, `running` or `finished` with the pipeline's own status; `DELETE /api/run?runId=` cancels, which is polled at every stage boundary and kills the active DuckDB child so even a long query stops promptly. Every run record now carries the id it was accepted under, so a console that restarted mid-run can still answer for it. `POST /api/run` is unchanged for anything that wants to wait |
 | **HTML as a source** | A great deal of public data is published only as HTML: registries, filing pages, results tables. `src.html` reads a local file or an http(s) URL and turns it into rows by CSS selector. Name a column per sub-selector (`a@href` reads an attribute), or leave the columns empty and let a table be a table: the `th` cells name the columns and each `tr` is a row. Parsed with a tolerant HTML parser, so the unclosed tags and unquoted attributes real pages carry - and that the strict XML reader rejects outright - are fine. A selector that does not parse fails the run naming it, rather than quietly producing a table of nulls |
-| **HTTP transport, set once** | Proxies, timeouts and a User-Agent are transport, not credentials, and every HTTP-backed component wants the same ones. A saved **HTTP transport** connection carries a proxy, a read timeout, a connect timeout and a User-Agent, and `src.rest` and `src.html` reference it alongside their auth connection, so a corporate proxy is one edit rather than one per node. What a node sets itself still wins. Every request in the engine also now has deadlines: a connect timeout of 30s and a read timeout of 300s, both overridable with `DUCKLE_HTTP_CONNECT_TIMEOUT` and `DUCKLE_HTTP_READ_TIMEOUT`. They are per-read, not per-transfer, so streaming a large file is unaffected while a dead socket can no longer park a stage indefinitely - which matters more now that AI stages keep several requests in flight |
+| **HTTP transport, set once** | Proxies, timeouts and a User-Agent are transport, not credentials, and every HTTP-backed component wants the same ones. A saved **HTTP transport** connection carries a proxy, a read timeout, a connect timeout, a User-Agent, a request pace and cookie keeping, and `src.rest` and `src.html` reference it alongside their auth connection, so a corporate proxy or an API's rate limit is one edit rather than one per node. What a node sets itself still wins. Every HTTP source waits out a 429 or a 503 as the server asks (`Retry-After`) and sends the request again, up to five times; any other error is never sent twice, since the server may have acted on it. **Max requests per second** spaces a node's requests across its pages and its parallel requests, and **Keep cookies** sends back the cookies the server sets, for that node's run only. Every request in the engine also now has deadlines: a connect timeout of 30s and a read timeout of 300s, both overridable with `DUCKLE_HTTP_CONNECT_TIMEOUT` and `DUCKLE_HTTP_READ_TIMEOUT`. They are per-read, not per-transfer, so streaming a large file is unaffected while a dead socket can no longer park a stage indefinitely - which matters more now that AI stages keep several requests in flight |
 | **Server-sent events** | An endpoint that answers with `text/event-stream` - a JSON-RPC or MCP-style API, or a feed of records - is read by `src.rest` as events: each event's `data:` lines are one JSON document, and **Response path** is walked in each, so a feed gives a row per event and a JSON-RPC call gives the event that carries its `result`. A response the server labels `text/event-stream` is read this way without being asked; **Response format: Server-sent events** reads a server that labels it otherwise. An event whose data is not JSON (such as `[DONE]`) fails the run and names the event rather than being dropped. The response has to end: a stream that stays open for ever is a streaming source, not a request |
 | **PDF pages as rows** | A great deal of data engineering starts from documents, not tables: filings, annual accounts, invoices, regulatory publications. `src.pdf` gives one row per page - `document_id`, `page_number`, `text`, `has_text_layer`, `width`, `height` and the document's own metadata - from a file or a whole folder, using the text layer the PDF already carries. `document_id` is the same value `src.artifact` puts in `uri`, so a file listing and its pages join without translation. **Wire an artifact relation into it** and the documents are whatever those rows name rather than a configured path, so `src.changed -> Copy Artifact -> PDF pages` is one pipeline: each page carries `document_uri` and the `source_sha256` carried from the row, which is what makes the raw bytes and the parsed rows the same provenance chain. A remote document is fetched to a temporary file because a PDF reader seeks - its cross-reference table is at the end - one document at a time, removed as soon as it has been parsed, so the bound is one document rather than the corpus. With nothing wired in it reads its path exactly as before. There is no OCR, deliberately: rasterising a scanned page needs a native rendering engine and per-language trained data, which would end the self-contained cross-OS build. A scanned page arrives with `has_text_layer` false instead, which is what lets you filter those pages out and route them to whatever OCR you already run |
 | **Model cards, not a model store** | Once a pipeline can train a model it needs to answer which model produced this output, and where it lives. `snk.model` records a card - the artifact URI your training script wrote, plus whatever metrics, framework and hashes it reported - to `<folder>/<name>/<version>.json`, with a `latest.json` pointer beside it; `src.model` reads one back as a row, addressed as `name@version` or `name@latest`. The engine never touches the model bytes and never loads a model: the row carries the URI and your Python stage does the rest. What it does add is the part a convention cannot - the card is written only if the whole run succeeded, so a training pipeline that fails afterwards never registers a model and a failed retrain never moves the pointer off the model that still works |
@@ -3922,11 +4193,13 @@ Models inherit the quality of their inputs. RAG indexes, embedding stores, and t
 
 ## Engines
 
-Duckle ships a thin shell and installs its engines on first launch.
+Duckle ships a thin shell and installs its engines on first launch. When a
+release pins a newer DuckDB, the desktop upgrades it before it opens; a DuckDB
+you chose through `DUCKLE_DUCKDB_BIN` is left as it is.
 
 | Engine | Role | Status |
 |---|---|---|
-| **DuckDB** | Default execution engine: analytics, file formats, cloud reads, SQL pushdown. Tracking **v2.0.0** (LTS, latest stable). A lock-free single-SELECT read (`Engine::query`) powers dives. | Working |
+| **DuckDB** | Default execution engine: analytics, file formats, cloud reads, SQL pushdown. Tracking **v2.0.1** (LTS, latest stable). A lock-free single-SELECT read (`Engine::query`) powers dives. | Working |
 | **Duckie AI Assistant** | Local chat assistant via **llama.cpp** + **Qwen 2.5 Coder 1.5B GGUF**. Downloads ~1.1 GB and needs no network once installed, or point it at your own OpenAI-compatible endpoint and skip the download entirely. Managed as a `llama-server` subprocess exposing an OpenAI-compatible API on `127.0.0.1`. | Installable |
 | **SlothDB** | Alternate embedded analytical engine ([SouravRoy-ETL/slothdb](https://github.com/SouravRoy-ETL/slothdb)), installed the same way and selectable per pipeline. | Installable |
 | **Native** | In-process Rust streaming / incremental engine. | Planned |
@@ -3937,19 +4210,40 @@ When the installer downloads the DuckDB CLI it also pre-fetches the extensions D
 
 `httpfs` (S3 / GCS / HTTP), `azure` (Azure Blob native), `sqlite`, `postgres`, `mysql`, `excel`, `iceberg`, `delta`, `ducklake`, `vss`, `fts`.
 
+### Pinned downloads, and installing offline
+
+Everything the installer downloads to run is pinned to a SHA-256 by its exact URL: the DuckDB CLI for each platform, SlothDB, llama.cpp, uv, dbt Fusion and every Duckie model. A download that does not match its pin is deleted and refused, and so is one with no pin at all. A test walks every URL each supported platform can request, so a version bump without its checksums fails in CI rather than on your machine. Each URL names a fixed version or revision (uv 0.13.8, dbt Fusion v2.0.11, a Hugging Face commit per model), since a checksum against `latest` would only turn a swapped file into a failed install.
+
+For a machine with no internet, put the files in a folder and point `DUCKLE_ARTIFACT_DIR` at it. Each is found by the name it is published under, checked against the same pin, and nothing is fetched. `DUCKLE_OFFLINE=1` forbids downloads outright, including the extension pre-fetch above: an install that needs a file the folder does not have says which one, and where it is published.
+
+### GPU acceleration (NVIDIA Sirius)
+
+DuckDB 2.0.1 ships Sirius, the GPU engine NVIDIA builds for DuckDB, as a core extension. With GPU acceleration on, every DuckDB process a run starts loads it, and Sirius runs the queries it supports on the GPU and leaves the rest on DuckDB's CPU engine.
+
+| | |
+|---|---|
+| **Where** | Linux on x86-64 or arm64 (glibc) with a Turing or newer NVIDIA GPU and a driver for CUDA 12.8 or newer. DuckDB builds no Sirius for Windows, macOS or musl, so runs there use the CPU, and Settings says why. |
+| **Setting** | **Auto** (the default) loads Sirius wherever it starts; **On** fails a run that cannot use the GPU; **Off** never loads it. On the desktop it is in Settings, Power mode; for the runner `--gpu auto\|on\|off`; for MCP, `run_pipeline`'s `gpu`; everywhere, `DUCKLE_GPU`. The web editor does not offer it, and `duckle-runner web` starts with it off. |
+| **First use** | Before a process's first run on a machine with an NVIDIA driver, Duckle checks once that Sirius starts, which downloads its GPU backend the first time: about 0.7 GB for a CUDA 13 driver, 1.2 GB for CUDA 12. Where it cannot start, runs use the CPU (under On they fail) and the run log says why. `DUCKLE_OFFLINE=1` or a network policy stops the download, so install the backend beforehand on such a machine: `duckle-runner gpu` makes the check, downloads what it needs, and prints what it found. |
+| **Cost** | Loading Sirius adds about 1.2 s to each DuckDB process that loads it (0.04 s without), measured on an RTX 4050 Laptop. A run that executes stage by stage pays it once per stage. |
+| **Memory** | Sirius claims most of the GPU when it starts, so one run at a time has it, machine-wide: a run that starts while another has it uses the CPU, or under On fails saying so. Duckle gives Sirius a config of its own with fixed sizes, 80% of the GPU's memory and a quarter of RAM for pinned buffers, because Sirius sizes its defaults from the NUMA node and does not start at all on WSL2 and many VMs and containers. A `sirius.yaml` of your own (`SIRIUS_CONFIG_FILE`, the working folder, or `~/.sirius/`) replaces it. |
+| **Containers** | Start the container with the GPU (`--gpus all`) and allow `io_uring`, which Sirius needs and Docker's default seccomp profile blocks (`io_uring_setup`, `io_uring_enter`, `io_uring_register`). |
+
+**Today Sirius runs nothing on the GPU through the DuckDB CLI.** Measured with DuckDB 2.0.1 and the Sirius backend DuckDB distributes for it (RTX 4050 Laptop, CUDA 13.1): it starts, but declines every scan, of DuckDB tables and Parquet alike ("Table function 'seq_scan' is not supported in Sirius (unverified callbacks, overload or bind data)"), so each query falls back to the CPU and a run pays only the start-up cost. Sirius checks DuckDB's scan functions against the symbols of the program it is loaded into, and its fix for the official CLI ([sirius-db/sirius#2174](https://github.com/sirius-db/sirius/issues/2174)) does not yet cover the 2.0.1 CLI Duckle runs. Duckle's check includes a trial query that has to run on the GPU, and the run log and Settings report its refusal, so they show the day an update fixes it. Until then, Off skips the start-up cost.
+
 ### Moving to DuckDB 2.0
 
-Duckle pins DuckDB 2.0.0 (LTS). Most of what changes is invisible, but these you may notice, each measured against 1.5.5:
+Duckle pins DuckDB 2.0.1 (LTS). Most of what changes is invisible, but these you may notice, each measured against 1.5.5:
 
 | What | On DuckDB 2.0 |
 |---|---|
 | A `.duckdb` file Duckle creates | Unchanged: still written in the 1.5 storage format, so DuckDB 1.5 and newer open it. DuckDB 2.0 on its own writes a format no 1.x can open; Duckle starts the CLI at storage version 1.5. A file that already exists keeps its format. |
 | A **DuckLake** whose catalog is a DuckDB file | The first write upgrades the catalog file, and DuckDB 1.x can no longer attach the lake. Reading it changes nothing. A catalog in PostgreSQL, SQLite or MySQL is not a DuckDB file, so this does not apply to it. Moving the catalog to DuckLake 1.1 stays opt-in: add `AUTOMATIC_MIGRATION` = `true` under Catalog parameters. |
-| The **merge** write mode | A source with two rows for one key fails ("cannot affect the same target row more than once"), where 1.5 kept the first silently. Deduplicate before the sink. |
+| The **merge** write mode | Two input rows for one key are refused, and the error names the key ("more than one input row has the key id=1"), whether or not that key is already in the table. Duckle checks this itself: DuckDB 1.5 kept the first row silently, 2.0.0 refused only a key already in the table, and 2.0.1 refuses neither, so which row's values land is not defined. A key with a NULL in it never matches, so each such row is inserted. Deduplicate before the sink. |
 | A **Quack** server still on DuckDB 1.5 | Not reachable: the protocol changed in both directions (a 2.0 client gets HTTP 500 from a 1.5 server, and a 1.5 client cannot read a 2.0 server's reply). Upgrade the server along with Duckle. Against a 2.0 server, reading, writing and token checks work as before. |
 | A **PostgreSQL** server that does not answer | The extension tries to connect twice before it gives up, so a failure takes two connect timeouts. |
 | An **Intel Mac** | DuckDB 2.0 builds no community extensions for Intel Macs, where 1.5.5 did. The SQL Server sink's Bulk write loads one (`mssql`), so on an Intel Mac untick Bulk write, which writes through Duckle's own SQL Server driver instead; a SQL node's `loadExtensions` cannot name one there either. Every core extension is still published for it. |
-| **Your own SQL** (SQL nodes, custom SQL) | `x -> x + 1` lambdas are refused: write `lambda x: x + 1`. `~` and `!~` match anywhere in the string; use `regexp_full_match` for a whole-string match. `//` and `%` by zero raise an error. An untyped `NULL` column keeps the `"NULL"` type. A `NEAREST` join in a SQL node needs Materialize set to Memory (or another option that reads once): Duckle keeps its run database in the 1.5 format, where DuckDB 2.0 cannot store one as a view (the Nearest Join node does this itself). |
+| **Your own SQL** (SQL nodes, custom SQL) | `x -> x + 1` lambdas are refused: write `lambda x: x + 1`. `~` and `!~` match anywhere in the string; use `regexp_full_match` for a whole-string match. `//` and `%` by zero raise an error. An untyped `NULL` column keeps the `"NULL"` type. A `NEAREST` join in a SQL node needs Materialize set to Memory (or another option that reads once): Duckle keeps its run database in the 1.5 format, where DuckDB 2.0 cannot store one as a view (the Nearest Join node does this itself). On 2.0.1, a `MERGE` or `UPDATE ... FROM` whose target row matches several source rows runs again where 2.0.0 refused the `MERGE`, and which source row's values land is not defined: deduplicate the source. |
 
 The CLI's new "agent mode", which changes its output when an AI agent runs it, is turned off for Duckle's own runs, so nothing changes when Duckle itself runs under one.
 
@@ -4052,7 +4346,7 @@ src.git (mode=log, maxRows=10000)
   -> snk.csv (path=author-stats.csv)
 ```
 
-More examples live in [`samples/`](samples) - drop the pipeline files into a workspace and open them. Runnable example workspaces exercised in CI live in [`examples/`](examples) - `starter-workspace` covers the basics (its input data is generated by `gen_samples.sql`, not committed) and `flow-control` covers the `ctl.*` components against the committed `data/orders.csv`.
+More examples live in [`samples/`](samples) - drop the pipeline files into a workspace and open them. Runnable example workspaces exercised in CI live in [`examples/`](examples) - `starter-workspace` covers the basics (its input data is generated by `gen_samples.sql`, not committed), `flow-control` covers the `ctl.*` components against the committed `data/orders.csv`, and `use-cases` runs the use cases from [duckle.org/use-cases](https://duckle.org/use-cases.html): four systems joined in one visual Map, a change feed mirrored with upserts and deletes and checked by a quality gate, a million-row rollup, and a paged REST API to Parquet, with `duckle test` cases for the change feed.
 
 ---
 
@@ -4214,7 +4508,8 @@ For Claude Desktop and other clients, add it to `mcpServers`:
 }
 ```
 
-Tools: `list_components`, `get_component_schema`, `create_pipeline`,
+Tools: `list_components`, `get_component_schema`, `list_workspace_files`,
+`inspect_source`, `create_pipeline`,
 `validate_pipeline`, `run_pipeline`, `list_pipelines`, `read_pipeline`,
 `read_run_logs`, `build_pipeline`, `list_connections`, `create_connection`, `backfill_list`, `backfill_set`, `backfill_clear`.
 `run_pipeline` / `build_pipeline` need a DuckDB binary (`DUCKLE_DUCKDB_BIN`);
@@ -4424,7 +4719,7 @@ Yes, free + open source. Dual-licensed **MIT OR Apache-2.0**. You can use it com
 <details>
 <summary><b>Is Duckle an open-source alternative to Fivetran or Airbyte?</b></summary>
 
-It covers similar ground - moving data across 190 sources and destinations - but locally, with nothing to host and no per-row, per-connector, or per-seat billing. Pipelines are built visually or from plain English and compile to readable DuckDB SQL that runs wherever you deploy it: a laptop, a server, CI or a container. The trade-off is scope: Duckle does not split one query across a cluster, so for warehouse-scale replication you push the work down into the source system or point the output at the system that scales.
+It covers similar ground - moving data across 236 sources and destinations - but locally, with nothing to host and no per-row, per-connector, or per-seat billing. Pipelines are built visually or from plain English and compile to readable DuckDB SQL that runs wherever you deploy it: a laptop, a server, CI or a container. The trade-off is scope: Duckle does not split one query across a cluster, so for warehouse-scale replication you push the work down into the source system or point the output at the system that scales.
 
 </details>
 
@@ -4438,7 +4733,7 @@ Yes. Duckle executes on the embedded DuckDB engine, so there is no vendor wareho
 <details>
 <summary><b>How is Duckle different from Airbyte, dbt, or Talend?</b></summary>
 
-Airbyte focuses on hosted extract-and-load connectors; dbt focuses on SQL transformation; Talend is a heavyweight GUI suite (its free Open Studio edition was discontinued in early 2026). Duckle is a single open engine that does extract, transform, and load together - write it in Python, wire it from connectors, or draw it on a canvas - compiles to DuckDB SQL, and can also run dbt on DuckDB inside the same tool. One format, one engine, running on your own infrastructure rather than a vendor's, with no per-row billing.
+Airbyte focuses on hosted extract-and-load connectors; dbt focuses on SQL transformation; Talend is a heavyweight GUI suite (its free Open Studio edition reached end of life on 31 January 2024). Duckle is a single open engine that does extract, transform, and load together - write it in Python, wire it from connectors, or draw it on a canvas - compiles to DuckDB SQL, and can also run dbt on DuckDB inside the same tool. One format, one engine, running on your own infrastructure rather than a vendor's, with no per-row billing.
 
 </details>
 
@@ -4541,6 +4836,9 @@ See the [Contributing](#contributing) section and `crates/duckdb-engine/src/plan
 | **"Couldn't download Duckie AI Assistant (HTTP 404)"** | Pinned llama.cpp build temporarily unavailable from upstream | Bump `LLAMACPP_BUILD` in `apps/desktop/src/engine_manager.rs` to a recent stable, rebuild |
 | **Linux: app won't launch, missing libwebkit** | WebKitGTK 4.1 isn't installed | `sudo apt install libwebkit2gtk-4.1-0` (Debian/Ubuntu) or your distro's equivalent |
 | **macOS: "App can't be opened because Apple cannot check it"** | Gatekeeper, unsigned binary | Right-click the binary -> Open -> Open Anyway |
+| **Windows: Smart App Control blocks the app, with no "Run anyway"** | Smart App Control, unsigned binary. It has no per-app allow | Windows Security -> App & browser control -> Smart App Control settings -> Off. Recent Windows 11 updates let you turn it back on later; on older builds it stays off until Windows is reset |
+| **REST: "the server redirects to ..."** | The URL answers with a redirect, and a request that carries a body (or a REST sink's rows) is not sent on through one, since the body would be dropped on the way. A 303 is still followed, with a GET, as it asks | Set the node's URL to the address the message names |
+| **REST: the server answers as if the request body were empty** | The node's **Method** is GET, which the form starts on, and many servers ignore a GET's body | Set **Method** to POST (or PUT). The error says when a GET carried a body |
 | **Pipeline runs but a connector errors with "extension not loaded"** | Lazy-loaded extension (e.g. `spatial`) downloaded mid-run and failed | Run `duckdb :memory: -c "INSTALL spatial; LOAD spatial;"` from a terminal to pre-install; relaunch Duckle |
 | **Chat panel says "AI engine not registered"** | Old version of Duckle before AI shipped (pre-v0.0.10) | Update to latest release |
 | **Duckie generates a pipeline but Insert doesn't put anything on the canvas** | Active pipeline tab has been closed; nothing to insert into | Open a pipeline (or create a new one) before clicking Insert |
@@ -4601,6 +4899,210 @@ gh release edit vX.Y.Z --draft=false --latest
 ```
 
 ---
+
+## What's new in v0.9.1
+
+**Swarm mode**, **DuckDB 2.0.1**, **GPU acceleration through NVIDIA Sirius** on
+Linux, and fixes for a desktop app that never offered its DuckDB an upgrade
+(#410), a run that could write its rows twice (#406), REST APIs that take
+their page in a POST body (#407), and editors that blanked the app (#408).
+Read *Before you upgrade* first.
+
+- **Swarm mode.** Give it a mission, and a crew of agents builds the pipeline
+  on the canvas in front of you, in six stages: Discover reads the data,
+  Design plans the pipeline and the quality gates that will prove it, Build
+  writes it, Test runs it and checks every gate, Repair fixes what failed, and
+  Review reports back. The crew has no fixed size: add any number of agents
+  to any stage, and the reading stages run theirs side by side. Claude
+  through your Anthropic account or an API key, Hugging Face, OpenAI,
+  OpenRouter, any OpenAI-compatible endpoint, or a local model through Ollama
+  or LM Studio. Desktop and web editor. See
+  [Swarm mode](#swarm-mode-a-goal-in-a-tested-pipeline-out). MCP gains the two
+  tools it reads data with: `list_workspace_files` and `inspect_source`. A
+  model that stalls cannot hang a run.
+- **Before you upgrade.** Duckle now runs DuckDB 2.0.1, and so does the pip
+  package, which had stayed on 1.5.5 (its macOS wheels need macOS 12 or
+  newer). On the desktop, an older DuckDB now has to be upgraded before the
+  app opens. From v0.8.0 none was offered the upgrade: the app took its own
+  DuckDB for one you had chosen yourself, so an install kept the DuckDB it
+  first downloaded, 1.5 included, and loaded that version's extensions
+  (#410). Offline, put the 2.0.1 archive in `DUCKLE_ARTIFACT_DIR` first; a
+  DuckDB you chose through `DUCKLE_DUCKDB_BIN` is left as it is. The merge
+  write mode refuses two input rows for one key, now also when the key is new
+  to the table: DuckDB 2.0.1 stopped refusing them, and which row's values
+  landed was not defined. A `MERGE` or `UPDATE ... FROM` in your own SQL
+  changed the same way, so deduplicate its source. GPU acceleration is on by
+  default where it can be: on Linux with an NVIDIA driver, the first run
+  downloads Sirius's GPU backend (0.7 to 1.2 GB), and each DuckDB process a
+  run starts takes about 1.2 s longer. Set it to Off in Settings, with
+  `--gpu off`, or with `DUCKLE_GPU=off` to skip both.
+- **GPU acceleration (NVIDIA Sirius).** DuckDB 2.0.1 ships Sirius, NVIDIA's GPU
+  engine for DuckDB, and on Linux (x86-64 or arm64) with an NVIDIA GPU a run
+  can load it: Auto wherever it starts, On fails a run that cannot use the
+  GPU, Off never. It is in Settings (Power mode), `duckle-runner --gpu`, MCP
+  `run_pipeline` and `DUCKLE_GPU`, and `duckle-runner gpu` shows what a run
+  would find. DuckDB builds no Sirius for Windows or macOS, where runs use the
+  CPU and Settings says why. **Today it runs nothing on the GPU through the
+  DuckDB CLI**: measured on an RTX 4050 with DuckDB 2.0.1, Sirius declines
+  every scan and each query falls back to the CPU, and the run log and
+  Settings say so until an update fixes it. See
+  [GPU acceleration (NVIDIA Sirius)](#gpu-acceleration-nvidia-sirius).
+- **A failed save no longer means rows twice (#406).** A run that wrote its
+  output but could not save its position left the next run to read those rows
+  again, and a sink that appends held them twice. The position it reached is
+  now kept beside the state file and put in place before the next run reads
+  anything; while that cannot be done, the run does not start.
+- **REST.** An API that takes its page in the POST body is paged there: write
+  `{offset}`, `{page}` or `{page_size}` in Request body (#407). A missing
+  more-pages flag names the page, the request and the start of what came
+  back, and a records pointer that finds no list says what it found (#405).
+- **Also fixed.** Opening a routine or a document no longer blanks the app
+  (#408). A SQL node loads DuckDB 2.0.1's new core extensions (`glue`,
+  `legacy_parser`, `sirius`) from the core repository. `url` moves to 2.5.9
+  (RUSTSEC-2026-0592) and `cookie` to 0.18.3 (RUSTSEC-2026-0594).
+
+---
+
+## What's new in v0.9.0
+
+82 commits. **38 more components run today**, change data capture from MySQL,
+SQL Server and MongoDB among them, and **a pipeline can be one step of
+others**. Read *Before you upgrade* first: the desktop scheduler now catches up
+the runs it missed, and a policy's domain allowlist now covers database hosts.
+
+- **Before you upgrade.** The desktop app now follows each cron schedule's
+  misfire policy, as `duckle serve` does: opened after being closed, or woken
+  from sleep, it runs what `latest` or `all` says it missed, and records what
+  `skip` passed over. A policy's `network.allowedDomains` now holds a
+  database's host to the list as well, so a pipeline whose database is not on
+  it is refused when it is planned. Every file the desktop downloads (the
+  DuckDB CLI, uv, dbt Fusion, the Duckie models) is pinned to a SHA-256, and
+  one without a pin is refused instead of installed with a warning;
+  `DUCKLE_ARTIFACT_DIR` installs from a folder, offline. A TSV sink now writes
+  with the quote character its form shows, so one saved with None writes its
+  values unquoted.
+- **New connectors.** Change data capture from MySQL and MariaDB (the binary
+  log), SQL Server (its CDC tables) and MongoDB (change streams). MQTT, Azure
+  Service Bus, Amazon SQS and Pulsar, read and write; Azure Event Hubs; every
+  partition of a Kafka topic and every shard of a Kinesis stream, and a Kinesis
+  sink. LDAP and Active Directory. InfluxDB (SQL or InfluxQL in, line protocol
+  out), Trino, Starburst and Presto, and Apache Druid (#23). Google Sheets read
+  and write, Excel Online, Chroma, Pinecone, gRPC through the server's
+  reflection, and IMAP signed in with OAuth2. ORC and Arrow IPC / Feather files
+  read and write, and EDI interchanges (X12 and EDIFACT) read. The Delta sink
+  upserts, updates and deletes by key, on object storage too (#390). A
+  WebSocket server sink broadcasts the rows of a follow loop (#292).
+- **Raw text and SQL of your own.** A Raw text sink writes one column as plain
+  lines, each value as it is. A SQL statements sink runs your own statements
+  on the upstream rows, named `input`: a `COPY ... TO` in any format DuckDB
+  writes, an `INSERT` into an attached database. A SQL query source reads what
+  a query returns. CSV and TSV sinks take a quote character (double, single or
+  None) and an escape character. **Load extensions** installs a community
+  extension (h3, a5, opendal) from the community repository, and a `COPY` or an
+  `INSTALL` in Inline SQL is answered with what to use instead.
+- **Sub-flows.** A Sub-flow node runs another pipeline in place, its rows
+  passing through it, the way a Talend joblet does. Sub-flow input and output
+  nodes name its ports, and the run panel names its steps.
+- **The editor.** Group steps into named frames that move and collapse
+  together. After a run, click a link to see the rows that went down it, and
+  stop an editor run at a breakpoint. A GEOMETRY column draws on a map, over
+  tiles from a server you name (#372). Deleting a pipeline, folder or
+  connection moves it to a recycle bin, its secrets still encrypted. All 59
+  interface languages are complete (#378).
+- **Scheduling.** A schedule says what becomes of an occurrence that comes due
+  while its last run is still going: skip (the default, and what every schedule
+  did), queue, replace or allow, on `duckle serve` and the desktop alike. The
+  console's Run button takes the run lock a scheduled run takes.
+- **HTTP sources.** A 429 or a 503 is sent again after the wait the server asks
+  for, requests can be paced and keep cookies, an API's own more-pages flag is
+  followed (#399), a redirect never drops a request body (#398), and the
+  GraphQL sources read a paged connection to the end.
+- **Security.** The SQLite behind the serve console's accounts, sessions and
+  API keys moves to 3.54.1 (RUSTSEC-2026-0459), on Linux too, where a build
+  flag had linked the system's older SQLite in its place. lettre moves past
+  six SMTP advisories for the email sink. A credential typed into a header or
+  another key-value field is treated as one: refused on deploy, scrubbed from
+  logs, masked by MCP. `duckle-runner policy check` checks every pipeline
+  against the effective policy, and a policy denying `code.sql` denies the SQL
+  source and sink too.
+- **Also fixed.** Typing in a Settings field keeps going (#400). A source's
+  preview shows its run columns once its schema is out of date (#364). The
+  console keeps a Schedules row's unsaved edits through its refresh. The
+  canvas's steps no longer show through the other tabs. `xf.cdc.diff`'s
+  deletes reach the sinks and count in the Diff Summary. The Data Generator's
+  columns no longer move in lockstep. Druid arrays and nested columns arrive as
+  their own types, and MQTT on macOS names the rows a broker left
+  unacknowledged.
+
+## What's new in v0.8.0
+
+111 commits. **DuckDB 2.0 runs underneath now, and interval schedules run on
+the clock**, so read *Before you upgrade* first. Beyond that: several servers can
+share a workspace, a Data Generator and a Tests tab, a canvas that shows row
+counts and takes notes, Kev as a Classify engine, and a fix for an FTP or SFTP
+upload that could send another run's rows under a green status.
+
+- **Before you upgrade.** Interval schedules now run on the clock in UTC: every
+  15 minutes means :00, :15, :30 and :45, and every 24 hours means midnight, so
+  every interval schedule fires at a new time, on one server as much as on
+  several. DuckDB moves to 2.0.0. A `.duckdb` file Duckle creates still opens in
+  DuckDB 1.5, but your own SQL may need changes (`x -> x + 1` lambdas are
+  refused, `~` matches anywhere in the string, division by zero raises an
+  error), a merge sink fails on two source rows for one key instead of keeping
+  the first, the first write to a DuckLake whose catalog is a DuckDB file
+  upgrades it past what DuckDB 1.x can attach, and a Quack server still on 1.5
+  cannot be reached. [Moving to DuckDB 2.0](#moving-to-duckdb-20) lists every
+  difference, each measured.
+- **Several servers on one workspace.** Each schedule occurrence is claimed
+  before it runs, by `serve` and by the desktop scheduler alike, so it runs once
+  however many are looking. A run accepted by one server can be followed and
+  cancelled through another, and what a dead replica was running is marked
+  interrupted within about a minute instead of reading as running until a
+  restart. The servers have to share one host for now.
+- **Test a pipeline where you build it.** A Data Generator node
+  (`src.generate`) makes believable fake rows (names, emails, addresses,
+  companies, phone numbers, network values, numbers and dates), the same rows
+  for the same seed, so a pipeline can run without what it connects to. The
+  Tests tab, in the desktop app and the web editor, writes test cases from any
+  node and runs them through the same harness as `duckle test`. `qa.assert`
+  states a condition the rows must meet.
+- **The canvas.** After a run each node shows the rows it produced. Right-click
+  the canvas for a note kept beside the nodes. Align selected nodes and snap
+  them to a grid. Double-click a node to open its editor, or the visual mapper
+  for a Map. *Generate documentation* saves a pipeline as one self-contained
+  HTML page with nothing secret in it. Undo right after opening no longer
+  writes the starter pipeline over your file.
+- **New nodes and options.** Kev, a Jev-like decision model you run on your own
+  machine, is a third engine on Classify: no API key for a local server, an
+  answer that is always one of your labels, and its probability beside it.
+  Nearest Join, DuckDB 2.0's `NEAREST` as a node. Cast to VARIANT. Delta time
+  travel (`asOfVersion` / `asOfTimestamp`) and partitioned Delta tables. CSV,
+  TSV and JSON Lines sinks append (#367). A REST source reads server-sent
+  events (#365). A CSV source can detect whether its first row is a header.
+  `src.changed` chooses what a first run does with files already there, filters
+  by glob and modification time, takes a capped listing oldest first, and no
+  longer strands everything past `maxEntries` on S3 (#324). Run parameters bind
+  to a schedule and to each pipeline in a plan step, and editor runs check them
+  like every other surface (#317). A connection can be tested from its editor.
+- **Green runs that were wrong.** When two ran at once in one process, an FTP,
+  FTPS or SFTP upload could send the other run's rows under a green status,
+  two upserts with one upstream node id could corrupt each other's staging
+  table, and two runs of one Access read or dbt node shared temp files. Each
+  now has its own. A `.gz` or `.zst` file sink published plain text under the
+  compressed name, a regression in 0.7.4.
+- **Security.** Backfill and batch ids in the serve console are confined to
+  their store folders. A run parameter an operator supplies can no longer carry
+  SQL expression syntax. `connString` and a password written into a URL are
+  treated as credentials everywhere, and MCP's `read_pipeline` shows a typed
+  secret as `***` and refuses to write `***` back. Dependency advisories fixed
+  in russh, hickory, quinn-proto, rustls, zip, pageant, zstd and others.
+- **Also fixed.** Delete removes the item's file (#371). SQL Server autodetect
+  works in the desktop app (#375). The first-run screen honours
+  `DUCKLE_DUCKDB_BIN` (#373). ClickHouse strings through ADBC arrive as text
+  (#364). A `ctl.die` message names the offending row's columns (#366). A zoned
+  timestamp and a saved watermark no longer depend on the host's time zone
+  (#359). A DuckDB found on `PATH` starts. `duckle-runner --version` reports
+  the release.
 
 ## What's new in v0.7.4
 
@@ -4873,10 +5375,12 @@ Full notes: see the [v0.5.10 release](https://github.com/slothflowlabs/duckle/re
 
 A complete planned-component breakdown lives in [`docs/roadmap.md`](docs/roadmap.md). Highlights:
 
-- [ ] **Multi-shard Kinesis** and **Pulsar** streaming (Pulsar blocked on `protoc` at build time)
-- [ ] **Apache ORC** read / write (blocked on the Arrow version conflict between `orc-rust` and our workspace pin)
+- [x] **Multi-shard Kinesis** (shipped - "Read every shard" reads them all in turn)
+- [x] **Pulsar** streaming (shipped - over Pulsar's WebSocket API, so no `protoc`)
+- [x] **Apache ORC** read / write (shipped - `orc-rust` is on the engine's own Arrow version now)
+- [x] **Arrow IPC / Feather** read / write (shipped - files and streams through the arrow crates the engine already carries)
 - [x] **SFTP** source (shipped - `russh` + `russh-sftp` on the ring backend, password / key auth, host-fingerprint pin)
-- [ ] **OAuth-heavy SaaS** (Google Sheets, Excel Online, full Salesforce OAuth, Gmail / O365 IMAP)
+- [ ] **OAuth-heavy SaaS** (full Salesforce OAuth)
 - [ ] **Embedded Python / Rust** code stages (current code.* family: SQL, Shell, JavaScript, WebAssembly all ship)
 - [ ] **Hosted documentation site**
 - [ ] **Plugin marketplace** via the connector SDK

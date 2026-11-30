@@ -39,7 +39,7 @@ pub fn is_secret_prop_key(key: &str) -> bool {
     // and deploying and tells the author to replace a public URL with
     // ${ENV:NAME}. Matched as whole keys, because the needle list cannot
     // express "token but not tokenUrl".
-    const NAMES_SOMETHING_PUBLIC: [&str; 8] = [
+    const NAMES_SOMETHING_PUBLIC: [&str; 9] = [
         "tokenurl",
         "saslmechanism",
         "saslusername",
@@ -48,6 +48,9 @@ pub fn is_secret_prop_key(key: &str) -> bool {
         "maxoutputtokens",
         "inputusdpermilliontokens",
         "outputusdpermilliontokens",
+        // A DuckLake catalog parameter: the NAME of a stored secret, which the form
+        // recommends over typing the password. A pair name, as is_secret_pair_name reads it.
+        "meta_secret",
     ];
     if NAMES_SOMETHING_PUBLIC.contains(&k.as_str()) {
         return false;
@@ -58,12 +61,95 @@ pub fn is_secret_prop_key(key: &str) -> bool {
 /// What a lowercased property key contains when it holds a credential. Public
 /// so the build bundler refines this list rather than keeping its own copy:
 /// its copy had lost `passphrase`, and bundled an SSH key's passphrase as typed.
-pub const SECRET_NEEDLES: [&str; 18] = [
+pub const SECRET_NEEDLES: [&str; 21] = [
     "password", "passwd", "passphrase", "secret", "token", "apikey", "api_key",
     "privatekey", "private_key", "accesskey", "access_key", "accountkey",
+    // The object-store options delta-rs takes: `azure_storage_account_key` (alias
+    // `azure_storage_master_key`) and `google_service_account_key`.
+    "account_key", "master_key",
     "clientsecret", "client_secret", "connectionstring", "connection_string",
+    // `connString` on the PostgreSQL and MySQL nodes: a whole DSN, password and all.
+    "connstring",
     "sas", "credential",
 ];
+
+/// HTTP headers that carry a credential, spelled the way [`is_secret_pair_name`] reads
+/// a name.
+pub const SECRET_HEADERS: [&str; 3] = ["authorization", "proxy_authorization", "cookie"];
+
+/// The key-value properties whose pairs NAME something - a header, a driver or storage
+/// option, a parameter - so a name like `Authorization` or `azure_storage_account_key`
+/// says its value is a credential. The other key-value fields pair COLUMNS (join keys,
+/// rules, expressions), where a column called `api_key` is data, and refusing a deploy
+/// over it would be the over-match NAMES_SOMETHING_PUBLIC exists to prevent.
+/// tests/prop_contract.rs makes every key-value field the forms declare take a side.
+pub const NAMED_PAIR_PROPS: [&str; 7] = [
+    "headers",
+    "readOptions",
+    "attachOptions",
+    "storageOptions",
+    "options",
+    "parameters",
+    "contextVariables",
+];
+
+/// A key-value pair whose name says its value is a credential: a name a property key
+/// would be refused under, or a header that carries one. Header names spell words with
+/// hyphens (`X-API-Key`), so a hyphen reads as an underscore.
+pub fn is_secret_pair_name(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase().replace('-', "_");
+    SECRET_HEADERS.contains(&n.as_str()) || is_secret_prop_key(&n)
+}
+
+/// A pair holding a credential as typed. An empty value is unfilled, and one carrying a
+/// `${...}` reference is not the secret but where it comes from: a header writes its
+/// scheme in front of the reference, `Bearer ${ENV:API_TOKEN}`.
+pub fn is_typed_pair_secret(name: &str, value: &str) -> bool {
+    let v = value.trim();
+    let reference = v.find("${").is_some_and(|at| v[at..].contains('}'));
+    is_secret_pair_name(name) && !v.is_empty() && !reference
+}
+
+/// The pairs of a node's [`NAMED_PAIR_PROPS`] as (property, name, value), read the way
+/// the builders read them.
+fn named_pairs(props: &JsonValue) -> Vec<(&'static str, String, String)> {
+    NAMED_PAIR_PROPS
+        .iter()
+        .flat_map(|prop| {
+            crate::plan::kv_pairs(props, prop)
+                .into_iter()
+                .map(move |(name, value)| (*prop, name, value))
+        })
+        .collect()
+}
+
+/// The passwords written into URLs in `text`, as in `mongodb://user:PASSWORD@host`.
+///
+/// The key rule cannot see these: the key is `uri` or `url`, and those also name a
+/// LanceDB dataset path or a public endpoint. Only a URL's authority counts, so an
+/// `@` in its path is not a login; the last `@` ends the login, so a password with a
+/// raw `@` in it is still found whole. A password written as `${...}` is a
+/// reference, not the secret, and is left out.
+pub fn url_passwords(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        let after = &rest[at + 3..];
+        let end = after
+            .find(|c: char| matches!(c, '/' | '?' | '#' | '\'' | '"') || c.is_whitespace())
+            .unwrap_or(after.len());
+        let authority = &after[..end];
+        if let Some(login_end) = authority.rfind('@') {
+            if let Some((_, password)) = authority[..login_end].split_once(':') {
+                if !password.is_empty() && !(password.starts_with("${") && password.ends_with('}')) {
+                    out.push(password);
+                }
+            }
+        }
+        rest = &after[end..];
+    }
+    out
+}
 
 /// Every secret-keyed property in a pipeline whose value is a literal rather than a
 /// placeholder, named as `node label / property key`.
@@ -90,22 +176,37 @@ pub fn literal_secrets(doc: &serde_json::Value) -> Vec<String> {
             .and_then(|l| l.as_str())
             .or_else(|| node.get("id").and_then(|i| i.as_str()))
             .unwrap_or("a node");
-        let Some(props) = data.and_then(|d| d.get("properties")).and_then(|p| p.as_object())
-        else {
+        let Some(properties) = data.and_then(|d| d.get("properties")) else {
+            continue;
+        };
+        let Some(props) = properties.as_object() else {
             continue;
         };
         for (key, value) in props {
-            if !is_secret_prop_key(key) {
-                continue;
-            }
             let Some(text) = value.as_str() else { continue };
             let text = text.trim();
+            if !is_secret_prop_key(key) {
+                // A login written into a URL is a credential under any key: a MongoDB or
+                // ADBC `uri`, whose key also names a dataset path elsewhere.
+                if !url_passwords(text).is_empty() {
+                    out.push(format!("{label} / {key}"));
+                }
+                continue;
+            }
             // A placeholder is a reference to a secret, not the secret. `${ENV:PGPASS}`,
             // `${context.pw}` and a saved-connection ref all pass.
             if text.is_empty() || (text.starts_with("${") && text.ends_with('}')) {
                 continue;
             }
             out.push(format!("{label} / {key}"));
+        }
+        // A key-value field names its credential in each pair, not in the property key.
+        for (prop, name, value) in named_pairs(properties) {
+            if is_typed_pair_secret(&name, &value)
+                || (!is_secret_pair_name(&name) && !url_passwords(&value).is_empty())
+            {
+                out.push(format!("{label} / {prop}.{name}"));
+            }
         }
     }
     out
@@ -214,21 +315,48 @@ pub(crate) fn collect_secrets(doc: &PipelineDoc, workspace: Option<&std::path::P
     for node in &doc.nodes {
         if let Some(JsonValue::Object(props)) = node.data.properties.as_ref() {
             for (key, val) in props {
-                if is_secret_prop_key(key) {
+                if !is_secret_prop_key(key) {
+                    // Only the password of a URL, so an error still says which host it
+                    // could not reach: mongodb://app:${DUCKLE_URI_PASSWORD}@db.
                     if let Some(s) = val.as_str() {
-                        // Any non-empty value under a secret key is a
-                        // credential and must be redacted regardless of length
-                        // (a short password is still a password). Only skip an
-                        // empty/whitespace value - redacting "" would splice
-                        // the placeholder across the whole SQL - and `${...}`
-                        // env placeholders, which are already safe to share.
-                        let t = s.trim();
-                        if !t.is_empty() && !t.starts_with("${") {
+                        for password in url_passwords(s) {
                             out.push(Secret {
-                                value: s.to_string(),
-                                placeholder: secret_placeholder(key),
+                                value: password.to_string(),
+                                placeholder: secret_placeholder(&format!("{key}Password")),
                             });
                         }
+                    }
+                } else if let Some(s) = val.as_str() {
+                    // Any non-empty value under a secret key is a
+                    // credential and must be redacted regardless of length
+                    // (a short password is still a password). Only skip an
+                    // empty/whitespace value - redacting "" would splice
+                    // the placeholder across the whole SQL - and `${...}`
+                    // env placeholders, which are already safe to share.
+                    let t = s.trim();
+                    if !t.is_empty() && !t.starts_with("${") {
+                        out.push(Secret {
+                            value: s.to_string(),
+                            placeholder: secret_placeholder(key),
+                        });
+                    }
+                }
+            }
+        }
+        // The pairs of a key-value field, each named by its own `key`.
+        if let Some(properties) = node.data.properties.as_ref() {
+            for (_, name, value) in named_pairs(properties) {
+                if is_typed_pair_secret(&name, &value) {
+                    out.push(Secret {
+                        placeholder: secret_placeholder(&name),
+                        value,
+                    });
+                } else if !is_secret_pair_name(&name) {
+                    for password in url_passwords(&value) {
+                        out.push(Secret {
+                            value: password.to_string(),
+                            placeholder: secret_placeholder(&format!("{name}Password")),
+                        });
                     }
                 }
             }
@@ -1159,6 +1287,33 @@ pub(crate) struct SigV4Signed {
 /// 3. Derive signing key (HMAC chain: date, region, service, "aws4_request")
 /// 4. Sign string-to-sign with derived key
 /// 5. Build authorization header
+/// The content type of an AWS JSON-protocol call. Each service documents its own
+/// JSON version, and the signature covers the one sent: Kinesis 1.1, which is
+/// all kinesis-mock will take, and DynamoDB 1.0.
+pub(crate) fn aws_json_content_type(service: &str) -> &'static str {
+    match service {
+        "kinesis" => "application/x-amz-json-1.1",
+        _ => "application/x-amz-json-1.0",
+    }
+}
+
+/// Where a Kinesis call goes, and the host it is signed for: the region's own
+/// endpoint, or the one a node names (a VPC endpoint, or a local Kinesis).
+pub(crate) fn kinesis_url_and_host(region: &str, endpoint: &str) -> Result<(String, String), EngineError> {
+    if endpoint.is_empty() {
+        let host = format!("kinesis.{region}.amazonaws.com");
+        return Ok((format!("https://{host}/"), host));
+    }
+    let parsed =
+        url::Url::parse(endpoint).map_err(|e| EngineError::Config(format!("kinesis: endpoint {endpoint}: {e}")))?;
+    let host = parsed.host_str().unwrap_or_default().to_string();
+    let host = match parsed.port() {
+        Some(p) => format!("{host}:{p}"),
+        None => host,
+    };
+    Ok((format!("{endpoint}/"), host))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn aws_sigv4_sign(
     method: &str,
@@ -1189,7 +1344,7 @@ pub(crate) fn aws_sigv4_sign(
     let sha256_hex = |s: &str| -> String { hex(&Sha256::digest(s.as_bytes())) };
     // 1. Canonical request. Headers must be sorted lexically.
     let mut canonical_headers: Vec<(String, String)> = vec![
-        ("content-type".into(), "application/x-amz-json-1.0".into()),
+        ("content-type".into(), aws_json_content_type(service).into()),
         ("host".into(), host.to_string()),
         ("x-amz-date".into(), amz_date.to_string()),
         ("x-amz-target".into(), amz_target.to_string()),
@@ -1725,6 +1880,229 @@ mod tests {
         );
     }
 
+    /// The PostgreSQL and MySQL readers and writers, and PostgreSQL CDC, take a whole
+    /// connection string under `connString`, password and all. The needle was
+    /// `connectionstring`, which `connString` does not contain, so its value was shown
+    /// in the form, kept in run logs, exported inside the ATTACH of the compiled SQL,
+    /// and let through by build and deploy.
+    #[test]
+    fn a_conn_string_is_a_credential() {
+        assert!(is_secret_prop_key("connString"), "connString holds a password");
+        let doc = |value: &str| {
+            serde_json::json!({ "nodes": [{ "id": "n1", "data": { "label": "Postgres",
+                "properties": { "connString": value } } }] })
+        };
+        assert_eq!(
+            literal_secrets(&doc("host=db user=etl password=hunter2")),
+            vec!["Postgres / connString".to_string()]
+        );
+        // Written as a reference it is not the secret, and still packages.
+        assert!(literal_secrets(&doc("${ENV:PG_DSN}")).is_empty());
+    }
+
+    /// A login written into a URL, as a MongoDB, ADBC or AMQP URI carries one. Its key
+    /// is `uri` or `url`, which also name a dataset path or a public endpoint, so the
+    /// key rule cannot see it and the value has to say.
+    #[test]
+    fn a_password_written_into_a_url_is_found_by_value() {
+        assert_eq!(super::url_passwords("mongodb://app:s3cret@h1:27017,h2:27017/db?replicaSet=rs0"), vec!["s3cret"]);
+        assert_eq!(super::url_passwords("mongodb+srv://app:p%40ss@cluster0.example.net/db"), vec!["p%40ss"]);
+        assert_eq!(super::url_passwords("postgresql://a:pw1@h/db, amqp://b:pw2@k"), vec!["pw1", "pw2"]);
+        for none in [
+            "mongodb://app@db:27017",
+            "mongodb://app:${ENV:MONGO_PW}@db:27017",
+            "mongodb://app:@db:27017",
+            "https://api.example.com/v1/users/me@example.com",
+            "/data/lance/orders.lance",
+            "db://my-db",
+        ] {
+            assert!(super::url_passwords(none).is_empty(), "{none} carries no password");
+        }
+    }
+
+    /// Deploy refuses it the way it refuses a typed password, under whatever key.
+    #[test]
+    fn a_password_in_a_url_is_refused_at_deploy() {
+        let doc = |uri: &str| {
+            serde_json::json!({ "nodes": [{ "id": "m", "data": { "label": "Mongo",
+                "properties": { "uri": uri, "collection": "orders" } } }] })
+        };
+        assert_eq!(literal_secrets(&doc("mongodb://app:s3cret@db:27017/shop")), vec!["Mongo / uri".to_string()]);
+        assert!(literal_secrets(&doc("mongodb://app:${ENV:MONGO_PW}@db:27017/shop")).is_empty());
+        assert!(literal_secrets(&doc("/data/lance/orders.lance")).is_empty());
+    }
+
+    /// And a run writes down the host but not the password.
+    #[test]
+    fn a_password_in_a_url_is_scrubbed_from_run_output() {
+        let doc: crate::PipelineDoc = serde_json::from_value(serde_json::json!({
+            "nodes": [{ "id": "m", "position": { "x": 0, "y": 0 }, "data": { "label": "Mongo",
+                "componentId": "src.mongodb", "properties": { "uri": "mongodb://app:s3cret@db:27017/shop" } } }],
+            "edges": []
+        }))
+        .unwrap();
+        let said = super::redact_secret_values(
+            "could not reach mongodb://app:s3cret@db:27017/shop",
+            &super::collect_secrets(&doc, None),
+        );
+        assert_eq!(said, "could not reach mongodb://app:${DUCKLE_URI_PASSWORD}@db:27017/shop");
+    }
+
+    /// A key-value field names its own credential in each pair: an `Authorization` header,
+    /// a Delta table's `azure_storage_account_key`. The scan read only top-level string
+    /// properties, so a credential typed into a pair went to the server as typed.
+    #[test]
+    fn a_credential_in_a_header_or_option_pair_is_refused_at_deploy() {
+        let doc = serde_json::json!({
+            "nodes": [
+                { "id": "n1", "data": { "label": "Orders API", "properties": {
+                    "headers": [
+                        { "key": "Accept", "value": "application/json" },
+                        { "key": "Authorization", "value": "Bearer abc123" },
+                        { "key": "X-API-Key", "value": "k-456" }
+                    ] } } },
+                { "id": "n2", "data": { "label": "Lake", "properties": {
+                    "storageOptions": {
+                        "azure_storage_account_name": "acct",
+                        "azure_storage_account_key": "c2VjcmV0"
+                    } } } },
+                { "id": "n3", "data": { "label": "Child run", "properties": {
+                    "parameters": [{ "key": "source", "value": "postgres://app:Url-typed@db:5432/orders" }]
+                } } }
+            ]
+        });
+
+        let mut found = literal_secrets(&doc);
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                "Child run / parameters.source",
+                "Lake / storageOptions.azure_storage_account_key",
+                "Orders API / headers.Authorization",
+                "Orders API / headers.X-API-Key",
+            ],
+            "found: {found:?}"
+        );
+    }
+
+    /// The fix the refusal asks for is a reference, and a header writes its scheme in
+    /// front of one. Refusing `Bearer ${ENV:API_TOKEN}` would refuse the fix itself.
+    #[test]
+    fn a_pair_written_as_a_reference_or_left_empty_is_not_refused() {
+        let doc = serde_json::json!({
+            "nodes": [{ "id": "n", "data": { "label": "n", "properties": {
+                "headers": [{ "key": "Authorization", "value": "Bearer ${ENV:API_TOKEN}" }],
+                "parameters": [
+                    { "key": "db_password", "value": "${context.pgpass}" },
+                    { "key": "db_user", "value": "app" }
+                ],
+                "storageOptions": [{ "key": "azure_storage_account_key", "value": "" }]
+            } } }]
+        });
+        assert!(literal_secrets(&doc).is_empty(), "{:?}", literal_secrets(&doc));
+    }
+
+    /// DuckLake's catalog parameters point at a stored secret by NAME, `META_SECRET`, which
+    /// the form recommends over typing the password. Refusing it would refuse the fix.
+    #[test]
+    fn a_stored_secret_named_in_a_catalog_parameter_is_not_a_credential() {
+        let doc = serde_json::json!({
+            "nodes": [{ "id": "n", "data": { "label": "Lake", "properties": {
+                "attachOptions": [
+                    { "key": "META_SECRET", "value": "pg_catalog_login" },
+                    { "key": "META_PASSWORD", "value": "Pw-typed" }
+                ]
+            } } }]
+        });
+        assert_eq!(literal_secrets(&doc), ["Lake / attachOptions.META_PASSWORD"]);
+    }
+
+    /// Some key-value fields pair COLUMNS: join keys, column expressions. A column called
+    /// `api_key` is data, and refusing to deploy a join on it is the over-match
+    /// NAMES_SOMETHING_PUBLIC exists to prevent.
+    #[test]
+    fn a_pair_that_maps_columns_is_not_a_credential() {
+        let doc = serde_json::json!({
+            "nodes": [{ "id": "n", "data": { "label": "n", "properties": {
+                "multipleKeys": [{ "key": "api_key", "value": "api_key" }],
+                "expressions": [{ "key": "token_count", "value": "length(tokens)" }]
+            } } }]
+        });
+        assert!(literal_secrets(&doc).is_empty(), "{:?}", literal_secrets(&doc));
+    }
+
+    #[test]
+    fn a_credential_in_a_pair_is_scrubbed_from_run_output() {
+        let doc: crate::PipelineDoc = serde_json::from_value(serde_json::json!({
+            "nodes": [{ "id": "r", "position": { "x": 0, "y": 0 }, "data": { "label": "Orders API",
+                "componentId": "src.rest", "properties": {
+                    "url": "https://api.example.com/orders",
+                    "headers": [{ "key": "Authorization", "value": "Bearer abc123" }],
+                    "parameters": [{ "key": "source", "value": "postgres://app:Url-typed@db/orders" }]
+                } } }],
+            "edges": []
+        }))
+        .unwrap();
+        let said = super::redact_secret_values(
+            "401 from https://api.example.com/orders, sent Authorization: Bearer abc123 for postgres://app:Url-typed@db/orders",
+            &super::collect_secrets(&doc, None),
+        );
+        assert_eq!(
+            said,
+            "401 from https://api.example.com/orders, sent Authorization: ${DUCKLE_AUTHORIZATION} \
+             for postgres://app:${DUCKLE_SOURCE_PASSWORD}@db/orders"
+        );
+    }
+
+    /// delta-rs names the Azure account key `azure_storage_account_key` (alias
+    /// `azure_storage_master_key`) and a GCS key `google_service_account_key`. The needles
+    /// knew `accountkey`, the camelCase form, only.
+    #[test]
+    fn the_snake_case_account_keys_object_stores_use_are_credentials() {
+        for key in [
+            "azure_storage_account_key",
+            "azure_storage_master_key",
+            "google_service_account_key",
+        ] {
+            assert!(is_secret_prop_key(key), "{key} holds a credential");
+        }
+        assert!(
+            !is_secret_prop_key("azure_storage_account_name"),
+            "an account name is not a credential"
+        );
+    }
+
+    /// The names a pair gives a credential under: a property key's, an HTTP header's, and
+    /// the object-store options delta-rs takes. Header names spell words with hyphens.
+    #[test]
+    fn the_headers_and_options_that_carry_a_credential_are_known_by_name() {
+        for name in [
+            "Authorization",
+            "Proxy-Authorization",
+            "Cookie",
+            "X-API-Key",
+            "api-key",
+            "X-Auth-Token",
+            "azure_storage_account_key",
+            "aws_secret_access_key",
+        ] {
+            assert!(is_secret_pair_name(name), "{name} holds a credential");
+        }
+        for name in [
+            "Accept",
+            "Content-Type",
+            "User-Agent",
+            "azure_storage_account_name",
+            "azure_client_id",
+            "aws_region",
+            "use_azure_cli",
+            "aws_s3_allow_unsafe_rename",
+        ] {
+            assert!(!is_secret_pair_name(name), "{name} is not a credential");
+        }
+    }
+
     /// The shapes that must not panic or report: no nodes, no data, no properties.
     #[test]
     fn a_pipeline_with_nothing_to_scan_reports_nothing() {
@@ -1740,8 +2118,8 @@ mod tests {
     }
 
     use super::{
-        finalize_xlsx_whitespace, infer_avro_nullable_field, is_secret_prop_key, literal_secrets,
-        stream_xml_rows, walk_xml_to_rows,
+        finalize_xlsx_whitespace, infer_avro_nullable_field, is_secret_pair_name,
+        is_secret_prop_key, literal_secrets, stream_xml_rows, walk_xml_to_rows,
     };
     use serde_json::json;
     use std::io::{Read, Write};

@@ -1,6 +1,6 @@
 {
   "topbar": {
-    "workspaceTooltip": "Työtila: {{polku}}\nNapsauta vaihtaaksesi",
+    "workspaceTooltip": "Työtila: {{path}}\nNapsauta vaihtaaksesi",
     "activeContextHint": "Aktiivinen konteksti - kentät voivat sitoutua sen muuttujiin",
     "noContext": "Ei kontekstia",
     "git": "Git (työtila)",
@@ -16,13 +16,16 @@
   "sidebar": {
     "ariaLabel": "Sivupalkki",
     "project": "Projekti",
-    "components": "Komponentit"
+    "components": "Komponentit",
+    "importJob": "Talend",
+    "importJobTitle": "Tuo Talendin .item-työ"
   },
   "editorTabs": {
     "ariaLabel": "Toimittajan näkymät",
     "canvas": "Kangas",
     "plan": "Suunnitelma",
-    "run": "Juokse"
+    "run": "Suoritus",
+    "history": "Historia"
   },
   "header": {
     "unsavedChanges": "tallentamattomat muutokset",
@@ -30,7 +33,7 @@
     "newPipeline": "Uusi putki",
     "stop": "Stop",
     "stopTooltip": "Pysäytä putki (F6)",
-    "run": "Juokse",
+    "run": "Suorita",
     "runTooltip": "Suorita putki (F5)",
     "save": "Tallentaa",
     "saveTooltip": "Tallenna (Ctrl+S)",
@@ -46,7 +49,14 @@
     "exportJson": "Vie .etl.json-muodossa",
     "exportJsonDesc": "Lataa solmut + reunat kannettavana JSON-muodossa",
     "importJson": "Tuo .etl.json...",
-    "importJsonDesc": "Avaa kannettava JSON uutena liukuhihnana"
+    "importJsonDesc": "Avaa kannettava JSON uutena putkena",
+    "live": "Live",
+    "liveTooltip": "Live-esikatselu: suorita solmuun asti, kun valitset tai muokkaat sitä",
+    "liveOnTooltip": "Live-esikatselu päällä - solmun valitseminen tai muokkaaminen suorittaa putken siihen asti",
+    "generateDocs": "Luo dokumentaatio",
+    "generateDocsDesc": "HTML-sivu, jossa on jokainen vaihe, asetus ja sarake",
+    "importJob": "Tuo Talend-työ...",
+    "importJobDesc": "Muunna Talendin .item-työ putkeksi"
   },
   "palette": {
     "sources": "Lähteet",
@@ -118,7 +128,7 @@
     "installFailedTitle": "Asennus epäonnistui",
     "retry": "Yritä uudelleen",
     "emptyTitle": "Kuvaile putkistoa",
-    "emptyHint": "Assistentti tulostaa Otter ETL agent-putkilinjan, jonka voit lisätä kankaalle napsauttamalla.",
+    "emptyHint": "Assistentti tulostaa Otter ETL agent-putken, jonka voit lisätä kankaalle napsauttamalla.",
     "insertIntoCanvas": "Aseta kankaalle",
     "thinking": "Ajattelu...",
     "placeholder": "Kuvaile mitä tarvitset...",
@@ -147,7 +157,7 @@
     "noSchema": "Ei kaaviota vielä",
     "noSchemaDesc": "Suorita skeeman automaattinen tunnistus (Schema-välilehti) tai liitä ylävirran solmu nähdäksesi esimerkkitiedot tästä.",
     "noSample": "Ei näyterivejä",
-    "noSampleDescHtml": "Napsauta Schema-välilehden <b>Automaattinen tunnistus</b> ottaaksesi näytteen tai suorita liukuhihna täyttääksesi sen."
+    "noSampleDescHtml": "Napsauta Schema-välilehden <b>Automaattinen tunnistus</b> ottaaksesi näytteen tai suorita putki täyttääksesi sen."
   },
   "bottom": {
     "problems": "Ongelmia",
@@ -156,24 +166,25 @@
     "expand": "Laajenna paneeli",
     "collapse": "Tiivistä paneeli",
     "noProblems": "Ei havaittuja ongelmia",
-    "noProblemsDesc": "Vaaditut ominaisuudet, roikkuvat reunat, syklit ja suoritusvirheet näkyvät täällä. Vahvistus suoritetaan livenä, kun muokkaat liukuhihnaa.",
-    "running": "Juokse...",
-    "runningDesc": "Putkilinjan suorittaminen DuckDB-moottorin kautta.",
+    "noProblemsDesc": "Vaaditut ominaisuudet, roikkuvat reunat, syklit ja suoritusvirheet näkyvät täällä. Vahvistus suoritetaan livenä, kun muokkaat putkea.",
+    "running": "Käynnissä...",
+    "runningDesc": "Putken suorittaminen DuckDB-moottorin kautta.",
     "noRunYet": "Ei vielä ajotulosta",
-    "noRunYetDesc": "Paina F5 tai napsauta Suorita suorittaaksesi liukuhihnan. Lokit, solmukohtaiset rivimäärät ja suoritusajoitukset striimaavat täällä.",
-    "runSucceeded": "Juoksu onnistui",
-    "runFailed": "Juoksu epäonnistui",
+    "noRunYetDesc": "Paina F5 tai napsauta Suorita suorittaaksesi putken. Lokit, solmukohtaiset rivimäärät ja suoritusajoitukset striimaavat täällä.",
+    "runSucceeded": "Suoritus onnistui",
+    "runFailed": "Suoritus epäonnistui",
     "nodesLabel": "solmut",
     "rowsWritten": "kirjoitettuja rivejä",
     "total": "kokonais-",
     "preview": "Esikatselu",
     "ready": "[valmis]",
-    "consoleDesc": "Toteutusloki. Suorita liukuhihna ja kunkin vaiheen tila, rivien määrä ja ajoitus - sekä mahdolliset virheet - näkyvät täällä.",
-    "pipelineFinished": "Putkilinja valmis",
-    "pipelineLabel": "Putkilinja"
+    "consoleDesc": "Toteutusloki. Suorita putki ja kunkin vaiheen tila, rivien määrä ja ajoitus - sekä mahdolliset virheet - näkyvät täällä.",
+    "pipelineFinished": "Putki valmis",
+    "pipelineLabel": "Putki",
+    "dismissError": "Sulje virhe"
   },
   "status": {
-    "pipelineLabel": "Putkilinja:",
+    "pipelineLabel": "Putki:",
     "untitled": "nimetön-1",
     "error": "virhe",
     "errors": "virheitä",
@@ -197,11 +208,14 @@
     "custom": "Mukautettu",
     "needsConfig": "Pakolliset kentät puuttuvat – avaa Perus-välilehti määrittääksesi",
     "disabled": "pois käytöstä",
-    "running": "Juoksemassa",
+    "running": "Käynnissä",
     "failed": "Epäonnistui",
     "ok": "OK",
     "colsSingular": "kol",
-    "colsPlural": "sarakkeet"
+    "colsPlural": "sarakkeet",
+    "rowsSingular": "rivi",
+    "rowsPlural": "riviä",
+    "rowsIn": "{{rows}} {{unit}} ajassa {{ms}} ms"
   },
   "common": {
     "save": "Tallentaa",
@@ -214,5 +228,29 @@
     "loading": "Ladataan...",
     "error": "Virhe",
     "success": "Menestys"
+  },
+  "import": {
+    "reportTitle": "Työ tuotu",
+    "reportCounts": "{{translated}}/{{total}} komponenttia muunnettu",
+    "reportNotReady": "Tämä putki ei ole vielä valmis suoritettavaksi. Käy ensin läpi alla oleva luettelo.",
+    "reportClean": "Kaikki komponentit muunnettu, eikä mitään jäänyt ratkaisematta.",
+    "reportNeedsAttention": "Vaatii huomiota ({{n}})",
+    "reportComponentsSeen": "Työtiedoston komponentit",
+    "failed": "Mitään ei tuotu"
+  },
+  "launcher": {
+    "title": "Aloitus",
+    "goHome": "Aloitus",
+    "subtitle": "Valitse, mitä haluat tehdä",
+    "subtitleWs": "Työtila: {{name}}",
+    "planned": "Suunnitteilla",
+    "showOnStartup": "Näytä tämä, kun Duckle avataan",
+    "readyCount": "{{n}} saatavilla nyt",
+    "groupCount": "{{ready}}/{{total}} valmiina",
+    "group": {
+      "build": "Rakenna",
+      "operate": "Käytä",
+      "govern": "Hallinnoi"
+    }
   }
 }

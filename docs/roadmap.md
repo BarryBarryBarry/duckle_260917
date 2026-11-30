@@ -4,12 +4,10 @@ This document is the source of truth for what's in the palette but
 not yet executable. The README's capability tables are the highlight
 reel; this is the full ledger.
 
-The palette currently carries **360+ components**, broken down:
+The palette currently carries **446 components**, broken down:
 
-- **292 available** - executes on the DuckDB engine today
-- **5 preview** - configurable in the designer (drag, wire, set
-  properties); execution is being wired engine-by-engine
-- **16 planned** - reserved in the palette so the roadmap is visible,
+- **441 available** - executes on the DuckDB engine today
+- **5 planned** - reserved in the palette so the roadmap is visible,
   not yet executable
 
 If you drop a planned or preview tile and try to run, the executor
@@ -22,19 +20,18 @@ it's a preview component.` rather than silently doing nothing.
 
 ### Streaming connectors (broker drivers)
 
-| Component | Notes |
-|---|---|
-| `src.pulsar` / `snk.pulsar` | The `pulsar` Rust crate compiles its protobuf definitions with `prost-build` which requires `protoc` to be installed at build time. That breaks the self-contained build. Options: vendor protoc via `protoc-bin-vendored`; hand-roll the subset of Pulsar protobuf ops we need; wait for an alt crate. **Deferred until a build approach lands.** Pulsar has no REST data plane to fall back on. |
-| `snk.kinesis` | Kinesis PutRecord/PutRecords via HTTP+SigV4 - same path as src.kinesis (the SigV4 helper is in place); just needs the publish flow wired |
-| `src.eventhubs` | Azure AMQP via `azure_sdk_eventhubs` |
-
 `src.kafka`, `snk.kafka`, `src.redpanda`, `snk.redpanda` shipped via
 the pure-Rust `rskafka` driver (no C dep, builds cleanly on every
-CI runner). `src.nats`, `snk.nats` shipped via `async-nats`.
+CI runner). `src.eventhubs` shipped on the same read, over an Event
+Hubs namespace's Kafka endpoint and signed in with its connection
+string, so it needs no AMQP client. `snk.kinesis` shipped on the
+SigV4 signing `src.kinesis` reads with: PutRecords, with the records a
+shard refuses sent again. `src.nats`, `snk.nats` shipped via `async-nats`.
 `src.pubsub`, `snk.pubsub` shipped via direct REST calls
 (sidestepping the gRPC build requirement of the official Google
 client). `src.rabbit`, `snk.rabbit` shipped via the pure-Rust
-`lapin` AMQP 0.9.1 driver. Current semantics across all of them
+`lapin` AMQP 0.9.1 driver. `src.pulsar`, `snk.pulsar` shipped over Pulsar's
+WebSocket API, which needs no `protoc`. Current semantics across all of them
 are **batch**: produce/consume up to N records per stage run. A
 true streaming mode (continuous run with checkpoint commits) is a
 separate engine workstream; lands alongside the next broker driver.
@@ -43,21 +40,23 @@ separate engine workstream; lands alongside the next broker driver.
 
 | Component | Notes |
 |---|---|
-| `src.pinecone` | Pinecone has no "scan all vectors" API by design; reads happen via query (similarity search). The right shape is a query node, not a generic read source |
-| `src.chroma` / `snk.chroma` | Chroma's API is in flux; pin to a stable version first |
 | `src.lancedb` / `snk.lancedb` | LanceDB Rust SDK; new dep |
 
-`src.qdrant`, `src.weaviate`, and `src.milvus` shipped - each is a
+`src.qdrant`, `src.weaviate`, `src.milvus`, `src.chroma` and `src.pinecone` shipped - each is a
 vendor-specific paginated HTTP scan implemented directly against the
 public REST API (no SDK). See the Capabilities table in the README.
 Corresponding **sinks** are all available too.
 
 ### OAuth-heavy SaaS
 
-| Component | Notes |
-|---|---|
-| `src.gsheets` | Needs full OAuth 2.0 flow + Google Workspace SDK |
-| `src.excel-online` | Microsoft Graph API + OAuth |
+`src.gsheets` shipped without a Google SDK: a service account's key signs a
+JWT (RS256) that is traded for a token on each run, or an API key reads a
+sheet anyone with the link can view. `src.excel-online` shipped as an app
+registration (client credentials): Graph's workbook API takes no app-only
+token, so the workbook is downloaded and read as `src.excel` reads one.
+`src.email` signs in with OAuth2 (XOAUTH2) as well as a password: a refresh
+token traded for an access token each run, or an app's client credentials for
+Microsoft 365.
 
 The simple-auth SaaS REST tiles (GitHub, GitLab, Notion, Airtable, Stripe,
 HubSpot, Jira, etc.) ship today through the generic `src.rest` path.
@@ -69,7 +68,6 @@ OAuth-heavy vendors need a stored-credential flow + token-refresh worker.
 |---|---|
 | `src.jdbc` / `snk.jdbc` | Generic JDBC bridges to Java - design question whether to bundle a JVM, ship a separate sidecar, or skip; deferred until a real user need |
 | `src.couchdb` | Standard REST source pattern; not yet wrapped |
-| `src.email` (OAuth) | OAuth-flow IMAP (gmail / o365) - basic-auth IMAP ships today; OAuth needs the credential pattern and a token-refresh worker |
 | `src.sftp` | SFTP read (SSH-based, different protocol from FTP) - separate component, requires russh-sftp or ssh2; not yet shipped |
 | `src.airtable` / `src.notion` etc. | All **available** via the simple-auth REST aliases - see SaaS section in the README |
 
@@ -90,11 +88,10 @@ Capabilities table in the README.
 
 | Component | Notes |
 |---|---|
-| `src.orc` / `snk.orc` | Apache ORC reader; no native DuckDB extension; the `orc` Rust crate exists but is minimal |
 | `src.xml` (large + compressed) | `src.xml` ships today but reads the whole file into memory and does not decompress, so multi-GB XML and `.gz` / `.zip` inputs are not supported. Planned: a streaming pull-parser (row-by-row, bounded memory) plus gzip / zip decompression, so a large compressed XML can be read (or converted to Parquet/JSONL) without loading it all into RAM. CSV / JSON / Parquet already stream out-of-core and read `.gz` via DuckDB; big XML is the gap. |
 
 `src.yaml`, `snk.yaml`, `src.toml`, `snk.toml`, `src.fixedwidth`,
-`src.avro`, `snk.avro`, `src.xml`, `snk.xml` shipped - see the
+`src.avro`, `snk.avro`, `src.xml`, `snk.xml`, `src.orc`, `snk.orc` shipped - see the
 Capabilities table in the README.
 
 ### Custom-code stages
@@ -140,12 +137,6 @@ What remains on this list is SAML alone.
 |---|---|
 | `auth.saml` | SAML 2.0 Web Browser SSO. Not planned: every provider this would target (Entra ID, Okta, Google Workspace, Ping, Auth0, Keycloak) speaks OIDC natively, and OIDC is the smaller attack surface. A deployment that must use SAML can terminate it in a SAML-to-OIDC gateway. |
 
-### Other
-
-| Component | Notes |
-|---|---|
-| `src.grpc` | Protobuf parsing + per-service tonic codegen; non-trivial |
-
 ---
 
 ## What's `preview` and why
@@ -154,11 +145,7 @@ The 15 preview components are:
 
 - **`src.avro`** - waiting on the DuckDB `avro` community extension to
   publish a v1.5-compatible binary.
-- **`src.pinecone`, `src.qdrant`, `src.weaviate`, `src.milvus`** -
-  designer-side configurable, engine-side waiting on the vendor-specific
-  scan-endpoint work (see vector-DB section above). All four have
-  working **sinks** today.
-- **`src.chroma`, `snk.chroma`, `src.lancedb`, `snk.lancedb`** -
+- **`src.lancedb`, `snk.lancedb`** -
   waiting on a vendor SDK pin or a stable HTTP API.
 - **`xf.ai.embed`, `xf.ai.llm`, `xf.ai.chunk`, `xf.ai.classify`,
   `xf.ai.pii`, `xf.ai.dedupe`** - waiting on the model-API credential

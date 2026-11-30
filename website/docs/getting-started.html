@@ -84,8 +84,8 @@
 </head>
 <body>
 
-<div class="announce" id="announce" data-v="v0.7.0">
-  Duckle v0.7.0 is out - set a server up in a browser, run an ordered plan of pipelines, and read a catalog of the whole workspace.
+<div class="announce" id="announce" data-v="v0.9.1">
+  Duckle v0.9.1 is out - swarm mode, where a crew of agents builds and tests a pipeline from a mission you give it, on DuckDB 2.0.1.
   <a href="https://github.com/slothflowlabs/duckle/releases/latest" target="_blank" rel="noopener">Read the release notes <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg></a>
   <button class="announce-x" id="announceX" type="button" aria-label="Dismiss"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
 </div>
@@ -151,7 +151,7 @@
 </table>
 
 <h2>First launch: install the engine</h2>
-<p>On first run, a guided Setup step downloads the DuckDB CLI (tracking v2.0.0) and pre-fetches the extensions Duckle uses, with per-extension progress. The pre-fetched extensions are <code>httpfs</code>, <code>azure</code>, <code>sqlite</code>, <code>postgres</code>, <code>mysql</code>, <code>excel</code>, <code>iceberg</code>, <code>delta</code>, <code>ducklake</code>, <code>vss</code>, and <code>fts</code>.</p>
+<p>On first run, a guided Setup step downloads the DuckDB CLI (tracking v2.0.1) and pre-fetches the extensions Duckle uses, with per-extension progress. The pre-fetched extensions are <code>httpfs</code>, <code>azure</code>, <code>sqlite</code>, <code>postgres</code>, <code>mysql</code>, <code>excel</code>, <code>iceberg</code>, <code>delta</code>, <code>ducklake</code>, <code>vss</code>, and <code>fts</code>.</p>
 <p>The spatial extension (roughly 50 MB of GDAL) is larger, so it is lazy-loaded on first use of a geospatial node rather than downloaded up front. The optional Duckie AI model (roughly 1.1 GB) is a separate, opt-in download that you can enable later.</p>
 
 <h2>Build from source</h2>

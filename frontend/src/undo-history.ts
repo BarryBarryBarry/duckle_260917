@@ -11,12 +11,15 @@
 // Kept free of React so it can be driven directly with a fake clock; the hook in
 // useUndoRedo.ts only feeds it snapshots and applies what it returns.
 import type { Node, Edge } from '@xyflow/react';
+import type { PipelineGroup } from './canvas/groups';
 
 export type CanvasSnapshot = {
     nodes: Node<Record<string, unknown>>[];
     edges: Edge[];
     /** Canvas flow direction ('LR' or 'TB'); absent means left-to-right. */
     layoutDirection?: string;
+    notes?: Node<Record<string, unknown>>[];
+    groups?: PipelineGroup[];
 };
 
 /** Run `fn` after `ms`; the returned function cancels it. */
@@ -51,7 +54,23 @@ function meaningfulKey(s: CanvasSnapshot): string {
         targetHandle: e.targetHandle ?? null,
         data: e.data,
     }));
-    return JSON.stringify({ nodes, edges, layoutDirection: s.layoutDirection ?? 'LR' });
+    // Canvas notes are in the key too: without them a note would never be a step
+    // of its own, and the next undo would take it back with whatever came before.
+    const notes = (s.notes ?? []).map(n => ({
+        id: n.id,
+        x: Math.round(n.position?.x ?? 0),
+        y: Math.round(n.position?.y ?? 0),
+        text: (n.data as { text?: unknown } | undefined)?.text,
+    }));
+    // Groups too: making, naming, colouring or collapsing one is a step of its own.
+    const groups = (s.groups ?? []).map(g => ({
+        id: g.id,
+        label: g.label,
+        color: g.color,
+        collapsed: !!g.collapsed,
+        members: g.members,
+    }));
+    return JSON.stringify({ nodes, edges, notes, groups, layoutDirection: s.layoutDirection ?? 'LR' });
 }
 
 type Stack = { past: CanvasSnapshot[]; future: CanvasSnapshot[] };

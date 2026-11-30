@@ -10,32 +10,35 @@
     "switchLight": "Badilisha kwa hali ya mwanga",
     "switchDark": "Badili hadi hali ya giza",
     "themeAriaToggle": "Geuza mandhari",
-    "runtime": "muda wa utekelezaji: {{jina}}",
+    "runtime": "muda wa utekelezaji: {{name}}",
     "languageAriaLabel": "Chagua lugha"
   },
   "sidebar": {
     "ariaLabel": "Upau wa kando",
     "project": "Mradi",
-    "components": "Vipengele"
+    "components": "Vipengele",
+    "importJob": "Talend",
+    "importJobTitle": "Ingiza kazi ya Talend .item"
   },
   "editorTabs": {
     "ariaLabel": "Maoni ya wahariri",
     "canvas": "Turubai",
     "plan": "Mpango",
-    "run": "Kimbia"
+    "run": "Endesha",
+    "history": "Historia"
   },
   "header": {
     "unsavedChanges": "mabadiliko ambayo hayajahifadhiwa",
     "closeTab": "Funga {{name}}",
-    "newPipeline": "Bomba jipya",
+    "newPipeline": "Bomba jipya la data",
     "stop": "Acha",
-    "stopTooltip": "Simamisha bomba (F6)",
-    "run": "Kimbia",
-    "runTooltip": "Kuendesha bomba (F5)",
+    "stopTooltip": "Simamisha bomba la data (F6)",
+    "run": "Endesha",
+    "runTooltip": "Endesha bomba la data (F5)",
     "save": "Hifadhi",
     "saveTooltip": "Hifadhi (Ctrl+S)",
     "validate": "Thibitisha",
-    "validateTooltip": "Thibitisha bomba",
+    "validateTooltip": "Thibitisha bomba la data",
     "autoLayout": "Mpangilio otomatiki",
     "more": "Zaidi",
     "moreTooltip": "Vitendo zaidi",
@@ -46,7 +49,14 @@
     "exportJson": "Hamisha kama .etl.json",
     "exportJsonDesc": "Pakua nodi + kingo kama JSON inayobebeka",
     "importJson": "Leta .etl.json...",
-    "importJsonDesc": "Fungua JSON inayobebeka kama bomba mpya"
+    "importJsonDesc": "Fungua JSON inayobebeka kama bomba jipya la data",
+    "live": "Moja kwa moja",
+    "liveTooltip": "Onyesho la moja kwa moja: endesha hadi nodi unapoichagua au kuihariri",
+    "liveOnTooltip": "Onyesho la moja kwa moja limewashwa - kuchagua au kuhariri nodi huendesha bomba la data hadi kwake",
+    "generateDocs": "Tengeneza nyaraka",
+    "generateDocsDesc": "Ukurasa wa HTML wenye kila hatua, mpangilio na safu wima",
+    "importJob": "Ingiza kazi ya Talend...",
+    "importJobDesc": "Badilisha kazi ya Talend .item kuwa bomba la data"
   },
   "palette": {
     "sources": "Vyanzo",
@@ -93,7 +103,7 @@
       "debug": "Tatua",
       "routing": "Kuelekeza",
       "timing": "Muda",
-      "pipelines": "Mabomba",
+      "pipelines": "Mabomba ya data",
       "errorHandling": "Kushughulikia Hitilafu",
       "validation": "Uthibitishaji",
       "profiling": "Uwekaji wasifu",
@@ -117,8 +127,8 @@
     "installCta": "Sakinisha (~GB 1.1)",
     "installFailedTitle": "Imeshindwa kusakinisha",
     "retry": "Jaribu tena",
-    "emptyTitle": "Eleza bomba",
-    "emptyHint": "Mratibu anatoa bomba la Otter ETL agent unaweza kubofya ili kuingiza kwenye turubai.",
+    "emptyTitle": "Eleza bomba la data",
+    "emptyHint": "Mratibu anatoa bomba la data la Otter ETL agent unaloweza kubofya ili kuingiza kwenye turubai.",
     "insertIntoCanvas": "Ingiza kwenye turubai",
     "thinking": "Kufikiri...",
     "placeholder": "Eleza unachohitaji...",
@@ -147,7 +157,7 @@
     "noSchema": "Bado hakuna schema",
     "noSchemaDesc": "Endesha utambuzi kiotomatiki wa schema (kichupo cha Schema) au unganisha nodi ya juu ili kuona sampuli ya data hapa.",
     "noSample": "Hakuna safu mlalo za sampuli",
-    "noSampleDescHtml": "Bofya <b>Tambua kiotomatiki</b> kwenye kichupo cha Schema ili kuvuta sampuli, au endesha bomba ili kujaza hii."
+    "noSampleDescHtml": "Bofya <b>Tambua kiotomatiki</b> kwenye kichupo cha Schema ili kuvuta sampuli, au endesha bomba la data ili kujaza hii."
   },
   "bottom": {
     "problems": "Matatizo",
@@ -156,24 +166,25 @@
     "expand": "Panua paneli",
     "collapse": "Kunja paneli",
     "noProblems": "Hakuna matatizo yaliyogunduliwa",
-    "noProblemsDesc": "Sifa zinazohitajika, kingo zinazoning'inia, mizunguko na hitilafu za utekelezaji huonekana hapa. Uthibitishaji hutekelezwa moja kwa moja unapohariri bomba.",
-    "running": "Inakimbia...",
-    "runningDesc": "Utekelezaji wa bomba kupitia injini ya DuckDB.",
+    "noProblemsDesc": "Sifa zinazohitajika, kingo zinazoning'inia, mizunguko na hitilafu za utekelezaji huonekana hapa. Uthibitishaji hutekelezwa moja kwa moja unapohariri bomba la data.",
+    "running": "Inaendeshwa...",
+    "runningDesc": "Utekelezaji wa bomba la data kupitia injini ya DuckDB.",
     "noRunYet": "Bado hakuna matokeo ya uendeshaji",
-    "noRunYetDesc": "Bonyeza F5 au ubofye Run ili kutekeleza bomba. Kumbukumbu, hesabu za safu mlalo kwa kila nodi, na muda wa utekelezaji hutiririka hapa.",
-    "runSucceeded": "Kukimbia kumefaulu",
-    "runFailed": "Imeshindwa kukimbia",
+    "noRunYetDesc": "Bonyeza F5 au ubofye Endesha ili kutekeleza bomba la data. Kumbukumbu, hesabu za safu mlalo kwa kila nodi, na muda wa utekelezaji hutiririka hapa.",
+    "runSucceeded": "Uendeshaji umefaulu",
+    "runFailed": "Uendeshaji umeshindwa",
     "nodesLabel": "nodi",
     "rowsWritten": "safu zilizoandikwa",
     "total": "jumla",
     "preview": "Hakiki",
     "ready": "[tayari]",
-    "consoleDesc": "Rekodi ya utekelezaji. Tekeleza bomba na hali ya kila hatua, hesabu ya safu mlalo, na muda - pamoja na hitilafu zozote - inaonekana hapa.",
-    "pipelineFinished": "Bomba limekamilika",
-    "pipelineLabel": "Bomba"
+    "consoleDesc": "Rekodi ya utekelezaji. Tekeleza bomba la data na hali ya kila hatua, hesabu ya safu mlalo, na muda - pamoja na hitilafu zozote - inaonekana hapa.",
+    "pipelineFinished": "Bomba la data limekamilika",
+    "pipelineLabel": "Bomba la data",
+    "dismissError": "Funga hitilafu"
   },
   "status": {
-    "pipelineLabel": "Bomba:",
+    "pipelineLabel": "Bomba la data:",
     "untitled": "isiyo na jina-1",
     "error": "kosa",
     "errors": "makosa",
@@ -197,11 +208,14 @@
     "custom": "Desturi",
     "needsConfig": "Sehemu zinazohitajika hazipo - fungua kichupo cha Msingi ili kusanidi",
     "disabled": "walemavu",
-    "running": "Kukimbia",
+    "running": "Inaendeshwa",
     "failed": "Imeshindwa",
     "ok": "Sawa",
     "colsSingular": "col",
-    "colsPlural": "cols"
+    "colsPlural": "cols",
+    "rowsSingular": "mstari",
+    "rowsPlural": "mistari",
+    "rowsIn": "{{rows}} {{unit}} kwa {{ms}} ms"
   },
   "common": {
     "save": "Hifadhi",
@@ -214,5 +228,29 @@
     "loading": "Inapakia...",
     "error": "Hitilafu",
     "success": "Mafanikio"
+  },
+  "import": {
+    "reportTitle": "Kazi imeingizwa",
+    "reportCounts": "Vipengele {{translated}} kati ya {{total}} vimebadilishwa",
+    "reportNotReady": "Bomba hili la data bado halijawa tayari kuendeshwa. Pitia kwanza orodha iliyo hapa chini.",
+    "reportClean": "Vipengele vyote vimebadilishwa na hakuna kilichobaki bila kutatuliwa.",
+    "reportNeedsAttention": "Inahitaji uangalizi ({{n}})",
+    "reportComponentsSeen": "Vipengele kwenye faili ya kazi",
+    "failed": "Hakuna kilichoingizwa"
+  },
+  "launcher": {
+    "title": "Nyumbani",
+    "goHome": "Nyumbani",
+    "subtitle": "Chagua unachotaka kufanya",
+    "subtitleWs": "Eneo la kazi: {{name}}",
+    "planned": "Imepangwa",
+    "showOnStartup": "Onyesha hii Duckle inapofunguka",
+    "readyCount": "{{n}} zinapatikana sasa",
+    "groupCount": "{{ready}} kati ya {{total}} tayari",
+    "group": {
+      "build": "Jenga",
+      "operate": "Endesha",
+      "govern": "Simamia"
+    }
   }
 }

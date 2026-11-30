@@ -16,13 +16,16 @@
   "sidebar": {
     "ariaLabel": "Stranska vrstica",
     "project": "Projekt",
-    "components": "Komponente"
+    "components": "Komponente",
+    "importJob": "Talend",
+    "importJobTitle": "Uvozi opravilo Talend .item"
   },
   "editorTabs": {
     "ariaLabel": "Pogledi urednika",
     "canvas": "Platno",
     "plan": "Načrtujte",
-    "run": "Teči"
+    "run": "Zagon",
+    "history": "Zgodovina"
   },
   "header": {
     "unsavedChanges": "neshranjene spremembe",
@@ -30,7 +33,7 @@
     "newPipeline": "Nov cevovod",
     "stop": "Stop",
     "stopTooltip": "Ustavi cevovod (F6)",
-    "run": "Teči",
+    "run": "Zaženi",
     "runTooltip": "Zaženi cevovod (F5)",
     "save": "Shrani",
     "saveTooltip": "Shrani (Ctrl+S)",
@@ -46,7 +49,14 @@
     "exportJson": "Izvozi kot .etl.json",
     "exportJsonDesc": "Prenesite vozlišča + robove kot prenosni JSON",
     "importJson": "Uvozi .etl.json ...",
-    "importJsonDesc": "Odprite prenosni JSON kot nov cevovod"
+    "importJsonDesc": "Odprite prenosni JSON kot nov cevovod",
+    "live": "V živo",
+    "liveTooltip": "Predogled v živo: zažene do vozlišča, ko ga izberete ali uredite",
+    "liveOnTooltip": "Predogled v živo vklopljen - izbira ali urejanje vozlišča zažene cevovod do njega",
+    "generateDocs": "Ustvari dokumentacijo",
+    "generateDocsDesc": "Stran HTML z vsakim korakom, nastavitvijo in stolpcem",
+    "importJob": "Uvozi opravilo Talend...",
+    "importJobDesc": "Pretvori opravilo Talend .item v cevovod"
   },
   "palette": {
     "sources": "Viri",
@@ -161,7 +171,7 @@
     "runningDesc": "Izvajanje cevovoda prek motorja DuckDB.",
     "noRunYet": "Izhoda še ni",
     "noRunYetDesc": "Pritisnite F5 ali kliknite Zaženi, da izvedete cevovod. Tukaj se prenašajo dnevniki, število vrstic na vozlišče in časi izvajanja.",
-    "runSucceeded": "Tek je uspel",
+    "runSucceeded": "Zagon je uspel",
     "runFailed": "Zagon ni uspel",
     "nodesLabel": "vozlišča",
     "rowsWritten": "vrstice napisane",
@@ -170,7 +180,8 @@
     "ready": "[pripravljeno]",
     "consoleDesc": "Dnevnik izvajanja. Zaženite cevovod in stanje vsake stopnje, število vrstic in čas – ter morebitne napake – se prikažejo tukaj.",
     "pipelineFinished": "Cevovod končan",
-    "pipelineLabel": "Cevovod"
+    "pipelineLabel": "Cevovod",
+    "dismissError": "Zapri napako"
   },
   "status": {
     "pipelineLabel": "Cevovod:",
@@ -197,11 +208,14 @@
     "custom": "Po meri",
     "needsConfig": "Zahtevana polja manjkajo - za konfiguracijo odprite zavihek Osnovno",
     "disabled": "onemogočen",
-    "running": "tek",
+    "running": "Se izvaja",
     "failed": "Ni uspelo",
     "ok": "OK",
     "colsSingular": "kol",
-    "colsPlural": "cols"
+    "colsPlural": "cols",
+    "rowsSingular": "vrstica",
+    "rowsPlural": "vrstic",
+    "rowsIn": "{{rows}} {{unit}} v {{ms}} ms"
   },
   "common": {
     "save": "Shrani",
@@ -214,5 +228,29 @@
     "loading": "Nalaganje...",
     "error": "Napaka",
     "success": "Uspeh"
+  },
+  "import": {
+    "reportTitle": "Opravilo uvoženo",
+    "reportCounts": "Pretvorjenih {{translated}} od {{total}} komponent",
+    "reportNotReady": "Ta cevovod še ni pripravljen za zagon. Najprej preglejte spodnji seznam.",
+    "reportClean": "Vse komponente pretvorjene in nič ni ostalo nerešeno.",
+    "reportNeedsAttention": "Potrebuje pozornost ({{n}})",
+    "reportComponentsSeen": "Komponente v datoteki opravila",
+    "failed": "Nič ni bilo uvoženo"
+  },
+  "launcher": {
+    "title": "Domov",
+    "goHome": "Domov",
+    "subtitle": "Izberite, kaj želite narediti",
+    "subtitleWs": "Delovni prostor: {{name}}",
+    "planned": "Načrtovano",
+    "showOnStartup": "Prikaži ob odprtju Duckle",
+    "readyCount": "{{n}} na voljo zdaj",
+    "groupCount": "{{ready}} od {{total}} pripravljenih",
+    "group": {
+      "build": "Gradnja",
+      "operate": "Delovanje",
+      "govern": "Upravljanje"
+    }
   }
 }

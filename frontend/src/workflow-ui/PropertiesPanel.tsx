@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { Edge, Node } from '@xyflow/react';
-import { AlertTriangle, CheckCircle2, Maximize2, Minimize2, MousePointer2, Workflow, X } from 'lucide-react';
-import { resolveUpstreamSchema, resolveUpstreamSampleRows, resolveOutputSchema, deriveSchemaFromEngine, diagnosticsFor } from '../schema-resolve';
-import { analyzeNodeSql } from '../tauri-bridge';
+import { AlertTriangle, CheckCircle2, Map as MapIcon, Maximize2, Minimize2, MousePointer2, Workflow, X } from 'lucide-react';
+import { resolveUpstreamSchema, resolveUpstreamSampleRows, resolveOutputSchema, deriveSchemaFromEngine, diagnosticsFor, previewColumns } from '../schema-resolve';
+import { analyzeNodeSql, type NodePreview } from '../tauri-bridge';
+import { useRunStatus } from '../canvas/run-status-context';
+import { GeoMap } from '../geo/GeoMap';
+import { geometryColumns } from '../geo/map-view';
 import { setSqlContext } from './fields/sql-context';
 import { buildContextVars, builtinVars, substituteDeep } from '../run-resolve';
 import type { Column, DuckleNodeData } from '../pipeline-types';
@@ -141,7 +144,17 @@ type Props = {
     focusNameRequest?: number;
     /** Hide the panel; the right tool strip shows it again. */
     onHide: () => void;
+    /** Bumped by a double-click on a node: show its properties and focus its name. */
+    openRequest?: number;
+    /** #372: the last run's preview of the selected node; its DuckDB types carry a geometry's CRS. */
+    runPreview?: NodePreview;
+    /** #372: run to a node again, keeping `rows` of its preview rows for the map. */
+    onLoadPreviewRows?: (nodeId: string, rows: number) => void;
+    isRunning?: boolean;
 };
+
+// The last rename / open request each effect acted on, kept across remounts.
+const handledNameRequests = { focus: 0, open: 0 };
 
 export default function PropertiesPanel({
     selected,
@@ -154,8 +167,13 @@ export default function PropertiesPanel({
     onOpenMapper,
     focusNameRequest,
     onHide,
+    openRequest,
+    runPreview,
+    onLoadPreviewRows,
+    isRunning,
 }: Props) {
     const { t } = useTranslation();
+    const runStatus = useRunStatus(selected?.id ?? '');
     const [tab, setTab] = useState<TabId>('basic');
     // Keyed by the node they are for. As panel-wide flags, selecting another
     // node while a detect ran - or after one failed - showed "Detecting..." or
@@ -163,17 +181,6 @@ export default function PropertiesPanel({
     const [autodetectingFor, setAutodetectingFor] = useState<string | null>(null);
     const [detectError, setDetectError] = useState<{ nodeId: string; message: string } | null>(null);
     const nameInputRef = useRef<HTMLInputElement>(null);
-
-    useEffect(() => {
-        if (focusNameRequest && nameInputRef.current) {
-            setTab('basic');
-            const el = nameInputRef.current;
-            setTimeout(() => {
-                el.focus();
-                el.select();
-            }, 50);
-        }
-    }, [focusNameRequest]);
 
     // Every component opens on the Basic tab. Switching to Schema / Preview /
     // Advanced / Validation is then the user's choice and stays put while this
@@ -258,6 +265,28 @@ export default function PropertiesPanel({
         const payload = item.payload as ContextPayload | undefined;
         return { id: item.id, name: item.name, variables: payload?.variables ?? [] };
     }, [activeContextId, repoItems]);
+
+    // Rename and a double-click both land in the name field. The panel unmounts
+    // while hidden, so a request is handled once, not again on every reopen.
+    const showName = (select: boolean) => {
+        setTab('basic');
+        setTimeout(() => {
+            const el = nameInputRef.current;
+            if (!el) return;
+            el.focus();
+            if (select) el.select();
+        }, 50);
+    };
+    useEffect(() => {
+        if (!focusNameRequest || focusNameRequest === handledNameRequests.focus) return;
+        handledNameRequests.focus = focusNameRequest;
+        showName(true);
+    }, [focusNameRequest]);
+    useEffect(() => {
+        if (!openRequest || openRequest === handledNameRequests.open) return;
+        handledNameRequests.open = openRequest;
+        showName(false);
+    }, [openRequest]);
 
     // #102 item 4a: drag the panel's left edge to resize; width persists per machine.
     const [panelWidth, setPanelWidth] = useState<number>(savedRightToolWidth);
@@ -779,25 +808,24 @@ export default function PropertiesPanel({
 
                     {tab === 'preview'
                         ? (() => {
-                              // #207 / #206: a run stores this node's OWN preview
-                              // rows keyed by the engine's OUTPUT columns, so the
-                              // headers must come from outputSchema, not the raw
-                              // upstream input names - otherwise headers and row
-                              // keys mismatch and every cell renders empty (rename
-                              // shows the old names; geo.create hides geom). Pre-run
-                              // there are only upstream sample rows (input-keyed),
-                              // so keep upstreamSchema in that case.
                               const hasOwnRows = !!(
                                   data.sampleRows && data.sampleRows.length > 0
                               );
-                              const previewSchema =
-                                  manifest?.schemaSource === 'upstream'
-                                      ? hasOwnRows
-                                          ? outputSchema
-                                          : upstreamSchema
-                                      : declaredSchema.length > 0
-                                        ? declaredSchema
-                                        : upstreamSchema;
+                              const previewSchema = previewColumns({
+                                  schemaSource: manifest?.schemaSource,
+                                  hasOwnRows,
+                                  ran: runPreview?.columns,
+                                  output: outputSchema,
+                                  declared: declaredSchema,
+                                  upstream: upstreamSchema,
+                              });
+                              // #372: the run reported each column's DuckDB type,
+                              // which is where a geometry's CRS is written.
+                              const sqlTypeOf = (column: string) => {
+                                  const at = runPreview?.columns.findIndex(c => c.name === column) ?? -1;
+                                  return at >= 0 ? runPreview?.sql_types?.[at] : undefined;
+                              };
+                              const nodeId = selected?.id;
                               return (
                                   <div className="properties-section">
                                       <PreviewTab
@@ -810,6 +838,16 @@ export default function PropertiesPanel({
                                           inheritedRows={
                                               !hasOwnRows && upstreamSampleRows.length > 0
                                           }
+                                          sqlTypeOf={sqlTypeOf}
+                                          // Loading more is about THIS step's rows,
+                                          // so it is offered only once it has some.
+                                          totalRows={hasOwnRows ? runStatus?.rows : undefined}
+                                          onLoadRows={
+                                              hasOwnRows && nodeId && onLoadPreviewRows
+                                                  ? rows => onLoadPreviewRows(nodeId, rows)
+                                                  : undefined
+                                          }
+                                          loading={isRunning}
                                       />
                                   </div>
                               );
@@ -866,10 +904,25 @@ type PreviewProps = {
     schema: Column[];
     rows: Record<string, unknown>[];
     inheritedRows?: boolean;
+    sqlTypeOf?: (column: string) => string | undefined;
+    totalRows?: number;
+    onLoadRows?: (rows: number) => void;
+    loading?: boolean;
 };
 
-function PreviewTab({ schema, rows, inheritedRows }: PreviewProps) {
+/** Rows the preview table draws; a map can be loaded with far more, and drawing
+ *  every one of them as a table row would make the panel crawl. */
+const PREVIEW_TABLE_ROWS = 500;
+
+function PreviewTab({ schema, rows, inheritedRows, sqlTypeOf, totalRows, onLoadRows, loading }: PreviewProps) {
     const { t } = useTranslation();
+    const [showMap, setShowMap] = useState(false);
+    const [selectedRow, setSelectedRow] = useState<number | null>(null);
+    const tbodyRef = useRef<HTMLTableSectionElement>(null);
+    useEffect(() => setSelectedRow(null), [rows]);
+    useEffect(() => {
+        if (selectedRow !== null) tbodyRef.current?.children[selectedRow]?.scrollIntoView({ block: 'nearest' });
+    }, [selectedRow]);
     // When no formal schema resolved (e.g. a DB sink whose upstream schema
     // is empty until the source is read), derive columns from the sample
     // rows so the preview still renders from whatever data is available -
@@ -912,6 +965,8 @@ function PreviewTab({ schema, rows, inheritedRows }: PreviewProps) {
     }
 
     const cols = effectiveSchema.map(c => c.name);
+    const mappable = geometryColumns(effectiveSchema).length > 0;
+    const shownRows = rows.length > PREVIEW_TABLE_ROWS ? rows.slice(0, PREVIEW_TABLE_ROWS) : rows;
     return (
         <div className="preview-wrap">
             <div className="preview-meta">
@@ -920,7 +975,29 @@ function PreviewTab({ schema, rows, inheritedRows }: PreviewProps) {
                 {inheritedRows ? (
                     <span className="preview-meta-tag"> · upstream sample</span>
                 ) : null}
+                {mappable ? (
+                    <button
+                        type="button"
+                        className={'preview-map-toggle' + (showMap ? ' is-on' : '')}
+                        onClick={() => setShowMap(on => !on)}
+                        title="Draw this preview's geometry on a map"
+                    >
+                        <MapIcon size={11} /> {showMap ? 'Hide map' : 'View on map'}
+                    </button>
+                ) : null}
             </div>
+            {mappable && showMap ? (
+                <GeoMap
+                    columns={effectiveSchema}
+                    rows={rows}
+                    sqlTypeOf={sqlTypeOf}
+                    selectedRow={selectedRow}
+                    onSelectRow={setSelectedRow}
+                    totalRows={totalRows}
+                    onLoadRows={onLoadRows}
+                    loading={loading}
+                />
+            ) : null}
             <div className="preview-tablewrap">
                 <table className="preview-table">
                     <thead>
@@ -933,9 +1010,13 @@ function PreviewTab({ schema, rows, inheritedRows }: PreviewProps) {
                             ))}
                         </tr>
                     </thead>
-                    <tbody>
-                        {rows.map((r, i) => (
-                            <tr key={i}>
+                    <tbody ref={tbodyRef}>
+                        {shownRows.map((r, i) => (
+                            <tr
+                                key={i}
+                                className={i === selectedRow ? 'is-selected' : undefined}
+                                onClick={showMap ? () => setSelectedRow(i) : undefined}
+                            >
                                 {cols.map(name => (
                                     <td key={name}>{formatCell(r[name])}</td>
                                 ))}
@@ -944,6 +1025,11 @@ function PreviewTab({ schema, rows, inheritedRows }: PreviewProps) {
                     </tbody>
                 </table>
             </div>
+            {shownRows.length < rows.length ? (
+                <div className="preview-meta">
+                    The table shows the first {shownRows.length.toLocaleString()} of {rows.length.toLocaleString()} rows.
+                </div>
+            ) : null}
         </div>
     );
 }

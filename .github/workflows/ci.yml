@@ -79,8 +79,8 @@ jobs:
       - name: Site component index is in sync with the catalog
         run: |
           node website/scripts/build-llms.mjs
-          git diff --exit-code -- website/llms.txt website/llms-full.txt || {
-            echo "::error::website/llms.txt is stale. Run:"
+          git diff --exit-code -- website/llms.txt website/llms-full.txt website/assets/js/catalog.data.js website/docs/components.html || {
+            echo "::error::A website file generated from the component catalog (llms.txt, the Learn course data or docs/components.html) is stale. Run:"
             echo "::error::  node website/scripts/build-llms.mjs"
             echo "::error::and commit the result."
             exit 1
@@ -90,7 +90,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest, macos-14]
+        os: [ubuntu-24.04, windows-latest, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -130,7 +130,7 @@ jobs:
         shell: bash
         run: |
           set -e
-          ver=2.0.0
+          ver=2.0.1
           case "$RUNNER_OS" in
             Linux)   asset=duckdb-cli-linux-amd64.tar.gz;  exe=duckdb ;;
             Windows) asset=duckdb-cli-windows-amd64.tar.gz; exe=duckdb.exe ;;
@@ -189,14 +189,22 @@ jobs:
           [ "$RUNNER_OS" = "Windows" ] && runner=target/debug/duckle-runner.exe
           for ws in examples/*/; do
             [ -d "$ws/pipelines" ] || continue
-            "$runner" validate "$ws"pipelines/*.pipeline.json
+            "$runner" validate "$ws"pipelines/*.json
           done
 
       - name: Run the example workspaces
         if: runner.os == 'Linux'
         shell: bash
+        env:
+          # use-cases' REST sample sends this as its bearer token. The demo API
+          # does not check it; the run proves the ${ENV:...} reference resolves.
+          SHOP_API_TOKEN: ci-demo-token
         run: |
           set -e
+          # use-cases' REST sample reads a demo API served from its api/ folder.
+          python3 -m http.server 8765 --bind 127.0.0.1 --directory examples/use-cases/api > /dev/null 2>&1 &
+          api=$!
+          trap 'kill $api' EXIT
           for ws in examples/*/; do
             # starter-workspace's inputs are generated, not committed.
             if [ -f "$ws/gen_samples.sql" ]; then
@@ -204,15 +212,33 @@ jobs:
               sed "s|\${workspace}|$PWD/${ws%/}|g" "$ws/gen_samples.sql" | "$DUCKLE_DUCKDB_BIN" :memory:
             fi
             [ -d "$ws/pipelines" ] || continue
-            for p in "$ws"pipelines/*.pipeline.json; do
+            for p in "$ws"pipelines/*.json; do
               case "$(basename "$p")" in _*) continue ;; esac
               echo "== $p"
               target/debug/duckle-runner --pipeline "$p" --workspace "${ws%/}" --log-dir "$RUNNER_TEMP/duckle-logs"
             done
+            # A workspace's tests/ run through `duckle test`, so a sample that
+            # still runs but computes the wrong thing fails here too.
+            if [ -d "$ws/tests" ]; then
+              target/debug/duckle-runner test "$ws"tests/*.test.json --workspace "${ws%/}"
+            fi
           done
           # A sink that reports rows but writes nowhere would pass the loop
           # above - check a known output actually landed on disk.
           test -s examples/flow-control/output/by_region/North.csv
+          test -s examples/use-cases/output/revenue_by_region.parquet
+          test -s examples/use-cases/output/daily_revenue.parquet
+          test -s examples/use-cases/output/api_orders.parquet
+
+      - name: Build the Delta Lake sidecar for snk.delta's tests (Linux)
+        # duckle-delta is its own workspace, so `cargo test --workspace` neither
+        # builds nor tests it (delta-sidecar.yml does). The engine's snk.delta
+        # tests drive it through DUCKLE_DELTA_BIN and skip without it; one OS is
+        # enough to keep that path exercised without DataFusion on all three.
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --locked --manifest-path crates/duckle-delta/Cargo.toml
+          echo "DUCKLE_DELTA_BIN=$PWD/crates/duckle-delta/target/debug/duckle-delta" >> "$GITHUB_ENV"
 
       - name: Test
         # Exclude duckle-lance: the LanceDB sidecar pulls lancedb + DataFusion and
@@ -326,7 +352,11 @@ jobs:
   # service container; engine tests that don't see DUCKLE_PG_HOST in the
   # main matrix job skip cleanly, so this is the only place they execute.
   postgres-integration:
-    runs-on: ubuntu-latest
+    # ubuntu-24.04, not ubuntu-latest, for every job here that builds Rust:
+    # ubuntu-latest moved to 26.04, where lz4-sys's bundled C fails to link
+    # (rust-lld: undefined symbol XXH32). 24.04 is what the main test leg and
+    # every release binary are built on.
+    runs-on: ubuntu-24.04
     services:
       postgres:
         image: pgvector/pgvector:pg16
@@ -346,7 +376,7 @@ jobs:
       - name: Install DuckDB CLI
         run: |
           set -e
-          curl -fL -o duckdb.tar.gz https://github.com/duckdb/duckdb/releases/download/v2.0.0/duckdb-cli-linux-amd64.tar.gz
+          curl -fL -o duckdb.tar.gz https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64.tar.gz
           mkdir -p "$RUNNER_TEMP/duckdb"
           tar -xzf duckdb.tar.gz -C "$RUNNER_TEMP/duckdb"
           echo "DUCKLE_DUCKDB_BIN=$RUNNER_TEMP/duckdb/duckdb" >> "$GITHUB_ENV"
@@ -387,7 +417,7 @@ jobs:
   # than as service containers, because a service cannot be given a command
   # and MinIO needs `server /data`.
   iceberg-rest-integration:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -395,7 +425,7 @@ jobs:
       - name: Install DuckDB CLI
         run: |
           set -e
-          curl -fL -o duckdb.tar.gz https://github.com/duckdb/duckdb/releases/download/v2.0.0/duckdb-cli-linux-amd64.tar.gz
+          curl -fL -o duckdb.tar.gz https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64.tar.gz
           mkdir -p "$RUNNER_TEMP/duckdb"
           tar -xzf duckdb.tar.gz -C "$RUNNER_TEMP/duckdb"
           echo "DUCKLE_DUCKDB_BIN=$RUNNER_TEMP/duckdb/duckdb" >> "$GITHUB_ENV"
@@ -437,12 +467,151 @@ jobs:
           DUCKLE_ICEBERG_S3_SECRET: password
         run: cargo test -p duckle-duckdb-engine --test iceberg_rest
 
+  # Live streaming tests: the Kafka sources and sink against a Redpanda broker,
+  # the Kafka protocol Event Hubs speaks too, the Kinesis source and sink
+  # against kinesis-mock, and the Pulsar source and sink against Pulsar
+  # standalone, over its WebSocket API. Started with docker run, because a service container
+  # cannot be given Redpanda's start command. One test thread for Kafka: the
+  # resume tests each point DUCKLE_WORKSPACE at a folder of their own.
+  streaming-integration:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install DuckDB CLI
+        run: |
+          set -e
+          curl -fL -o duckdb.tar.gz https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64.tar.gz
+          mkdir -p "$RUNNER_TEMP/duckdb"
+          tar -xzf duckdb.tar.gz -C "$RUNNER_TEMP/duckdb"
+          echo "DUCKLE_DUCKDB_BIN=$RUNNER_TEMP/duckdb/duckdb" >> "$GITHUB_ENV"
+      - name: Start a Redpanda broker
+        run: |
+          set -e
+          for i in 1 2 3; do
+            docker pull redpandadata/redpanda:v26.2.7 && break
+            echo "docker pull attempt $i failed; retrying in 5s"; sleep 5
+          done
+          docker run -d --name redpanda -p 19092:19092 redpandadata/redpanda:v26.2.7 \
+            redpanda start --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092 \
+            --advertise-kafka-addr internal://localhost:9092,external://localhost:19092 \
+            --smp 1 --memory 1G --overprovisioned --mode dev-container
+          for i in $(seq 1 30); do docker exec redpanda rpk cluster info > /dev/null 2>&1 && break; sleep 2; done
+          docker exec redpanda rpk cluster info
+      - name: Run Kafka tests
+        env:
+          DUCKLE_KAFKA_BROKERS: localhost:19092
+        run: cargo test -p duckle-duckdb-engine --test execution -- kafka --test-threads 1
+      - name: Start kinesis-mock
+        run: |
+          set -e
+          for i in 1 2 3; do
+            docker pull ghcr.io/etspaceman/kinesis-mock:0.6.2 && break
+            echo "docker pull attempt $i failed; retrying in 5s"; sleep 5
+          done
+          docker run -d --name kinesis -p 4568:4568 ghcr.io/etspaceman/kinesis-mock:0.6.2
+          for i in $(seq 1 30); do curl -sf http://localhost:4568/healthcheck > /dev/null && break; sleep 2; done
+          curl -sf http://localhost:4568/healthcheck > /dev/null
+      - name: Run Kinesis tests
+        env:
+          DUCKLE_KINESIS_ENDPOINT: http://localhost:4568
+        run: cargo test -p duckle-duckdb-engine --test execution -- kinesis
+      - name: Start a MongoDB replica set
+        run: |
+          set -e
+          for i in 1 2 3; do
+            docker pull mongo:7 && break
+            echo "docker pull attempt $i failed; retrying in 5s"; sleep 5
+          done
+          docker run -d --name mongo -p 27017:27017 mongo:7 --replSet rs0 --bind_ip_all
+          for i in $(seq 1 30); do docker exec mongo mongosh --quiet --eval 'db.runCommand({ping: 1}).ok' > /dev/null 2>&1 && break; sleep 2; done
+          docker exec mongo mongosh --quiet --eval 'rs.initiate({_id: "rs0", members: [{_id: 0, host: "localhost:27017"}]})'
+          for i in $(seq 1 30); do docker exec mongo mongosh --quiet --eval 'db.hello().isWritablePrimary' | grep -q true && break; sleep 2; done
+      - name: Run MongoDB change stream tests
+        env:
+          DUCKLE_MONGO_RS_URI: mongodb://localhost:27017/?directConnection=true
+        run: cargo test -p duckle-duckdb-engine --test mongo_cdc
+      - name: Start an MQTT broker
+        run: |
+          docker run -d --name mosquitto -p 1883:1883 eclipse-mosquitto:2 mosquitto -c /mosquitto-no-auth.conf
+          for i in $(seq 1 30); do nc -z localhost 1883 && break; sleep 1; done
+      - name: Run MQTT tests
+        env:
+          DUCKLE_MQTT_URL: mqtt://localhost:1883
+        run: cargo test -p duckle-duckdb-engine --test mqtt
+      - name: Start InfluxDB 3
+        run: |
+          docker run -d --name influx -p 8181:8181 influxdb:3-core influxdb3 serve --node-id node0 --object-store memory
+          for i in $(seq 1 30); do curl -s -o /dev/null -w '%{http_code}' http://localhost:8181/health | grep -qE '200|401' && break; sleep 1; done
+          # One admin token a server; it is printed once, so it goes straight to the job's env, masked.
+          token=$(docker exec influx influxdb3 create token --admin 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep -o 'apiv3_[A-Za-z0-9_-]*' | head -1)
+          echo "::add-mask::$token"
+          echo "DUCKLE_INFLUXDB_TOKEN=$token" >> "$GITHUB_ENV"
+      - name: Run InfluxDB tests
+        env:
+          DUCKLE_INFLUXDB_URL: http://localhost:8181
+        run: cargo test -p duckle-duckdb-engine --test influxdb
+      - name: Start Pulsar standalone
+        run: |
+          set -e
+          for i in 1 2 3; do
+            docker pull apachepulsar/pulsar:5.0.1 && break
+            echo "docker pull attempt $i failed; retrying in 5s"; sleep 5
+          done
+          docker run -d --name pulsar -p 8080:8080 apachepulsar/pulsar:5.0.1 bin/pulsar standalone
+          for i in $(seq 1 60); do curl -sf http://localhost:8080/admin/v2/brokers/health > /dev/null && break; sleep 3; done
+          curl -sf http://localhost:8080/admin/v2/brokers/health
+      - name: Run Pulsar tests
+        env:
+          DUCKLE_PULSAR_URL: http://localhost:8080
+        run: cargo test -p duckle-duckdb-engine --test execution -- pulsar --test-threads 1
+
+  # Live vector-store tests: src.chroma and snk.chroma against a Chroma server,
+  # pinned by digest to the image they were written against (it reports 1.0.0),
+  # and src.pinecone against Pinecone Local.
+  vector-integration:
+    runs-on: ubuntu-24.04
+    services:
+      chroma:
+        image: chromadb/chroma@sha256:1e0b73a187a28757c572acba508c46f48c9e8b0acaf5c20e6d95cdedce1acdf6
+        ports: ['8000:8000']
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install DuckDB CLI
+        run: |
+          set -e
+          curl -fL -o duckdb.tar.gz https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64.tar.gz
+          mkdir -p "$RUNNER_TEMP/duckdb"
+          tar -xzf duckdb.tar.gz -C "$RUNNER_TEMP/duckdb"
+          echo "DUCKLE_DUCKDB_BIN=$RUNNER_TEMP/duckdb/duckdb" >> "$GITHUB_ENV"
+      - name: Wait for Chroma
+        run: |
+          for i in $(seq 1 30); do curl -sf http://localhost:8000/api/v2/heartbeat > /dev/null && break; sleep 2; done
+          curl -sf http://localhost:8000/api/v2/heartbeat
+      - name: Run Chroma tests
+        env:
+          DUCKLE_CHROMA_URL: http://localhost:8000
+        run: cargo test -p duckle-duckdb-engine --test execution -- chroma
+      - name: Start Pinecone Local
+        run: |
+          set -e
+          docker run -d --name pinecone -e PORT=5080 -e PINECONE_HOST=localhost -p 5080-5090:5080-5090 ghcr.io/pinecone-io/pinecone-local:v0.7.0
+          for i in $(seq 1 30); do curl -sf http://localhost:5080/indexes > /dev/null && break; sleep 2; done
+          curl -sf http://localhost:5080/indexes
+      - name: Run Pinecone tests
+        env:
+          DUCKLE_PINECONE_URL: http://localhost:5080
+        run: cargo test -p duckle-duckdb-engine --test execution -- pinecone
+
   # Live MySQL integration tests (also covers MariaDB, same wire).
   # SharePoint Server has no container, so tests/sharepoint.rs runs against
   # tests/sharepoint_mock.py: SharePoint's REST shapes behind a real NTLM
   # acceptor (pyspnego), the same one curl's --ntlm signs in to.
   sharepoint-ntlm-integration:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -453,7 +622,7 @@ jobs:
       - name: Install DuckDB CLI
         run: |
           set -e
-          curl -fL -o duckdb.tar.gz https://github.com/duckdb/duckdb/releases/download/v2.0.0/duckdb-cli-linux-amd64.tar.gz
+          curl -fL -o duckdb.tar.gz https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64.tar.gz
           mkdir -p "$RUNNER_TEMP/duckdb"
           tar -xzf duckdb.tar.gz -C "$RUNNER_TEMP/duckdb"
           echo "DUCKLE_DUCKDB_BIN=$RUNNER_TEMP/duckdb/duckdb" >> "$GITHUB_ENV"
@@ -474,8 +643,88 @@ jobs:
           DUCKLE_SHAREPOINT_URL: http://127.0.0.1:8765/sites/team
         run: cargo test -p duckle-duckdb-engine --test sharepoint
 
+  # SFTP against the runner's own OpenSSH server. russh, the SSH client under
+  # the SFTP source and sink, changes its API in minor releases, and the unit
+  # tests never connect to a server. The tests judge each transfer from the
+  # server's disk, which they share, not through the code under test.
+  sftp-integration:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install DuckDB CLI
+        run: |
+          set -e
+          curl -fL -o duckdb.tar.gz https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64.tar.gz
+          mkdir -p "$RUNNER_TEMP/duckdb"
+          tar -xzf duckdb.tar.gz -C "$RUNNER_TEMP/duckdb"
+          echo "DUCKLE_DUCKDB_BIN=$RUNNER_TEMP/duckdb/duckdb" >> "$GITHUB_ENV"
+      - name: Start an OpenSSH SFTP server
+        run: |
+          set -e
+          [ -x /usr/sbin/sshd ] || { sudo apt-get update; sudo apt-get install -y openssh-server; }
+          sudo useradd --create-home duckle
+          echo 'duckle:Sftp-Pass-1' | sudo chpasswd
+          ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/client_key"
+          sudo install -d -m 700 -o duckle -g duckle /home/duckle/.ssh
+          sudo install -m 600 -o duckle -g duckle "$RUNNER_TEMP/client_key.pub" /home/duckle/.ssh/authorized_keys
+          sudo install -d -m 777 /srv/duckle-sftp
+          sudo ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/duckle_test_host_key
+          printf '%s\n' 'Port 2222' 'ListenAddress 127.0.0.1' \
+            'HostKey /etc/ssh/duckle_test_host_key' 'PidFile /run/duckle_test_sshd.pid' \
+            'PasswordAuthentication yes' 'PubkeyAuthentication yes' \
+            'KbdInteractiveAuthentication no' 'UsePAM yes' 'Subsystem sftp internal-sftp' \
+            | sudo tee /etc/ssh/duckle_test_sshd_config > /dev/null
+          sudo mkdir -p /run/sshd
+          sudo /usr/sbin/sshd -t -f /etc/ssh/duckle_test_sshd_config
+          sudo /usr/sbin/sshd -f /etc/ssh/duckle_test_sshd_config
+          echo "DUCKLE_SFTP_FINGERPRINT=$(ssh-keygen -lf /etc/ssh/duckle_test_host_key.pub | awk '{print $2}')" >> "$GITHUB_ENV"
+          # The server is only a fair judge if OpenSSH's own client gets in.
+          echo 'ls /srv/duckle-sftp' | sftp -b - -i "$RUNNER_TEMP/client_key" -P 2222 \
+            -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null duckle@127.0.0.1
+      - name: Run SFTP tests
+        env:
+          DUCKLE_SFTP_HOST: 127.0.0.1
+          DUCKLE_SFTP_PORT: '2222'
+          DUCKLE_SFTP_USER: duckle
+          DUCKLE_SFTP_PASSWORD: Sftp-Pass-1
+          DUCKLE_SFTP_KEY: ${{ runner.temp }}/client_key
+          DUCKLE_SFTP_DIR: /srv/duckle-sftp
+        run: cargo test -p duckle-duckdb-engine --test sftp
+
+  ldap-integration:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install DuckDB CLI
+        run: |
+          set -e
+          curl -fL -o duckdb.tar.gz https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64.tar.gz
+          mkdir -p "$RUNNER_TEMP/duckdb"
+          tar -xzf duckdb.tar.gz -C "$RUNNER_TEMP/duckdb"
+          echo "DUCKLE_DUCKDB_BIN=$RUNNER_TEMP/duckdb/duckdb" >> "$GITHUB_ENV"
+      - name: Start an OpenLDAP directory
+        run: |
+          set -e
+          # The image demands a client certificate by default; a directory rarely does.
+          docker run -d --name ldap --hostname localhost -p 1389:389 --env LDAP_TLS_VERIFY_CLIENT=never osixia/openldap:1.5.0
+          for i in $(seq 1 60); do
+            docker exec ldap ldapsearch -x -H ldap://localhost -D cn=admin,dc=example,dc=org -w admin -b dc=example,dc=org -s base > /dev/null 2>&1 && break
+            sleep 2
+          done
+          # ca.crt is a symlink inside the image, which docker cp would copy as a link.
+          docker exec ldap cat /container/service/slapd/assets/certs/ca.crt > "$RUNNER_TEMP/ldap-ca.crt"
+      - name: Run LDAP tests
+        env:
+          DUCKLE_LDAP_URL: ldap://localhost:1389
+          DUCKLE_LDAP_CA: ${{ runner.temp }}/ldap-ca.crt
+        run: cargo test -p duckle-duckdb-engine --test ldap
+
   mysql-integration:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     services:
       mysql:
         image: mysql:8.0
@@ -495,7 +744,7 @@ jobs:
       - name: Install DuckDB CLI
         run: |
           set -e
-          curl -fL -o duckdb.tar.gz https://github.com/duckdb/duckdb/releases/download/v2.0.0/duckdb-cli-linux-amd64.tar.gz
+          curl -fL -o duckdb.tar.gz https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64.tar.gz
           mkdir -p "$RUNNER_TEMP/duckdb"
           tar -xzf duckdb.tar.gz -C "$RUNNER_TEMP/duckdb"
           echo "DUCKLE_DUCKDB_BIN=$RUNNER_TEMP/duckdb/duckdb" >> "$GITHUB_ENV"
@@ -510,12 +759,20 @@ jobs:
           DUCKLE_MYSQL_USER: root
           DUCKLE_MYSQL_PASS: mytest
         run: cargo test -p duckle-duckdb-engine --test execution -- mysql_
+      - name: Run MySQL change data capture tests
+        env:
+          DUCKLE_MYSQL_HOST: 127.0.0.1
+          DUCKLE_MYSQL_PORT: '3306'
+          DUCKLE_MYSQL_DB: ducktest
+          DUCKLE_MYSQL_USER: root
+          DUCKLE_MYSQL_PASS: mytest
+        run: cargo test -p duckle-duckdb-engine --test mysql_cdc
 
   # Live SQL Server tests: date/time typing (#362) and the sink's upserts. They
   # skipped everywhere else, which is how the default bulk path broke every
   # upsert without a test going red.
   sqlserver-integration:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     services:
       mssql:
         image: mcr.microsoft.com/mssql/server:2022-latest
@@ -535,7 +792,7 @@ jobs:
       - name: Install DuckDB CLI
         run: |
           set -e
-          curl -fL -o duckdb.tar.gz https://github.com/duckdb/duckdb/releases/download/v2.0.0/duckdb-cli-linux-amd64.tar.gz
+          curl -fL -o duckdb.tar.gz https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64.tar.gz
           mkdir -p "$RUNNER_TEMP/duckdb"
           tar -xzf duckdb.tar.gz -C "$RUNNER_TEMP/duckdb"
           echo "DUCKLE_DUCKDB_BIN=$RUNNER_TEMP/duckdb/duckdb" >> "$GITHUB_ENV"
@@ -550,12 +807,15 @@ jobs:
         run: |
           cargo test -p duckle-duckdb-engine --test execution -- sqlserver_
           cargo test -p duckle-duckdb-engine --test sqlserver_types
+          # Change data capture, on databases the tests make. They run the log
+          # scan themselves, so the service needs no SQL Server Agent.
+          cargo test -p duckle-duckdb-engine --test sqlserver_cdc
 
   # Live MinIO integration tests (covers all S3-compatible: MinIO, R2, B2).
   # MinIO needs `server /data` as the container command; GitHub Actions
   # service containers can't override CMD, so we run it as a step.
   minio-integration:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -585,7 +845,7 @@ jobs:
       - name: Install DuckDB CLI
         run: |
           set -e
-          curl -fL -o duckdb.tar.gz https://github.com/duckdb/duckdb/releases/download/v2.0.0/duckdb-cli-linux-amd64.tar.gz
+          curl -fL -o duckdb.tar.gz https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64.tar.gz
           mkdir -p "$RUNNER_TEMP/duckdb"
           tar -xzf duckdb.tar.gz -C "$RUNNER_TEMP/duckdb"
           echo "DUCKLE_DUCKDB_BIN=$RUNNER_TEMP/duckdb/duckdb" >> "$GITHUB_ENV"
@@ -633,7 +893,7 @@ jobs:
   # rust matrix (engine execution tests + duckle-secrets' connection_e2e).
   salesforce-integration:
     if: vars.SF_LIVE_TESTS == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -641,7 +901,7 @@ jobs:
       - name: Install DuckDB CLI
         run: |
           set -e
-          curl -fL -o duckdb.tar.gz https://github.com/duckdb/duckdb/releases/download/v2.0.0/duckdb-cli-linux-amd64.tar.gz
+          curl -fL -o duckdb.tar.gz https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64.tar.gz
           mkdir -p "$RUNNER_TEMP/duckdb"
           tar -xzf duckdb.tar.gz -C "$RUNNER_TEMP/duckdb"
           echo "DUCKLE_DUCKDB_BIN=$RUNNER_TEMP/duckdb/duckdb" >> "$GITHUB_ENV"

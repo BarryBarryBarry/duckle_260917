@@ -39,6 +39,7 @@ type Props = {
     onNewPipeline: (parentId: string) => void;
     /** Undefined in the web editor, where the engine-side translator is unreachable. */
     onImportJob?: () => void;
+    onOpenRecycleBin?: () => void;
     onNewFolder: (parentId: string) => void;
     onNewContext: (parentId: string) => void;
     onNewDocument: (parentId: string) => void;
@@ -52,6 +53,7 @@ type Props = {
     onSchedulePipeline: (id: string) => void;
     onBackfillPipeline: (id: string) => void;
     onBuildPipeline: (id: string) => void;
+    onDocumentPipeline: (id: string) => void;
     /** Undefined in the web editor: deploying goes through a desktop-only command. */
     onDeployPipeline?: (id: string) => void;
 };
@@ -107,6 +109,7 @@ export default function ProjectTree(props: Props) {
         onOpenItem,
         onNewPipeline,
         onImportJob,
+        onOpenRecycleBin,
         onNewFolder,
         onNewContext,
         onNewDocument,
@@ -120,6 +123,7 @@ export default function ProjectTree(props: Props) {
         onSchedulePipeline,
         onBackfillPipeline,
         onBuildPipeline,
+        onDocumentPipeline,
         onDeployPipeline,
     } = props;
 
@@ -355,6 +359,13 @@ export default function ProjectTree(props: Props) {
                 label: 'Build pipeline…',
                 icon: <Package size={ICON_SIZE} />,
                 onClick: () => onBuildPipeline(item.id),
+            });
+            items.push({
+                kind: 'item',
+                key: 'document',
+                label: 'Generate documentation…',
+                icon: <FileText size={ICON_SIZE} />,
+                onClick: () => onDocumentPipeline(item.id),
             });
             if (onDeployPipeline) {
                 items.push({
@@ -594,6 +605,16 @@ export default function ProjectTree(props: Props) {
                         title={t('sidebar.importJobTitle')}
                     >
                         <Upload size={13} /> Talend
+                    </button>
+                ) : null}
+                {onOpenRecycleBin ? (
+                    <button
+                        type="button"
+                        className="repo-action-button"
+                        onClick={onOpenRecycleBin}
+                        title="Recycle bin: what was deleted, to put back"
+                    >
+                        <Trash2 size={13} /> Bin
                     </button>
                 ) : null}
             </div>

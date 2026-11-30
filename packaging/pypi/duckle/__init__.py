@@ -1,4 +1,4 @@
-"""Duckle: local-first ETL/ELT pipelines that run on DuckDB.
+"""Duckle: ETL/ELT pipelines you own, on DuckDB.
 
     import duckle
 
@@ -30,7 +30,7 @@ from .api import (  # noqa: F401
     read_postgres,
 )
 
-__version__ = "0.5.11"
+__version__ = "0.9.1"
 __all__ = [
     "Pipeline", "DuckleError", "from_json",
     "col", "lit", "when", "Expr",

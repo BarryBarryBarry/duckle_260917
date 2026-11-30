@@ -18,7 +18,9 @@
   "sidebar": {
     "ariaLabel": "側邊欄",
     "project": "專案",
-    "components": "元件"
+    "components": "元件",
+    "importJob": "Talend",
+    "importJobTitle": "匯入 Talend .item 作業"
   },
   "editorTabs": {
     "ariaLabel": "編輯器檢視次數",
@@ -34,9 +36,9 @@
     "closeOtherTabs": "關閉其他",
     "closeTabsToLeft": "關閉左側分頁",
     "closeTabsToRight": "關閉右側分頁",
-    "newPipeline": "新管道",
+    "newPipeline": "新管線",
     "stop": "停止",
-    "stopTooltip": "停止管道（ F6 ）",
+    "stopTooltip": "停止管線（ F6 ）",
     "run": "執行",
     "runTooltip": "執行管道（F5）",
     "save": "儲存",
@@ -56,7 +58,14 @@
     "exportJsonDesc": "將節點+邊緣下載為可攜式JSON",
     "importJson": "匯入.etl.json...",
     "importJsonDesc": "開啟可攜式JSON作為新管線",
-    "runMetricsDesc": "依時間、pipeline 和狀態檢視所有執行"
+    "runMetricsDesc": "依時間、pipeline 和狀態檢視所有執行",
+    "live": "即時",
+    "liveTooltip": "即時預覽：選取或編輯節點時，執行到該節點",
+    "liveOnTooltip": "即時預覽已開啟 - 選取或編輯節點會將管線執行到該節點",
+    "generateDocs": "產生文件",
+    "generateDocsDesc": "包含每個步驟、設定與欄位的 HTML 頁面",
+    "importJob": "匯入 Talend 作業...",
+    "importJobDesc": "將 Talend .item 作業轉換為管線"
   },
   "palette": {
     "sources": "來源",
@@ -103,7 +112,7 @@
       "debug": "除錯",
       "routing": "路線規劃",
       "timing": "時段",
-      "pipelines": "Pipelines",
+      "pipelines": "管線",
       "errorHandling": "錯誤處理",
       "validation": "驗證",
       "profiling": "分析",
@@ -129,7 +138,7 @@
     "installCta": "安裝(~1.1 GB)",
     "installFailedTitle": "安裝失敗",
     "retry": "重試(&R)",
-    "emptyTitle": "描述管道",
+    "emptyTitle": "描述管線",
     "emptyHint": "助手輸出 Otter ETL agent 管線，您可以點擊以插入到畫布中。",
     "insertIntoCanvas": "插入畫布",
     "thinking": "思考中......",
@@ -205,7 +214,7 @@
     "noSchema": "尚無架構",
     "noSchemaDesc": "執行架構自動偵測(架構索引標籤)或連接上遊節點以在此處查看範例資料。",
     "noSample": "無示例行",
-    "noSampleDescHtml": "單擊<b>架</b>構選項卡上的自動偵測以拉取樣本，或運行管道以填寫此內容。"
+    "noSampleDescHtml": "單擊架構選項卡上的<b>自動偵測</b>以拉取樣本，或執行管線以填寫此內容。"
   },
   "bottom": {
     "problems": "問題",
@@ -215,11 +224,11 @@
     "collapse": "收起面板",
     "noProblems": "未偵測到問題",
     "noProblemsDesc": "此處會顯示所需的屬性、懸掛邊緣、週期和執行錯誤。編輯管線時，驗證會即時執行。",
-    "running": "正在運行...",
-    "runningDesc": "通過DuckDB引擎執行管道。",
-    "noRunYet": "尚無運行輸出",
+    "running": "正在執行...",
+    "runningDesc": "透過 DuckDB 引擎執行管線。",
+    "noRunYet": "尚無執行輸出",
     "noRunYetDesc": "按F5或按一下「執行」以執行管線。日誌、每個節點的行計數和執行時間在此處串流。",
-    "runSucceeded": "運行成功",
+    "runSucceeded": "執行成功",
     "runFailed": "執行失敗",
     "nodesLabel": "節點",
     "rowsWritten": "已寫入列",
@@ -227,8 +236,8 @@
     "preview": "預習",
     "ready": "準備就緒",
     "consoleDesc": "執行記錄。執行管線，此處會顯示每個階段的狀態、行數和時間以及任何錯誤。",
-    "pipelineFinished": "管道已完成",
-    "pipelineLabel": "商機漏斗",
+    "pipelineFinished": "管線已完成",
+    "pipelineLabel": "管線",
     "askAgent": "讓 Agent 診斷",
     "askAgentTitle": "把這次失敗的執行傳給 Agent 診斷",
     "trace": {
@@ -252,10 +261,11 @@
       "reasonDisabled": "已停用",
       "reasonReused": "沿用輸出",
       "reasonNotRun": "未執行"
-    }
+    },
+    "dismissError": "關閉錯誤"
   },
   "status": {
-    "pipelineLabel": "商機漏斗",
+    "pipelineLabel": "管線：",
     "untitled": "untitled-1",
     "error": "錯誤, 錯誤",
     "errors": "錯誤",
@@ -279,13 +289,16 @@
     "custom": "自訂",
     "needsConfig": "缺少必填欄位-開啟「基本」索引標籤進行設定",
     "disabled": "禁用",
-    "running": "運行中",
+    "running": "執行中",
     "failed": "失敗",
     "ok": "OK",
     "colsSingular": "欄",
     "colsPlural": "行欄位(Columns)",
     "runStep": "上次執行第 {{n}} 步（共 {{total}} 步）",
-    "runStepStale": "上次執行第 {{n}} 步（共 {{total}} 步）· 之後已修改，下次執行後更新"
+    "runStepStale": "上次執行第 {{n}} 步（共 {{total}} 步）· 之後已修改，下次執行後更新",
+    "rowsSingular": "列",
+    "rowsPlural": "列",
+    "rowsIn": "{{rows}} {{unit}}，耗時 {{ms}} ms"
   },
   "common": {
     "save": "Submit",
@@ -1004,5 +1017,29 @@
     "sqlHint": "每個 CTE 會產生一個以其命名的步驟；查詢讀取的每張表會產生一個資料來源，再指向你的資料即可。",
     "needsDesktop": "「從 SQL 產生」需要在桌面版或 Web 編輯器中使用。",
     "converting": "正在轉換..."
+  },
+  "import": {
+    "reportTitle": "作業已匯入",
+    "reportCounts": "已轉換 {{translated}}/{{total}} 個組件",
+    "reportNotReady": "此管線尚無法執行。請先處理下方清單。",
+    "reportClean": "所有組件皆已轉換，沒有未解決的項目。",
+    "reportNeedsAttention": "需要處理（{{n}}）",
+    "reportComponentsSeen": "作業檔案中的組件",
+    "failed": "未匯入任何內容"
+  },
+  "launcher": {
+    "title": "首頁",
+    "goHome": "首頁",
+    "subtitle": "選擇你要做的事",
+    "subtitleWs": "工作空間：{{name}}",
+    "planned": "規劃中",
+    "showOnStartup": "Duckle 開啟時顯示此頁",
+    "readyCount": "{{n}} 項現已可用",
+    "groupCount": "{{ready}}/{{total}} 已就緒",
+    "group": {
+      "build": "建置",
+      "operate": "營運",
+      "govern": "治理"
+    }
   }
 }

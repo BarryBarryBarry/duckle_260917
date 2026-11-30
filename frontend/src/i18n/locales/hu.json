@@ -58,7 +58,7 @@
       "debug": "Hibakeresés",
       "routing": "Útválasztás",
       "timing": "Időzítés",
-      "pipelines": "Csővezetékek",
+      "pipelines": "Folyamatok",
       "errorHandling": "Hibakezelés",
       "validation": "Érvényesítés",
       "profiling": "Profilalkotás",
@@ -82,8 +82,8 @@
     "installCta": "Telepítés (~ 1,1 GB)",
     "installFailedTitle": "A telepítés nem sikerült",
     "retry": "Újrapróbálkozás",
-    "emptyTitle": "Ismertess egy csővezetéket",
-    "emptyHint": "Az asszisztens kiadja a Otter ETL agent csővezetéket, amelyre kattintva beillesztheti a vászonba.",
+    "emptyTitle": "Ismertess egy folyamatot",
+    "emptyHint": "Az asszisztens kiad egy Otter ETL agent-folyamatot, amelyre kattintva beillesztheti a vászonba.",
     "insertIntoCanvas": "Beszúrás a vászonba",
     "thinking": "Gondolkodom...",
     "placeholder": "Írd le, mire van szükséged...",
@@ -105,26 +105,29 @@
   "sidebar": {
     "ariaLabel": "Oldalsáv",
     "project": "Projekt",
-    "components": "Alkatrészek"
+    "components": "Alkatrészek",
+    "importJob": "Talend",
+    "importJobTitle": "Talend .item feladat importálása"
   },
   "editorTabs": {
     "ariaLabel": "Szerkesztői nézetek",
     "canvas": "Vászon",
     "plan": "Terv",
-    "run": "Fut"
+    "run": "Futtatás",
+    "history": "Előzmények"
   },
   "header": {
     "unsavedChanges": "nem mentett módosítások",
     "closeTab": "{{name}} bezárása",
-    "newPipeline": "Új csővezeték",
+    "newPipeline": "Új folyamat",
     "stop": "Stop",
-    "stopTooltip": "Csővezeték leállítása (F6)",
-    "run": "Fut",
-    "runTooltip": "Futtatási folyamat (F5)",
+    "stopTooltip": "Folyamat leállítása (F6)",
+    "run": "Futtatás",
+    "runTooltip": "Folyamat futtatása (F5)",
     "save": "Megtakarítás",
     "saveTooltip": "Mentés (Ctrl+S)",
     "validate": "Érvényesít",
-    "validateTooltip": "A csővezeték érvényesítése",
+    "validateTooltip": "A folyamat érvényesítése",
     "autoLayout": "Automatikus elrendezés",
     "more": "Több",
     "moreTooltip": "További műveletek",
@@ -135,7 +138,14 @@
     "exportJson": "Exportálás .etl.json formátumban",
     "exportJsonDesc": "Töltse le a csomópontokat + éleket hordozható JSON-ként",
     "importJson": "Importálja a .etl.json fájlt...",
-    "importJsonDesc": "Nyisson meg egy hordozható JSON-t új folyamatként"
+    "importJsonDesc": "Nyisson meg egy hordozható JSON-t új folyamatként",
+    "live": "Élő",
+    "liveTooltip": "Élő előnézet: futtatás egy csomópontig, amikor kijelölöd vagy szerkeszted",
+    "liveOnTooltip": "Élő előnézet bekapcsolva - egy csomópont kijelölése vagy szerkesztése addig futtatja a folyamatot",
+    "generateDocs": "Dokumentáció készítése",
+    "generateDocsDesc": "HTML-oldal minden lépéssel, beállítással és oszloppal",
+    "importJob": "Talend feladat importálása...",
+    "importJobDesc": "Talend .item feladat átalakítása folyamattá"
   },
   "properties": {
     "nothingSelected": "Semmi nincs kiválasztva",
@@ -169,23 +179,24 @@
     "collapse": "Panel összecsukása",
     "noProblems": "Nem észleltek problémákat",
     "noProblemsDesc": "Itt jelennek meg a szükséges tulajdonságok, lógó élek, ciklusok és végrehajtási hibák. Az ellenőrzés élőben fut a folyamat szerkesztésekor.",
-    "running": "Futás...",
-    "runningDesc": "A csővezeték végrehajtása a DuckDB motoron keresztül.",
+    "running": "Fut...",
+    "runningDesc": "A folyamat végrehajtása a DuckDB motoron keresztül.",
     "noRunYet": "Még nincs futtatási kimenet",
     "noRunYetDesc": "Nyomja meg az F5 billentyűt, vagy kattintson a Futtatás gombra a folyamat végrehajtásához. A naplók, a csomópontonkénti sorszámok és a végrehajtási időzítések itt streamelnek.",
-    "runSucceeded": "A futás sikerült",
-    "runFailed": "A futás nem sikerült",
+    "runSucceeded": "A futtatás sikerült",
+    "runFailed": "A futtatás nem sikerült",
     "nodesLabel": "csomópontok",
     "rowsWritten": "sorok írva",
     "total": "teljes",
     "preview": "Előnézet",
     "ready": "[kész]",
     "consoleDesc": "A végrehajtási napló. Futtasson egy folyamatot, és itt megjelenik az egyes szakaszok állapota, sorszáma és időzítése – valamint az esetleges hibák.",
-    "pipelineFinished": "A csővezeték elkészült",
-    "pipelineLabel": "Csővezeték"
+    "pipelineFinished": "A folyamat befejeződött",
+    "pipelineLabel": "Folyamat",
+    "dismissError": "Hiba elvetése"
   },
   "status": {
-    "pipelineLabel": "Csővezeték:",
+    "pipelineLabel": "Folyamat:",
     "untitled": "cím nélküli-1",
     "error": "hiba",
     "errors": "hibákat",
@@ -209,10 +220,37 @@
     "custom": "Szokás",
     "needsConfig": "Hiányoznak a kötelező mezők – nyissa meg az Alap lapot a konfiguráláshoz",
     "disabled": "letiltva",
-    "running": "Futás",
+    "running": "Fut",
     "failed": "Sikertelen",
     "ok": "RENDBEN",
     "colsSingular": "col",
-    "colsPlural": "cols"
+    "colsPlural": "cols",
+    "rowsSingular": "sor",
+    "rowsPlural": "sor",
+    "rowsIn": "{{rows}} {{unit}} {{ms}} ms alatt"
+  },
+  "import": {
+    "reportTitle": "Feladat importálva",
+    "reportCounts": "{{total}} komponensből {{translated}} átalakítva",
+    "reportNotReady": "Ez a folyamat még nem futtatható. Előbb nézd át az alábbi listát.",
+    "reportClean": "Minden komponens átalakítva, és semmi sem maradt megoldatlanul.",
+    "reportNeedsAttention": "Figyelmet igényel ({{n}})",
+    "reportComponentsSeen": "A feladatfájl komponensei",
+    "failed": "Semmi sem lett importálva"
+  },
+  "launcher": {
+    "title": "Kezdőlap",
+    "goHome": "Kezdőlap",
+    "subtitle": "Válaszd ki, mit szeretnél tenni",
+    "subtitleWs": "Munkaterület: {{name}}",
+    "planned": "Tervezett",
+    "showOnStartup": "Megjelenítés a Duckle indításakor",
+    "readyCount": "{{n}} elérhető most",
+    "groupCount": "{{ready}} / {{total}} kész",
+    "group": {
+      "build": "Építés",
+      "operate": "Üzemeltetés",
+      "govern": "Irányítás"
+    }
   }
 }

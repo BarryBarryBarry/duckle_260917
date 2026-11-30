@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
     ReactFlow,
     ReactFlowProvider,
@@ -7,17 +7,25 @@ import {
     Controls,
     MiniMap,
     useNodesInitialized,
+    getNodesBounds,
     useReactFlow,
     type Connection,
     type Edge,
     type EdgeChange,
     type Node,
     type NodeChange,
+    type NodeSelectionChange,
     type OnSelectionChangeParams,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import { useTranslation } from 'react-i18next';
 import {
+    AlignEndHorizontal,
+    AlignEndVertical,
+    AlignHorizontalSpaceAround,
+    AlignStartHorizontal,
+    AlignStartVertical,
+    AlignVerticalSpaceAround,
     Check,
     ClipboardCopy,
     ClipboardPaste,
@@ -33,17 +41,45 @@ import {
     Play,
     Power,
     Redo2,
+    SlidersHorizontal,
     Sparkles,
+    StickyNote,
     Trash2,
     Undo2,
+    Workflow,
+    FoldVertical,
+    CircleDot,
+    CircleOff,
+    Group,
+    Palette,
+    UnfoldVertical,
+    Ungroup,
+    PackagePlus,
 } from 'lucide-react';
 import DuckleNode from './nodes/DuckleNode';
+import NoteNode from './nodes/NoteNode';
+import { NoteContext } from './note-context';
+import GroupFrame, { type FrameData } from './nodes/GroupFrame';
+import { FrameContext } from './frame-context';
+import { PipelineGraphContext } from './graph-context';
+import {
+    GROUP_COLORS,
+    PROXY_EDGE,
+    edgesForDisplay,
+    frameRect,
+    groupNodes,
+    hiddenSteps,
+    memberMoves,
+    ungroupNode,
+    type PipelineGroup,
+} from './groups';
+import { arrange, type ArrangeMode } from './arrange';
 import DuckleEdge from './DuckleEdge';
 import ConnectionTypePicker from './ConnectionTypePicker';
 import { QuickAddSearch } from './QuickAddSearch';
 import { CONNECTION_TYPES, connectionLabel, type ConnectionType } from './connection-types';
-import { loadPersisted } from '../persistence';
-import type { DuckleNodeData } from '../pipeline-types';
+import { loadPersisted, savePersisted } from '../persistence';
+import type { DuckleNodeData, NoteData } from '../pipeline-types';
 import { readClipboard } from '../clipboard';
 import type { ComponentDef } from '../workflow-ui/palette-data';
 import { useContextMenu, type MenuItem } from '../workflow-ui/ContextMenu';
@@ -65,6 +101,8 @@ const nodeTypes = {
     source: DuckleNode,
     transform: DuckleNode,
     sink: DuckleNode,
+    note: NoteNode,
+    frame: GroupFrame,
 };
 
 const edgeTypes = {
@@ -79,9 +117,29 @@ const DELETE_KEYS = ['Delete', 'Backspace'];
 
 const PRO_OPTIONS = { hideAttribution: true };
 
+// The same step as the background's dots, so a snapped node sits on them.
+const SNAP_GRID: [number, number] = [16, 16];
+
 export type DropPosition = { x: number; y: number };
 
+/** Whether a key press is meant for the canvas: focus on it or on nothing, never in a text field. */
+function canvasHasKeyboard(wrapper: HTMLElement | null): boolean {
+    // Another editor tab hides the canvas without unmounting it, and a quick-add
+    // opened there sat invisible until the canvas came back.
+    if (!wrapper || getComputedStyle(wrapper).visibility !== 'visible') return false;
+    const ae = document.activeElement as HTMLElement | null;
+    const inField =
+        !!ae &&
+        (ae.tagName === 'INPUT' ||
+            ae.tagName === 'TEXTAREA' ||
+            ae.tagName === 'SELECT' ||
+            ae.isContentEditable);
+    const inCanvas = ae === document.body || (wrapper?.contains(ae) ?? false);
+    return !inField && inCanvas;
+}
+
 export type NodeAction =
+    | 'open'
     | 'rename'
     | 'duplicate'
     | 'copy'
@@ -97,25 +155,34 @@ export type PaneAction =
     | 'select-all'
     | 'auto-layout'
     | 'toggle-layout-direction'
-    | 'fit-view'
     | 'undo'
     | 'redo'
     | 'build';
 
 type Props = {
     nodes: Node<DuckleNodeData>[];
+    /** Notes on the canvas: drawn with the nodes, never among them. */
+    notes: Node<NoteData>[];
+    /** Groups on the canvas: frames drawn around steps, never among the nodes either. */
+    groups: PipelineGroup[];
+    onGroupsChange: (update: (groups: PipelineGroup[]) => PipelineGroup[]) => void;
     edges: Edge[];
     onNodesChange: (changes: NodeChange[]) => void;
+    onNotesChange: (changes: NodeChange[]) => void;
     onEdgesChange: (changes: EdgeChange[]) => void;
     onConnectWithType: (connection: Connection, type: ConnectionType) => void;
     onSelectionChange: (params: OnSelectionChangeParams) => void;
     onDropComponent: (component: ComponentDef, position: DropPosition) => void;
     onSetActiveContext?: (id: string) => void;
+    /** Move these steps into a new pipeline, run here by one Sub-flow node. */
+    onSaveAsSubflow?: (nodeIds: string[]) => void;
     onNodeAction: (action: NodeAction, nodeId: string) => void;
     onPaneAction: (action: PaneAction) => void;
     onEdgeChangeType: (edgeId: string, newType: ConnectionType) => void;
     onEdgeDelete: (edgeId: string) => void;
     onEdgeEdit: (edgeId: string) => void;
+    /** Open the breakpoint of a link for editing, or take it off. */
+    onEdgeBreakpoint: (edgeId: string, remove?: boolean) => void;
     nodeAutodetectAvailable: (nodeId: string) => boolean;
     /** Active pipeline id - used to remember pan/zoom per pipeline. */
     pipelineId?: string | null;
@@ -127,25 +194,31 @@ type Props = {
 
 function CanvasInner({
     nodes,
+    notes,
+    groups,
+    onGroupsChange,
     edges,
     onNodesChange,
+    onNotesChange,
     onEdgesChange,
     onConnectWithType,
     onSelectionChange,
     onDropComponent,
     onSetActiveContext,
+    onSaveAsSubflow,
     onNodeAction,
     onPaneAction,
     onEdgeChangeType,
     onEdgeDelete,
     onEdgeEdit,
+    onEdgeBreakpoint,
     nodeAutodetectAvailable,
     pipelineId,
     fitRequest,
     layoutDirection = DEFAULT_LAYOUT_DIRECTION,
 }: Props) {
     const { t } = useTranslation();
-    const { screenToFlowPosition, setViewport, fitView, getInternalNode, getViewport } = useReactFlow();
+    const { screenToFlowPosition, setViewport, fitView, getInternalNode, getViewport, getNodes } = useReactFlow();
     const { theme } = useTheme();
 
     // Remember pan/zoom per pipeline (per user = localStorage on this machine),
@@ -280,10 +353,247 @@ function CanvasInner({
         window.addEventListener('duckle:minimap-visibility', sync);
         return () => window.removeEventListener('duckle:minimap-visibility', sync);
     }, []);
+
+    // A group's frame is drawn from where its steps are and never stored, and the
+    // steps of a collapsed group are hidden for drawing only.
+    const [selectedFrames, setSelectedFrames] = useState<ReadonlySet<string>>(() => new Set());
+    const frameIds = useMemo(() => new Set(groups.map(g => g.id)), [groups]);
+    const frames = useMemo<Node<FrameData>[]>(
+        () =>
+            groups.flatMap(group => {
+                const box = frameRect(group, nodes);
+                if (!box) return [];
+                const steps = nodes.filter(n => group.members.includes(n.id)).length;
+                return [
+                    {
+                        id: group.id,
+                        type: 'frame',
+                        position: { x: box.x, y: box.y },
+                        width: box.width,
+                        height: box.height,
+                        style: { width: box.width, height: box.height },
+                        data: { group, steps },
+                        // Open, it sits behind its steps and only its header takes
+                        // the pointer; collapsed, the card stands in for them.
+                        zIndex: group.collapsed ? 0 : -1,
+                        className: group.collapsed ? 'frame-closed' : 'frame-open',
+                        dragHandle: group.collapsed ? undefined : '.canvas-frame-head',
+                        connectable: false,
+                        selected: selectedFrames.has(group.id),
+                    },
+                ];
+            }),
+        [groups, nodes, selectedFrames],
+    );
+    const hidden = useMemo(() => hiddenSteps(groups), [groups]);
+    const shownNodes = useMemo(
+        () => (hidden.size === 0 ? nodes : nodes.map(n => (hidden.has(n.id) ? { ...n, hidden: true } : n))),
+        [nodes, hidden],
+    );
+    const flowEdges = useMemo(() => edgesForDisplay(edges, groups), [edges, groups]);
+    const graph = useMemo(() => ({ nodes, edges }), [nodes, edges]);
+
+    // Notes are drawn with the nodes but kept apart from them: every change to a
+    // note goes back to the notes, so nothing that reads the nodes sees one.
+    const noteIds = useMemo(() => new Set(notes.map(n => n.id)), [notes]);
+    const flowNodes = useMemo<Node[]>(() => [...frames, ...notes, ...shownNodes], [frames, notes, shownNodes]);
+    const handleFlowNodesChange = useCallback(
+        (changes: NodeChange[]) => {
+            const isNote = (c: NodeChange) => c.type !== 'add' && noteIds.has(c.id);
+            const isFrame = (c: NodeChange) => c.type !== 'add' && frameIds.has(c.id);
+            const toNotes = changes.filter(isNote);
+            const toFrames = changes.filter(isFrame);
+            const toNodes = changes.filter(c => !isNote(c) && !isFrame(c));
+            if (toFrames.length) {
+                // Dragging a frame moves its steps; a step selected with the frame
+                // is already moving with the same drag.
+                const moving = new Set(toNodes.flatMap(c => (c.type === 'position' ? [c.id] : [])));
+                for (const c of toFrames) {
+                    if (c.type !== 'position' || !c.position) continue;
+                    const group = groups.find(g => g.id === c.id);
+                    if (!group) continue;
+                    for (const m of memberMoves(group, nodes, c.position, moving)) {
+                        toNodes.push({ type: 'position', id: m.id, position: m.position, dragging: c.dragging });
+                    }
+                }
+                const selects = toFrames.filter((c): c is NodeSelectionChange => c.type === 'select');
+                if (selects.length) {
+                    setSelectedFrames(prev => {
+                        const next = new Set(prev);
+                        for (const c of selects) {
+                            if (c.selected) next.add(c.id);
+                            else next.delete(c.id);
+                        }
+                        return next;
+                    });
+                }
+                // Deleting a frame lets go of its steps; it never deletes them.
+                const removed = new Set(toFrames.flatMap(c => (c.type === 'remove' ? [c.id] : [])));
+                if (removed.size) onGroupsChange(gs => gs.filter(g => !removed.has(g.id)));
+            }
+            if (toNotes.length) onNotesChange(toNotes);
+            if (toNodes.length) onNodesChange(toNodes);
+        },
+        [noteIds, frameIds, groups, nodes, onNotesChange, onNodesChange, onGroupsChange],
+    );
+    // A link drawn to a collapsed frame is a picture of a real one, so nothing
+    // done to the picture may reach the real link.
+    const handleFlowEdgesChange = useCallback(
+        (changes: EdgeChange[]) => {
+            const real = changes.filter(c => !('id' in c) || !c.id.startsWith(PROXY_EDGE));
+            if (real.length) onEdgesChange(real);
+        },
+        [onEdgesChange],
+    );
+    const [editingFrame, setEditingFrame] = useState<string | null>(null);
+    const frameActions = useMemo(
+        () => ({
+            editing: editingFrame,
+            setEditing: setEditingFrame,
+            rename: (id: string, label: string) =>
+                onGroupsChange(gs => gs.map(g => (g.id === id ? { ...g, label } : g))),
+            toggle: (id: string) =>
+                onGroupsChange(gs => gs.map(g => (g.id === id ? { ...g, collapsed: !g.collapsed } : g))),
+        }),
+        [editingFrame, onGroupsChange],
+    );
+    // Grouping acts on the selection when the step right-clicked is part of one,
+    // else on that step alone.
+    const groupItems = useCallback(
+        (nodeId: string): MenuItem[] => {
+            const chosen = nodes.filter(n => n.selected);
+            const ids = chosen.some(n => n.id === nodeId) ? chosen.map(n => n.id) : [nodeId];
+            const holder = groups.find(g => g.members.includes(nodeId));
+            const items: MenuItem[] = [
+                { kind: 'separator', key: 's-group' },
+                {
+                    kind: 'item',
+                    key: 'group',
+                    label: ids.length > 1 ? `Group ${ids.length} steps` : 'Group this step',
+                    icon: <Group size={ICON_SIZE} />,
+                    onClick: () => {
+                        const id = 'group_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
+                        onGroupsChange(gs => groupNodes(gs, ids, `Group ${gs.length + 1}`, id));
+                        setEditingFrame(id);
+                    },
+                },
+            ];
+            if (onSaveAsSubflow) {
+                items.push({
+                    kind: 'item',
+                    key: 'save-subflow',
+                    label: ids.length > 1 ? `Save ${ids.length} steps as a sub-flow` : 'Save as a sub-flow',
+                    icon: <PackagePlus size={ICON_SIZE} />,
+                    onClick: () => onSaveAsSubflow(ids),
+                });
+            }
+            if (holder) {
+                items.push({
+                    kind: 'item',
+                    key: 'ungroup-step',
+                    label: `Take out of "${holder.label}"`,
+                    icon: <Ungroup size={ICON_SIZE} />,
+                    onClick: () => onGroupsChange(gs => ungroupNode(gs, nodeId)),
+                });
+            }
+            return items;
+        },
+        [nodes, groups, onGroupsChange, onSaveAsSubflow],
+    );
+    const [editingNote, setEditingNote] = useState<string | null>(null);
+    const noteActions = useMemo(
+        () => ({
+            editing: editingNote,
+            setEditing: setEditingNote,
+            commit: (id: string, text: string) => {
+                const note = notes.find(n => n.id === id);
+                if (note) onNotesChange([{ type: 'replace', id, item: { ...note, data: { ...note.data, text } } }]);
+            },
+        }),
+        [editingNote, notes, onNotesChange],
+    );
+    const addNote = useCallback(
+        (position: { x: number; y: number }) => {
+            const id = 'note_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
+            onNotesChange([{ type: 'add', item: { id, type: 'note', position, data: { text: '' } } }]);
+            setEditingNote(id);
+        },
+        [onNotesChange],
+    );
+
+    // Snap to grid: off until asked for, so a drag lands where it always did.
+    const [snapToGrid, setSnapToGrid] = useState(() => loadPersisted('snapToGrid', false));
+    const toggleSnap = useCallback(() => {
+        setSnapToGrid(on => {
+            savePersisted('snapToGrid', !on);
+            return !on;
+        });
+    }, []);
+
+    // Align and distribute act on the selection, when the node right-clicked is
+    // part of one; a single node has nothing to line up with.
+    const arrangeItems = useCallback(
+        (nodeId: string): MenuItem[] => {
+            const chosen = flowNodes.filter(n => n.selected && n.type !== 'frame');
+            if (chosen.length < 2 || !chosen.some(n => n.id === nodeId)) return [];
+            const item = (mode: ArrangeMode, label: string, icon: ReactNode): MenuItem => ({
+                kind: 'item',
+                key: 'arrange-' + mode,
+                label,
+                icon,
+                onClick: () => {
+                    const moves = arrange(chosen, mode);
+                    if (moves.length) {
+                        handleFlowNodesChange(moves.map(m => ({ type: 'position', id: m.id, position: m.position })));
+                    }
+                },
+            });
+            return [
+                { kind: 'separator', key: 's-arrange' },
+                item('left', 'Align left', <AlignStartVertical size={ICON_SIZE} />),
+                item('right', 'Align right', <AlignEndVertical size={ICON_SIZE} />),
+                item('top', 'Align top', <AlignStartHorizontal size={ICON_SIZE} />),
+                item('bottom', 'Align bottom', <AlignEndHorizontal size={ICON_SIZE} />),
+                ...(chosen.length >= 3
+                    ? [
+                          item('distribute-x', 'Distribute horizontally', <AlignHorizontalSpaceAround size={ICON_SIZE} />),
+                          item('distribute-y', 'Distribute vertically', <AlignVerticalSpaceAround size={ICON_SIZE} />),
+                      ]
+                    : []),
+            ];
+        },
+        [flowNodes, handleFlowNodesChange],
+    );
+
     const [pendingConnection, setPendingConnection] = useState<Connection | null>(null);
     const [pickerPos, setPickerPos] = useState<{ x: number; y: number } | null>(null);
     const [pickerAllowed, setPickerAllowed] = useState<Set<ConnectionType> | null>(null);
     const wrapperRef = useRef<HTMLDivElement>(null);
+
+    // Swarm mode builds a pipeline while its panel covers the right of the
+    // screen: each time it asks, fit the steps into the part still in view.
+    useEffect(() => {
+        const onFit = () => {
+            const el = wrapperRef.current;
+            const steps = getNodes();
+            if (!el || !steps.length) return;
+            const rect = el.getBoundingClientRect();
+            const panel = document.querySelector('.swarm-panel')?.getBoundingClientRect();
+            const w = rect.width - (panel ? Math.max(0, rect.right - panel.left) : 0);
+            const h = rect.height;
+            const b = getNodesBounds(steps);
+            if (w < 160 || h < 160 || !b.width || !b.height) return;
+            const pad = 56;
+            const zoom = Math.min(1.1, Math.max(0.2, Math.min((w - 2 * pad) / b.width, (h - 2 * pad) / b.height)));
+            setViewport(
+                { x: (w - b.width * zoom) / 2 - b.x * zoom, y: (h - b.height * zoom) / 2 - b.y * zoom, zoom },
+                { duration: 650 },
+            );
+        };
+        window.addEventListener('duckle:swarm-fit', onFit);
+        return () => window.removeEventListener('duckle:swarm-fit', onFit);
+    }, [getNodes, setViewport]);
+
     // Quick-add: null = closed; a string = open, seeded with the first typed char.
     const [quickAddSeed, setQuickAddSeed] = useState<string | null>(null);
 
@@ -300,21 +610,53 @@ function CanvasInner({
             if (quickAddSeed !== null) return;
             if (e.metaKey || e.ctrlKey || e.altKey) return;
             if (e.key.length !== 1 || e.key === ' ') return;
-            const ae = document.activeElement as HTMLElement | null;
-            const inField =
-                !!ae &&
-                (ae.tagName === 'INPUT' ||
-                    ae.tagName === 'TEXTAREA' ||
-                    ae.tagName === 'SELECT' ||
-                    ae.isContentEditable);
-            const inCanvas = ae === document.body || (wrapperRef.current?.contains(ae) ?? false);
-            if (inField || !inCanvas) return;
+            if (!canvasHasKeyboard(wrapperRef.current)) return;
             e.preventDefault();
             setQuickAddSeed(e.key);
         };
         document.addEventListener('keydown', onKey);
         return () => document.removeEventListener('keydown', onKey);
     }, [quickAddSeed]);
+
+    // A click on the bare canvas leaves the focus on the page body, and so does a
+    // click on the run log, so the focus alone cannot say a key is for the canvas.
+    // Where the last click landed can.
+    const clickedCanvasLast = useRef(false);
+    useEffect(() => {
+        const onDown = (e: PointerEvent) => {
+            clickedCanvasLast.current = wrapperRef.current?.contains(e.target as HTMLElement | null) ?? false;
+        };
+        document.addEventListener('pointerdown', onDown, true);
+        return () => document.removeEventListener('pointerdown', onDown, true);
+    }, []);
+
+    // The shortcuts the context menus show beside their items. Only while the
+    // canvas has the keyboard, so a text field or the run log keeps its own
+    // Ctrl+A, and the browser keeps Ctrl+D and Ctrl+0 everywhere else.
+    useEffect(() => {
+        const onKey = (e: KeyboardEvent) => {
+            if (!canvasHasKeyboard(wrapperRef.current)) return;
+            if (document.activeElement === document.body && !clickedCanvasLast.current) return;
+            const ctrl = e.ctrlKey || e.metaKey;
+            const key = e.key.toLowerCase();
+            const selected = nodes.filter(n => n.selected);
+            const only = selected.length === 1 ? selected[0].id : null;
+            if (e.key === 'F2' && !ctrl) {
+                if (only) onNodeAction('rename', only);
+            } else if (ctrl && key === 'd') {
+                if (only) onNodeAction('duplicate', only);
+            } else if (ctrl && key === 'a') {
+                onPaneAction('select-all');
+            } else if (ctrl && key === '0') {
+                fitView();
+            } else {
+                return;
+            }
+            e.preventDefault();
+        };
+        document.addEventListener('keydown', onKey);
+        return () => document.removeEventListener('keydown', onKey);
+    }, [nodes, onNodeAction, onPaneAction, fitView]);
 
     const handleQuickAdd = useCallback(
         (component: ComponentDef) => {
@@ -456,7 +798,71 @@ function CanvasInner({
     );
 
     const handleNodeContextMenu = useCallback(
-        (e: React.MouseEvent, node: Node<DuckleNodeData>) => {
+        (e: React.MouseEvent, flowNode: Node) => {
+            const frame = groups.find(g => g.id === flowNode.id);
+            if (frame) {
+                const nextColor = GROUP_COLORS[(GROUP_COLORS.indexOf(frame.color ?? 'orange') + 1) % GROUP_COLORS.length];
+                menu.open(e, [
+                    { kind: 'header', key: 'header', label: 'Group · ' + frame.label },
+                    {
+                        kind: 'item',
+                        key: 'rename',
+                        label: 'Rename',
+                        icon: <Pencil size={ICON_SIZE} />,
+                        shortcut: 'Dbl-click',
+                        onClick: () => setEditingFrame(frame.id),
+                    },
+                    {
+                        kind: 'item',
+                        key: 'toggle',
+                        label: frame.collapsed ? 'Expand' : 'Collapse',
+                        icon: frame.collapsed ? <UnfoldVertical size={ICON_SIZE} /> : <FoldVertical size={ICON_SIZE} />,
+                        onClick: () => frameActions.toggle(frame.id),
+                    },
+                    {
+                        kind: 'item',
+                        key: 'colour',
+                        label: `Change colour (to ${nextColor})`,
+                        icon: <Palette size={ICON_SIZE} />,
+                        onClick: () =>
+                            onGroupsChange(gs => gs.map(g => (g.id === frame.id ? { ...g, color: nextColor } : g))),
+                    },
+                    { kind: 'separator', key: 's1' },
+                    {
+                        kind: 'item',
+                        key: 'ungroup',
+                        label: 'Ungroup (keeps the steps)',
+                        icon: <Ungroup size={ICON_SIZE} />,
+                        shortcut: 'Del',
+                        onClick: () => onGroupsChange(gs => gs.filter(g => g.id !== frame.id)),
+                    },
+                ]);
+                return;
+            }
+            if (noteIds.has(flowNode.id)) {
+                menu.open(e, [
+                    { kind: 'header', key: 'header', label: 'Note' },
+                    {
+                        kind: 'item',
+                        key: 'edit',
+                        label: 'Edit text',
+                        icon: <Pencil size={ICON_SIZE} />,
+                        shortcut: 'Dbl-click',
+                        onClick: () => setEditingNote(flowNode.id),
+                    },
+                    {
+                        kind: 'item',
+                        key: 'delete',
+                        label: 'Delete',
+                        icon: <Trash2 size={ICON_SIZE} />,
+                        shortcut: 'Del',
+                        onClick: () => onNotesChange([{ type: 'remove', id: flowNode.id }]),
+                        danger: true,
+                    },
+                ]);
+                return;
+            }
+            const node = flowNode as Node<DuckleNodeData>;
             const isDisabled = node.data.disabled === true;
             const autodetect = nodeAutodetectAvailable(node.id);
             const items: MenuItem[] = [
@@ -465,6 +871,23 @@ function CanvasInner({
                     key: 'header',
                     label: node.data.label + '  #' + node.id.slice(0, 6),
                 },
+                node.data.componentId === 'xf.map'
+                    ? {
+                          kind: 'item',
+                          key: 'open',
+                          label: 'Open visual mapper',
+                          icon: <Workflow size={ICON_SIZE} />,
+                          shortcut: 'Dbl-click',
+                          onClick: () => onNodeAction('open', node.id),
+                      }
+                    : {
+                          kind: 'item',
+                          key: 'open',
+                          label: 'Properties',
+                          icon: <SlidersHorizontal size={ICON_SIZE} />,
+                          shortcut: 'Dbl-click',
+                          onClick: () => onNodeAction('open', node.id),
+                      },
                 {
                     kind: 'item',
                     key: 'rename',
@@ -496,6 +919,8 @@ function CanvasInner({
                     icon: <Power size={ICON_SIZE} />,
                     onClick: () => onNodeAction('toggle-disable', node.id),
                 },
+                ...arrangeItems(node.id),
+                ...groupItems(node.id),
                 { kind: 'separator', key: 's1' },
                 {
                     kind: 'item',
@@ -533,13 +958,16 @@ function CanvasInner({
             ];
             menu.open(e, items);
         },
-        [menu, onNodeAction, nodeAutodetectAvailable, t],
+        [menu, onNodeAction, nodeAutodetectAvailable, noteIds, onNotesChange, arrangeItems, groups, frameActions, onGroupsChange, groupItems, t],
     );
 
     const handleEdgeContextMenu = useCallback(
         (e: React.MouseEvent, edge: Edge) => {
+            // A link drawn to a collapsed group has no menu: it is not the link.
+            if (edge.id.startsWith(PROXY_EDGE)) return;
             const currentType = (edge.data as { connectionType?: ConnectionType } | undefined)
                 ?.connectionType ?? 'main';
+            const breakpoint = (edge.data as { breakpoint?: string } | undefined)?.breakpoint;
             const items: MenuItem[] = [
                 {
                     kind: 'header',
@@ -554,6 +982,24 @@ function CanvasInner({
                     shortcut: t('canvas.menu.doubleClick'),
                     onClick: () => onEdgeEdit(edge.id),
                 },
+                {
+                    kind: 'item',
+                    key: 'breakpoint',
+                    label: breakpoint ? 'Edit breakpoint…' : 'Set breakpoint…',
+                    icon: <CircleDot size={ICON_SIZE} />,
+                    onClick: () => onEdgeBreakpoint(edge.id),
+                },
+                ...(breakpoint
+                    ? [
+                          {
+                              kind: 'item',
+                              key: 'breakpoint-off',
+                              label: 'Remove breakpoint',
+                              icon: <CircleOff size={ICON_SIZE} />,
+                              onClick: () => onEdgeBreakpoint(edge.id, true),
+                          } as MenuItem,
+                      ]
+                    : []),
                 { kind: 'separator', key: 's0' },
                 ...CONNECTION_TYPES.map((ct): MenuItem => ({
                     kind: 'item',
@@ -575,11 +1021,12 @@ function CanvasInner({
             ];
             menu.open(e, items);
         },
-        [menu, onEdgeChangeType, onEdgeDelete, onEdgeEdit, t],
+        [menu, onEdgeChangeType, onEdgeDelete, onEdgeEdit, onEdgeBreakpoint, t],
     );
 
     const handlePaneContextMenu = useCallback(
         (e: React.MouseEvent | MouseEvent) => {
+            const at = screenToFlowPosition({ x: e.clientX, y: e.clientY });
             const items: MenuItem[] = [
                 { kind: 'header', key: 'header', label: t('canvas.menu.canvasHeader') },
                 {
@@ -614,6 +1061,13 @@ function CanvasInner({
                     icon: <LayoutGrid size={ICON_SIZE} />,
                     onClick: () => onPaneAction('auto-layout'),
                 },
+                {
+                    kind: 'item',
+                    key: 'snap',
+                    label: 'Snap to grid',
+                    icon: snapToGrid ? <Check size={ICON_SIZE} /> : null,
+                    onClick: toggleSnap,
+                },
                 { kind: 'separator', key: 's1' },
                 {
                     kind: 'item',
@@ -632,6 +1086,13 @@ function CanvasInner({
                     onClick: () => onPaneAction('paste'),
                     disabled: readClipboard() === null,
                 },
+                {
+                    kind: 'item',
+                    key: 'note',
+                    label: 'Add note',
+                    icon: <StickyNote size={ICON_SIZE} />,
+                    onClick: () => addNote(at),
+                },
                 { kind: 'separator', key: 's2' },
                 {
                     kind: 'item',
@@ -643,7 +1104,7 @@ function CanvasInner({
             ];
             menu.open(e, items);
         },
-        [menu, onPaneAction, fitAndRemember, t],
+        [menu, onPaneAction, fitAndRemember, screenToFlowPosition, snapToGrid, toggleSnap, addNote, t],
     );
 
     return (
@@ -655,17 +1116,27 @@ function CanvasInner({
             onMouseMove={onMouseMove}
         >
             <LayoutDirectionContext.Provider value={layoutDirection}>
+            <NoteContext.Provider value={noteActions}>
+              <FrameContext.Provider value={frameActions}>
+              <PipelineGraphContext.Provider value={graph}>
                 <ReactFlow
-                    nodes={nodes}
-                    edges={edges}
-                    onNodesChange={onNodesChange}
-                    onEdgesChange={onEdgesChange}
+                    nodes={flowNodes}
+                    edges={flowEdges}
+                    onNodesChange={handleFlowNodesChange}
+                    onEdgesChange={handleFlowEdgesChange}
                     onConnect={handleConnect}
                     onConnectStart={handleConnectStart}
                     onSelectionChange={onSelectionChange}
                     onNodeContextMenu={handleNodeContextMenu}
                     onEdgeContextMenu={handleEdgeContextMenu}
-                    onEdgeDoubleClick={(_, edge) => onEdgeEdit(edge.id)}
+                    onNodeDoubleClick={(_, node) => {
+                        // A note opens itself for writing (see NoteNode), and a
+                        // group renames from its label (see GroupFrame).
+                        if (!noteIds.has(node.id) && !frameIds.has(node.id)) onNodeAction('open', node.id);
+                    }}
+                    onEdgeDoubleClick={(_, edge) => {
+                        if (!edge.id.startsWith(PROXY_EDGE)) onEdgeEdit(edge.id);
+                    }}
                     onPaneContextMenu={handlePaneContextMenu}
                     nodeTypes={nodeTypes}
                     edgeTypes={edgeTypes}
@@ -677,6 +1148,8 @@ function CanvasInner({
                     minZoom={0.2}
                     colorMode={theme}
                     ariaLabelConfig={ariaLabelConfig}
+                    snapToGrid={snapToGrid}
+                    snapGrid={SNAP_GRID}
                 >
                     <Background gap={16} />
                     {showMinimap ? <MiniMap pannable zoomable /> : null}
@@ -697,6 +1170,9 @@ function CanvasInner({
                         </ControlButton>
                     </Controls>
                 </ReactFlow>
+              </PipelineGraphContext.Provider>
+              </FrameContext.Provider>
+            </NoteContext.Provider>
             </LayoutDirectionContext.Provider>
             {menu.element}
             {pickerPos ? (

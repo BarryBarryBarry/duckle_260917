@@ -8,7 +8,10 @@
 use crate::catalog;
 use duckle_duckdb_engine::format::strip_bom;
 use duckle_duckdb_engine::trust::{declared_columns, looks_like_pii, structural_risks};
-use duckle_duckdb_engine::{compile_pipeline_sql, DuckdbEngine, PipelineDoc};
+use duckle_duckdb_engine::{
+    compile_pipeline_sql, is_secret_prop_key, is_typed_pair_secret, url_passwords, DuckdbEngine,
+    PipelineDoc, NAMED_PAIR_PROPS,
+};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -93,7 +96,8 @@ pub fn list_tools() -> Value {
             "Compile a pipeline to SQL without running it. Returns the per-stage SQL on success, or a structured error.",
             json!({ "type": "object", "properties": {
                 "pipeline": { "type": "object", "description": "Inline pipeline object." },
-                "path": { "type": "string", "description": "Path to a pipeline .json (use instead of 'pipeline')." }
+                "path": { "type": "string", "description": "Path to a pipeline .json (use instead of 'pipeline')." },
+                "workspace": { "type": "string", "description": "Workspace root: a Sub-flow node's sub-flow is found in it by id. Defaults to DUCKLE_WORKSPACE." }
             }})),
         tool("run_pipeline",
             "Run a pipeline headlessly through the DuckDB engine. Returns per-node status, row counts, errors and a small result preview. Set 'target' to run only as far as one node and inspect it without executing the rest of the pipeline or any sink past it. Needs a DuckDB binary.",
@@ -102,7 +106,8 @@ pub fn list_tools() -> Value {
                 "path": { "type": "string" },
                 "duckdb": { "type": "string", "description": "Path to the DuckDB CLI. Defaults to DUCKLE_DUCKDB_BIN or 'duckdb' on PATH." },
                 "workspace": { "type": "string", "description": "Workspace root for run logs + child-job resolution." },
-                "target": { "type": "string", "description": "Node id to stop at. Only this node and what feeds it run, so nothing downstream executes and no sink past it writes. Its rows come back in 'preview'." }
+                "target": { "type": "string", "description": "Node id to stop at. Only this node and what feeds it run, so nothing downstream executes and no sink past it writes. Its rows come back in 'preview'." },
+                "gpu": { "type": "string", "enum": ["auto", "on", "off"], "description": "GPU acceleration through NVIDIA Sirius for this run, on Linux with an NVIDIA GPU: auto uses it wherever it loads, on fails the run without it, off never loads it. Defaults to the server's DUCKLE_GPU, which defaults to auto." }
             }})),
         tool("run_tests",
             "Run the workspace's pipeline tests and return each case's result. A test asserts the rows out of one node against a fixture, so this catches a transform that compiles and computes the wrong thing - which validate_pipeline cannot. Runs every *.test.json under the workspace's tests/ directory, or just the files named. Needs a DuckDB binary.",
@@ -124,7 +129,8 @@ pub fn list_tools() -> Value {
             json!({ "type": "object", "properties": {
                 "pipeline": { "type": "object", "description": "Inline pipeline object." },
                 "path": { "type": "string", "description": "Path to a pipeline .json (use instead of 'pipeline')." },
-                "duckdb": { "type": "string", "description": "DuckDB CLI path for lineage resolution. Defaults to DUCKLE_DUCKDB_BIN or 'duckdb' on PATH." }
+                "duckdb": { "type": "string", "description": "DuckDB CLI path for lineage resolution. Defaults to DUCKLE_DUCKDB_BIN or 'duckdb' on PATH." },
+                "workspace": { "type": "string", "description": "Workspace root: a Sub-flow node's sub-flow is found in it by id. Defaults to DUCKLE_WORKSPACE." }
             }})),
         tool("check_node_sql",
             "Bind a pipeline's SQL against its upstream columns WITHOUT running it, and report what DuckDB said: the message, the position in the node's own SQL, and the column it suggests instead of a typo. Also returns each node's inferred output schema. Scope to one node with 'node'. A source's query is sent to a remote system and is reported as not validated rather than checked against DuckDB. Read-only; runs nothing with effects.",
@@ -188,7 +194,8 @@ pub fn list_tools() -> Value {
                 "before": { "type": "object", "description": "Baseline pipeline object." },
                 "after": { "type": "object", "description": "Changed pipeline object." },
                 "beforePath": { "type": "string", "description": "Path to the baseline pipeline .json (use instead of 'before')." },
-                "afterPath": { "type": "string", "description": "Path to the changed pipeline .json (use instead of 'after')." }
+                "afterPath": { "type": "string", "description": "Path to the changed pipeline .json (use instead of 'after')." },
+                "workspace": { "type": "string", "description": "Workspace root: a Sub-flow node's sub-flow is found in it by id. Defaults to DUCKLE_WORKSPACE." }
             }})),
         tool("trust_report",
             "Score a pipeline's trustworthiness and explain every deduction: compile status, structural risks (joins without keys, orphan nodes, no sink), and columns that look like PII but are neither contract-tagged nor masked. Returns a 0-100 score, a letter grade, and the findings each lost point came from. Static by default (no DuckDB binary needed); pass checkDrift:true to also read each source's live schema and deduct for sources that drifted from their declared schema.",
@@ -196,7 +203,7 @@ pub fn list_tools() -> Value {
                 "pipeline": { "type": "object", "description": "Inline pipeline object." },
                 "path": { "type": "string", "description": "Path to a pipeline .json (use instead of 'pipeline')." },
                 "checkDrift": { "type": "boolean", "description": "Also check live schema drift on the sources (needs a DuckDB binary). Default false keeps the report fully static." },
-                "workspace": { "type": "string", "description": "Workspace root to resolve ${workspace}/${date} in source paths (used with checkDrift)." },
+                "workspace": { "type": "string", "description": "Workspace root: a Sub-flow node's sub-flow is found in it by id, and ${workspace}/${date} in source paths resolve against it (with checkDrift)." },
                 "duckdb": { "type": "string", "description": "DuckDB CLI path for checkDrift. Defaults to DUCKLE_DUCKDB_BIN or 'duckdb' on PATH." }
             }})),
         tool("schema_drift",
@@ -207,13 +214,29 @@ pub fn list_tools() -> Value {
                 "workspace": { "type": "string", "description": "Workspace root to resolve ${workspace}/${date} placeholders in source paths." },
                 "duckdb": { "type": "string", "description": "Path to the DuckDB CLI. Defaults to DUCKLE_DUCKDB_BIN or 'duckdb' on PATH." }
             }})),
+        tool("list_workspace_files",
+            "List the data files in a workspace (CSV, TSV, Parquet, JSON, Excel, Avro, ORC, Arrow, XML, DuckDB and SQLite files), with their sizes, so you know what there is to build on. Call this first when a goal names data without saying where it is. Duckle's own folders are skipped.",
+            json!({ "type": "object", "properties": {
+                "workspace": { "type": "string", "description": "Workspace root. Defaults to DUCKLE_WORKSPACE." },
+                "limit": { "type": "integer", "description": "Most files to return. Default 200." }
+            } })),
+        tool("inspect_source",
+            "Read a data file's columns, their types and a few sample rows, the way Autodetect does in the editor. Call this before building on a file, so the pipeline's properties name columns that really exist.",
+            json!({ "type": "object", "properties": {
+                "path": { "type": "string", "description": "The file, absolute or relative to the workspace." },
+                "format": { "type": "string", "description": "File type, such as csv, tsv, parquet, json or xlsx. Defaults to the file's extension." },
+                "workspace": { "type": "string", "description": "Workspace root a relative path is read against. Defaults to DUCKLE_WORKSPACE." },
+                "sampleRows": { "type": "integer", "description": "Sample rows to return, 1 to 20. Default 5." },
+                "table": { "type": "string", "description": "For a SQLite or DuckDB file: the table to read." },
+                "duckdb": { "type": "string", "description": "Path to the DuckDB CLI. Defaults to DUCKLE_DUCKDB_BIN or 'duckdb' on PATH." }
+            }, "required": ["path"] })),
         tool("list_pipelines",
             "List pipeline .json files in a directory with their node/edge counts.",
             json!({ "type": "object", "properties": {
                 "directory": { "type": "string" }
             }, "required": ["directory"] })),
         tool("read_pipeline",
-            "Read and return a pipeline .json file.",
+            "Read and return a pipeline .json file. A typed secret is shown as *** (a URL keeps its login name and host); create_pipeline and update_pipeline refuse ***, so leave a secret out of a patch to keep it.",
             json!({ "type": "object", "properties": {
                 "path": { "type": "string" }
             }, "required": ["path"] })),
@@ -350,6 +373,8 @@ pub fn call_tool(params: Value) -> Result<Value, (i64, String)> {
         "diff_pipelines" => t_diff_pipelines(&args),
         "trust_report" => t_trust_report(&args),
         "schema_drift" => t_schema_drift(&args),
+        "list_workspace_files" => t_list_workspace_files(&args),
+        "inspect_source" => t_inspect_source(&args),
         "list_pipelines" => t_list_pipelines(&args),
         "read_pipeline" => t_read_pipeline(&args),
         "backfill_list" => t_backfill_list(&args),
@@ -507,6 +532,7 @@ fn t_get_component_schema(args: &Value) -> Result<Value, String> {
 }
 
 fn t_validate_pipeline(args: &Value) -> Result<Value, String> {
+    let _workspace = call_workspace(args);
     let (v, _name) = load_pipeline_value(args)?;
     let doc = to_doc(&v)?;
     match compile_pipeline_sql(&doc) {
@@ -668,6 +694,7 @@ fn load_side(args: &Value, inline: &str, path: &str) -> Result<Value, String> {
 }
 
 fn t_diff_pipelines(args: &Value) -> Result<Value, String> {
+    let _workspace = call_workspace(args);
     let before = load_side(args, "before", "beforePath")?;
     let after = load_side(args, "after", "afterPath")?;
     // Shared with the duckle-runner `review` CLI so both report the same diff.
@@ -684,6 +711,7 @@ fn t_diff_pipelines(args: &Value) -> Result<Value, String> {
 /// The scorecard itself lives in the engine so the CLI and the desktop/web
 /// editor report the same numbers.
 fn t_trust_report(args: &Value) -> Result<Value, String> {
+    let _workspace = call_workspace(args);
     let (v, _name) = load_pipeline_value(args)?;
     // Validate the pipeline up front so a malformed document is an explicit
     // tool error, not a low-scoring report (matches verify_pipeline and the
@@ -855,6 +883,7 @@ fn t_backfill(args: &Value) -> Result<Value, String> {
 }
 
 fn t_verify_pipeline(args: &Value) -> Result<Value, String> {
+    let _workspace = call_workspace(args);
     let (v, _name) = load_pipeline_value(args)?;
     let doc = to_doc(&v)?;
 
@@ -993,6 +1022,7 @@ fn t_suggest_contracts(args: &Value) -> Result<Value, String> {
 }
 
 fn t_create_pipeline(args: &Value) -> Result<Value, String> {
+    let _workspace = call_workspace(args);
     let name = arg_str(args, "name").ok_or("missing 'name'")?;
     let workspace = arg_str(args, "workspace");
     let dir = arg_str(args, "directory");
@@ -1005,6 +1035,7 @@ fn t_create_pipeline(args: &Value) -> Result<Value, String> {
         .get("pipeline")
         .filter(|v| v.is_object())
         .ok_or("missing 'pipeline' object")?;
+    refuse_masked_secret(pipeline)?;
     let do_validate = arg_bool(args, "validate", true);
     let overwrite = arg_bool(args, "overwrite", false);
     if let Some((node, key)) = crate::credentials::literal_password_in_nodes(pipeline) {
@@ -1210,10 +1241,12 @@ fn deep_merge(base: &mut Value, patch: &Value) {
 }
 
 fn t_update_pipeline(args: &Value) -> Result<Value, String> {
+    let _workspace = call_workspace(args);
     let patch = args
         .get("patch")
         .filter(|v| v.is_object())
         .ok_or("missing 'patch' object")?;
+    refuse_masked_secret(patch)?;
     // Only what this call writes is checked, so a pipeline saved earlier with
     // an inline password can still be edited.
     if let Some((node, key)) = crate::credentials::literal_password_in_nodes(patch) {
@@ -1369,6 +1402,13 @@ fn t_run_pipeline(args: &Value) -> Result<Value, String> {
         std::env::remove_var("DUCKLE_LOG_DIR");
     }
 
+    // GPU for this call only: a mode an earlier call asked for must not stay
+    // behind for the next one, so an unset one goes back to the launch value.
+    if let Some(mode) = arg_str(args, "gpu") {
+        duckle_duckdb_engine::gpu::parse_mode(mode)?;
+    }
+    duckle_duckdb_engine::launch_env::set_or_restore("DUCKLE_GPU", arg_str(args, "gpu"));
+
     // Prepared after the workspace is set, so every tier sees the same
     // environment the run itself will see.
     let doc = prepare_run_doc(&v, arg_str(args, "workspace"))?;
@@ -1494,6 +1534,137 @@ fn t_workspace_impact(args: &Value) -> Result<Value, String> {
     }
 }
 
+/// The workspace a tool works in: its `workspace` argument, else DUCKLE_WORKSPACE.
+fn workspace_arg(args: &Value) -> Result<PathBuf, String> {
+    let ws = arg_str(args, "workspace")
+        .map(str::to_string)
+        .or_else(|| std::env::var("DUCKLE_WORKSPACE").ok().filter(|s| !s.is_empty()))
+        .ok_or("no workspace: pass 'workspace' or set DUCKLE_WORKSPACE")?;
+    let path = PathBuf::from(ws);
+    if !path.is_dir() {
+        return Err(format!("workspace {} is not a folder", path.display()));
+    }
+    Ok(path)
+}
+
+/// File types a Duckle source reads, by extension.
+const DATA_EXTENSIONS: &[&str] = &[
+    "csv", "tsv", "txt", "parquet", "json", "jsonl", "ndjson", "xlsx", "xls", "avro", "orc", "arrow",
+    "feather", "ipc", "xml", "duckdb", "sqlite", "sqlite3", "db",
+];
+
+/// Folders of Duckle's own, or of tooling, which never hold source data. The
+/// pipelines' own JSON in particular would read as data files.
+const NOT_DATA_DIRS: &[&str] = &[
+    "pipelines", "logs", "state", "baselines", "tests", "routines", "connections", "contexts", "docs",
+    "node_modules", "target", "venv", "__pycache__",
+];
+
+/// A file's data extension, looking through a `.gz` or `.zst`, which DuckDB
+/// reads compressed as it is.
+fn data_extension(name: &str) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    let base = lower
+        .strip_suffix(".gz")
+        .or_else(|| lower.strip_suffix(".zst"))
+        .unwrap_or(&lower);
+    let ext = std::path::Path::new(base).extension()?.to_str()?.to_string();
+    DATA_EXTENSIONS.contains(&ext.as_str()).then_some(ext)
+}
+
+/// The data files in a workspace, nearest first.
+fn t_list_workspace_files(args: &Value) -> Result<Value, String> {
+    let ws = workspace_arg(args)?;
+    let limit = args.get("limit").and_then(Value::as_u64).filter(|n| *n > 0).unwrap_or(200) as usize;
+    let mut files = Vec::new();
+    let mut truncated = false;
+    let mut queue = std::collections::VecDeque::from([(ws.clone(), 0usize)]);
+    'walk: while let Some((dir, depth)) = queue.pop_front() {
+        let Ok(read) = std::fs::read_dir(&dir) else { continue };
+        let mut entries: Vec<_> = read.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() {
+                if depth < 8 && !name.starts_with('.') && !NOT_DATA_DIRS.contains(&name.as_str()) {
+                    queue.push_back((entry.path(), depth + 1));
+                }
+                continue;
+            }
+            // The workspace's own description, not data.
+            if depth == 0 && matches!(name.as_str(), "duckle.json" | "repository.json" | "workspace.json") {
+                continue;
+            }
+            let Some(format) = data_extension(&name) else { continue };
+            if files.len() == limit {
+                truncated = true;
+                break 'walk;
+            }
+            let path = entry.path();
+            let rel = path.strip_prefix(&ws).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+            files.push(json!({ "path": rel, "format": format, "bytes": meta.len() }));
+        }
+    }
+    Ok(json!({
+        "workspace": ws.to_string_lossy(),
+        "count": files.len(),
+        "truncated": truncated,
+        "files": files,
+    }))
+}
+
+/// A data file's columns and sample rows, through the engine's own Autodetect.
+fn t_inspect_source(args: &Value) -> Result<Value, String> {
+    let raw = arg_str(args, "path").ok_or("missing 'path'")?;
+    // A path as a pipeline writes it: ${workspace}/data/orders.csv.
+    let mut path = match raw.strip_prefix("${workspace}") {
+        Some(rest) => workspace_arg(args)?.join(rest.trim_start_matches(['/', '\\'])),
+        None => PathBuf::from(raw),
+    };
+    if path.is_relative() {
+        path = workspace_arg(args)?.join(path);
+    }
+    if !path.is_file() {
+        return Err(format!("no file at {}", path.display()));
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = match arg_str(args, "format") {
+        Some(f) => f.trim().trim_start_matches('.').to_ascii_lowercase(),
+        None => data_extension(&name)
+            .ok_or_else(|| format!("cannot tell what kind of file {name} is: pass 'format'"))?,
+    };
+    // The extension, as the source the engine reads it with.
+    let format = match ext.as_str() {
+        "xlsx" | "xls" => "excel",
+        "jsonl" | "ndjson" => "json",
+        "txt" => "csv",
+        "feather" | "ipc" => "arrow",
+        "sqlite3" | "db" => "sqlite",
+        other => other,
+    }
+    .to_string();
+    let file = path.to_string_lossy().replace('\\', "/");
+    let options = if matches!(format.as_str(), "sqlite" | "duckdb") {
+        let table = arg_str(args, "table")
+            .ok_or_else(|| format!("{name} is a database: pass 'table' to read one of its tables"))?;
+        json!({ "database": file, "tableName": table })
+    } else {
+        json!({ "path": file })
+    };
+    let duckdb = resolve_duckdb(arg_str(args, "duckdb")).ok_or("no DuckDB binary found")?;
+    let inspection = DuckdbEngine::new(duckdb)
+        .inspect(&format, options)
+        .map_err(|e| format!("{name}: {e}"))?;
+    let rows = args.get("sampleRows").and_then(Value::as_u64).unwrap_or(5).clamp(1, 20) as usize;
+    Ok(json!({
+        "path": file,
+        "format": format,
+        "columns": serde_json::to_value(&inspection.schema).map_err(|e| e.to_string())?,
+        "sampleRows": inspection.sample_rows.into_iter().take(rows).collect::<Vec<_>>(),
+    }))
+}
+
 fn t_list_pipelines(args: &Value) -> Result<Value, String> {
     let dir = arg_str(args, "directory").ok_or("missing 'directory'")?;
     let rd = std::fs::read_dir(dir).map_err(|e| format!("read_dir {dir}: {e}"))?;
@@ -1526,7 +1697,10 @@ fn t_list_pipelines(args: &Value) -> Result<Value, String> {
 fn t_read_pipeline(args: &Value) -> Result<Value, String> {
     let path = arg_str(args, "path").ok_or("missing 'path'")?;
     let text = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
-    serde_json::from_str(strip_bom(&text)).map_err(|e| format!("parse {path}: {e}"))
+    let mut v: Value =
+        serde_json::from_str(strip_bom(&text)).map_err(|e| format!("parse {path}: {e}"))?;
+    mask_pipeline_secrets(&mut v);
+    Ok(v)
 }
 
 /// Backfill over MCP, so an agent can inspect and replay without a GUI.
@@ -1872,6 +2046,30 @@ fn load_pipeline_value(args: &Value) -> Result<(Value, String), String> {
     }
 }
 
+/// DUCKLE_WORKSPACE as it was before a call set it, put back when dropped.
+struct CallWorkspace(Option<std::ffi::OsString>);
+
+impl Drop for CallWorkspace {
+    fn drop(&mut self) {
+        match self.0.take() {
+            Some(previous) => std::env::set_var("DUCKLE_WORKSPACE", previous),
+            None => std::env::remove_var("DUCKLE_WORKSPACE"),
+        }
+    }
+}
+
+/// The call's own `workspace` as DUCKLE_WORKSPACE while the guard lives; with
+/// none, the server's stays. Compiling expands a Sub-flow node, and the editor
+/// names its sub-flow by pipeline id, found under DUCKLE_WORKSPACE as a run
+/// finds it (t_run_pipeline). Put back afterwards, so it does not reach the
+/// next call.
+fn call_workspace(args: &Value) -> Option<CallWorkspace> {
+    let ws = arg_str(args, "workspace").filter(|w| !w.is_empty())?;
+    let previous = std::env::var_os("DUCKLE_WORKSPACE");
+    std::env::set_var("DUCKLE_WORKSPACE", ws);
+    Some(CallWorkspace(previous))
+}
+
 fn to_doc(v: &Value) -> Result<PipelineDoc, String> {
     serde_path_to_error::deserialize(v.clone()).map_err(|e| {
         let path = e.path().to_string();
@@ -2008,6 +2206,127 @@ fn first_plaintext_secret(v: &Value) -> Option<String> {
         }
         Value::Array(arr) => arr.iter().find_map(first_plaintext_secret),
         _ => None,
+    }
+}
+
+/// What read_pipeline shows in place of a secret. create_pipeline and
+/// update_pipeline refuse it, so the mask is never written over the real value.
+const SECRET_MASK: &str = "***";
+
+/// Hide the secrets in a file read_pipeline returns, by the engine's rules - the
+/// ones the desktop deploy refuses on: a value under a credential key unless it
+/// is empty or a whole `${...}` reference, and a password written into a URL
+/// under any key, keeping the login name and host readable. The whole document,
+/// because read_pipeline reads any JSON file, a saved connection too.
+fn mask_pipeline_secrets(v: &mut Value) {
+    match v {
+        Value::Object(obj) => {
+            for (key, val) in obj.iter_mut() {
+                if NAMED_PAIR_PROPS.contains(&key.as_str()) {
+                    mask_pairs(val);
+                }
+                match val {
+                    Value::String(s) if is_secret_prop_key(key) => {
+                        let t = s.trim();
+                        if t.is_empty() || (t.starts_with("${") && t.ends_with('}')) {
+                            continue;
+                        }
+                        *s = SECRET_MASK.to_string();
+                    }
+                    Value::String(s) => {
+                        let mut shown = s.clone();
+                        for password in url_passwords(s) {
+                            shown = shown
+                                .replace(&format!(":{password}@"), &format!(":{SECRET_MASK}@"));
+                        }
+                        *s = shown;
+                    }
+                    other => mask_pipeline_secrets(other),
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(mask_pipeline_secrets),
+        _ => {}
+    }
+}
+
+/// Hide the credentials of a key-value field, which names each one in its pair rather
+/// than in a key: `[{key: "Authorization", value}]` or `{"Authorization": value}`.
+fn mask_pairs(v: &mut Value) {
+    fn hide(name: &str, value: &mut Value) {
+        if let Value::String(s) = value {
+            if is_typed_pair_secret(name, s) {
+                *s = SECRET_MASK.to_string();
+            }
+        }
+    }
+    match v {
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                let Some(name) = item.get("key").and_then(Value::as_str).map(str::to_string) else {
+                    continue;
+                };
+                if let Some(value) = item.get_mut("value") {
+                    hide(&name, value);
+                }
+            }
+        }
+        Value::Object(map) => map.iter_mut().for_each(|(name, value)| hide(name, value)),
+        _ => {}
+    }
+}
+
+/// The name of the first pair of a key-value field that holds the mask.
+fn masked_pair(v: &Value) -> Option<String> {
+    let masked = |name: &str, value: &Value| {
+        value
+            .as_str()
+            .is_some_and(|s| s.trim() == SECRET_MASK && is_typed_pair_secret(name, s))
+    };
+    match v {
+        Value::Array(items) => items.iter().find_map(|item| {
+            let name = item.get("key")?.as_str()?;
+            masked(name, item.get("value")?).then(|| name.to_string())
+        }),
+        Value::Object(map) => map
+            .iter()
+            .find_map(|(name, value)| masked(name, value).then(|| name.clone())),
+        _ => None,
+    }
+}
+
+/// The first field holding the mask read_pipeline shows.
+fn first_masked_secret(v: &Value) -> Option<String> {
+    match v {
+        Value::Object(obj) => obj.iter().find_map(|(key, val)| {
+            if NAMED_PAIR_PROPS.contains(&key.as_str()) {
+                if let Some(name) = masked_pair(val) {
+                    return Some(format!("{key}.{name}"));
+                }
+            }
+            match val {
+                Value::String(s)
+                    if (is_secret_prop_key(key) && s.trim() == SECRET_MASK)
+                        || url_passwords(s).contains(&SECRET_MASK) =>
+                {
+                    Some(key.clone())
+                }
+                other => first_masked_secret(other),
+            }
+        }),
+        Value::Array(items) => items.iter().find_map(first_masked_secret),
+        _ => None,
+    }
+}
+
+/// Refuse to write a pipeline as read_pipeline showed it: the mask would
+/// replace the secret it stands for.
+fn refuse_masked_secret(v: &Value) -> Result<(), String> {
+    match first_masked_secret(v) {
+        Some(key) => Err(format!(
+            "field '{key}' holds {SECRET_MASK}, which read_pipeline shows in place of a secret; writing it would replace the real value, so nothing was written. Leave the field out of an update_pipeline patch to keep the value, or set a ${{ENV:KEY}} reference to change it"
+        )),
+        None => Ok(()),
     }
 }
 
@@ -2810,5 +3129,384 @@ mod agent_friendly_create_tests {
         }))
         .unwrap_err();
         assert!(err.contains("edges[0]") && err.contains("target"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod secret_masking {
+    use super::*;
+
+    fn write(path: &std::path::Path, v: &Value) {
+        std::fs::write(path, serde_json::to_string_pretty(v).unwrap()).unwrap();
+    }
+
+    fn node(id: &str, component: &str, props: Value) -> Value {
+        json!({ "id": id, "position": { "x": 0, "y": 0 },
+                "data": { "label": id, "componentId": component, "properties": props } })
+    }
+
+    /// A pipeline as an author saves it, with its secrets typed in.
+    fn typed_pipeline() -> Value {
+        json!({
+            "name": "orders",
+            "nodes": [
+                node("pg", "src.postgres", json!({
+                    "host": "db", "username": "app", "password": "Pw-typed-1",
+                    "connString": "host=db password=Cs-typed-2", "table": "orders"
+                })),
+                node("mg", "src.mongodb", json!({
+                    "uri": "mongodb://app:Uri-typed-3@db:27017/shop", "collection": "events"
+                })),
+                node("api", "src.rest", json!({
+                    "apiKey": "${ENV:API_KEY}", "tokenUrl": "https://auth.example.com/token"
+                }))
+            ],
+            "edges": []
+        })
+    }
+
+    fn node_in<'a>(p: &'a Value, id: &str) -> &'a Value {
+        p["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == id)
+            .unwrap()
+    }
+
+    /// What read_pipeline returns goes to the agent, and from there to a model
+    /// provider and its transcripts. list_connections masked a saved
+    /// connection's password, but a password typed into a pipeline came back
+    /// as typed.
+    #[test]
+    fn read_pipeline_hides_a_typed_secret_and_keeps_what_is_not_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("orders.json");
+        write(&path, &typed_pipeline());
+
+        let shown = t_read_pipeline(&json!({ "path": path.to_string_lossy() })).unwrap();
+
+        let text = shown.to_string();
+        for typed in ["Pw-typed-1", "Cs-typed-2", "Uri-typed-3"] {
+            assert!(
+                !text.contains(typed),
+                "read_pipeline returned {typed}: {text}"
+            );
+        }
+        let props = |id: &str| node_in(&shown, id)["data"]["properties"].clone();
+        assert_eq!(props("pg")["password"], "***");
+        assert_eq!(props("pg")["connString"], "***");
+        assert_eq!(
+            props("mg")["uri"],
+            "mongodb://app:***@db:27017/shop",
+            "only the password is hidden, so the agent still sees who logs in where"
+        );
+        assert_eq!(props("pg")["host"], "db");
+        assert_eq!(
+            props("api")["apiKey"],
+            "${ENV:API_KEY}",
+            "a reference is not the secret, and it names what the agent must set"
+        );
+        assert_eq!(props("api")["tokenUrl"], "https://auth.example.com/token");
+    }
+
+    /// read_pipeline reads any JSON file, so it also reached the connection
+    /// files list_connections masks.
+    #[test]
+    fn read_pipeline_masks_a_connection_file_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("c1.json");
+        write(
+            &path,
+            &json!({ "kind": "postgres", "host": "db", "password": "Conn-typed-4" }),
+        );
+
+        let shown = t_read_pipeline(&json!({ "path": path.to_string_lossy() })).unwrap();
+
+        assert_eq!(shown["password"], "***", "{shown}");
+        assert_eq!(shown["host"], "db");
+    }
+
+    /// A key-value field names its credential in each pair, `{key: "Authorization",
+    /// value: ...}`, so a header or storage option typed in came back as typed.
+    #[test]
+    fn read_pipeline_hides_a_credential_in_a_header_or_option_pair() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("api.json");
+        write(
+            &path,
+            // Both shapes the forms write: `{name: value}` and `[{key, value}]`.
+            &json!({ "nodes": [{ "id": "api", "data": { "label": "api", "properties": {
+                "headers": {
+                    "Authorization": "Bearer Hdr-typed-5",
+                    "Accept": "application/json",
+                    "X-API-Key": "${ENV:ORDERS_KEY}"
+                },
+                "storageOptions": [
+                    { "key": "azure_storage_account_key", "value": "Opt-typed-6" },
+                    { "key": "azure_storage_account_name", "value": "acct" }
+                ],
+                "multipleKeys": [{ "key": "api_key", "value": "api_key" }]
+            } } }], "edges": [] }),
+        );
+        let p = path.to_string_lossy().to_string();
+
+        let shown = t_read_pipeline(&json!({ "path": p })).unwrap();
+
+        let text = shown.to_string();
+        for typed in ["Hdr-typed-5", "Opt-typed-6"] {
+            assert!(!text.contains(typed), "read_pipeline returned {typed}: {text}");
+        }
+        let props = node_in(&shown, "api")["data"]["properties"].clone();
+        assert_eq!(props["headers"]["Authorization"], "***");
+        assert_eq!(props["headers"]["Accept"], "application/json");
+        assert_eq!(props["headers"]["X-API-Key"], "${ENV:ORDERS_KEY}");
+        assert_eq!(props["storageOptions"][0]["value"], "***");
+        assert_eq!(props["storageOptions"][1]["value"], "acct");
+        assert_eq!(
+            props["multipleKeys"][0]["value"],
+            "api_key",
+            "a join column is not a credential"
+        );
+
+        // Sent back as shown, either mask would replace the real value.
+        let real_options = json!([{ "key": "azure_storage_account_name", "value": "acct" }]);
+        let real_headers = json!({ "Accept": "application/json" });
+        for (field, keep, with) in [
+            ("headers.Authorization", "storageOptions", real_options),
+            ("storageOptions.azure_storage_account_key", "headers", real_headers),
+        ] {
+            let mut sent = node_in(&shown, "api").clone();
+            sent["data"]["properties"][keep] = with;
+            let err = t_update_pipeline(
+                &json!({ "path": p, "patch": { "nodes": [sent] }, "validate": false }),
+            )
+            .expect_err("the masked pair was written");
+            assert!(err.contains(field) && err.contains("***"), "{err}");
+        }
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(on_disk.contains("Hdr-typed-5") && on_disk.contains("Opt-typed-6"), "{on_disk}");
+    }
+
+    /// The mask must never reach the file. update_pipeline writes what it is
+    /// sent, so a node sent back as read_pipeline showed it would put "***"
+    /// where the real password was.
+    #[test]
+    fn update_pipeline_refuses_to_write_a_masked_secret_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("orders.json");
+        write(&path, &typed_pipeline());
+        let p = path.to_string_lossy().to_string();
+        let shown = t_read_pipeline(&json!({ "path": p })).unwrap();
+
+        // `pg` carries masked credential fields, `mg` a masked URL password.
+        for id in ["pg", "mg"] {
+            let mut sent = node_in(&shown, id).clone();
+            sent["data"]["label"] = json!("renamed");
+            let err = t_update_pipeline(
+                &json!({ "path": p, "patch": { "nodes": [sent] }, "validate": false }),
+            )
+            .expect_err("the masked node was written");
+            assert!(err.contains("***"), "{err}");
+        }
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        for real in ["Pw-typed-1", "Uri-typed-3"] {
+            assert!(on_disk.contains(real), "{real} was replaced: {on_disk}");
+        }
+
+        // A patch that leaves the secret out keeps it.
+        t_update_pipeline(&json!({ "path": p, "validate": false, "patch": {
+            "nodes": [{ "id": "pg", "data": { "properties": { "table": "orders_v2" } } }]
+        } }))
+        .unwrap();
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            on_disk.contains("orders_v2") && on_disk.contains("Pw-typed-1"),
+            "{on_disk}"
+        );
+    }
+
+    /// create_pipeline with `overwrite` replaces the file whole, so it is the
+    /// other way a pipeline as shown could be written over the real one.
+    #[test]
+    fn create_pipeline_refuses_to_write_a_masked_secret() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("orders.json");
+        write(&path, &typed_pipeline());
+        let shown = t_read_pipeline(&json!({ "path": path.to_string_lossy() })).unwrap();
+
+        let err = t_create_pipeline(&json!({
+            "name": "orders", "directory": tmp.path().to_string_lossy(), "pipeline": shown,
+            "overwrite": true, "validate": false
+        }))
+        .expect_err("the masked pipeline was written");
+        assert!(err.contains("***"), "{err}");
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            on_disk.contains("Pw-typed-1"),
+            "the real password was replaced: {on_disk}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod subflow_workspace_tests {
+    use super::*;
+
+    /// A sub-flow keeping rows with amount >= 10.
+    fn subflow() -> Value {
+        json!({
+            "nodes": [
+                { "id": "in", "type": "transform", "position": { "x": 0, "y": 0 },
+                  "data": { "label": "In", "componentId": "ctl.subflow.in", "properties": {} } },
+                { "id": "keep", "type": "transform", "position": { "x": 200, "y": 0 },
+                  "data": { "label": "Keep", "componentId": "xf.filter", "properties": { "predicate": "amount >= 10" } } },
+                { "id": "out", "type": "transform", "position": { "x": 400, "y": 0 },
+                  "data": { "label": "Out", "componentId": "ctl.subflow.out", "properties": {} } }
+            ],
+            "edges": [
+                { "id": "a", "source": "in", "target": "keep" },
+                { "id": "b", "source": "keep", "target": "out" }
+            ]
+        })
+    }
+
+    /// A pipeline calling `p_keep` by its id, as the editor saves it.
+    fn caller(sink: &str) -> Value {
+        json!({
+            "name": "caller",
+            "nodes": [
+                { "id": "s", "type": "source", "position": { "x": 0, "y": 0 },
+                  "data": { "label": "In", "componentId": "src.csv", "properties": { "path": "rows.csv", "hasHeader": true } } },
+                { "id": "call", "type": "transform", "position": { "x": 200, "y": 0 },
+                  "data": { "label": "Sub-flow", "componentId": "ctl.subflow", "properties": { "subflowRef": "p_keep" } } },
+                { "id": "k", "type": "sink", "position": { "x": 400, "y": 0 },
+                  "data": { "label": "Out", "componentId": "snk.csv", "properties": { "path": sink, "hasHeader": true } } }
+            ],
+            "edges": [
+                { "id": "e1", "source": "s", "target": "call" },
+                { "id": "e2", "source": "call", "target": "k" }
+            ]
+        })
+    }
+
+    /// Every tool that compiles without running expands a Sub-flow node, and
+    /// finds a sub-flow named by id in the call's `workspace`, as run_pipeline
+    /// does. The server's own DUCKLE_WORKSPACE is back once each call returns.
+    #[test]
+    fn the_tools_that_compile_find_a_subflow_by_id_in_the_call_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        std::fs::create_dir_all(ws.join("pipelines")).unwrap();
+        std::fs::write(ws.join("pipelines").join("p_keep.json"), subflow().to_string()).unwrap();
+        std::fs::write(ws.join("pipelines").join("p_caller.json"), caller("out.csv").to_string()).unwrap();
+        let w = ws.to_string_lossy().to_string();
+        let before = std::env::var_os("DUCKLE_WORKSPACE");
+
+        let validate = t_validate_pipeline(&json!({ "pipeline": caller("out.csv"), "workspace": w })).unwrap();
+        assert_eq!(validate["ok"], true, "validate_pipeline: {validate}");
+
+        let verify = t_verify_pipeline(&json!({ "pipeline": caller("out.csv"), "workspace": w })).unwrap();
+        assert_eq!(verify["compile"]["ok"], true, "verify_pipeline: {verify}");
+
+        let diff = t_diff_pipelines(&json!({
+            "before": caller("out.csv"), "after": caller("elsewhere.csv"), "workspace": w
+        }))
+        .unwrap();
+        assert_eq!(diff["summary"]["planChanged"], true, "diff_pipelines: {diff}");
+
+        let trust = t_trust_report(&json!({ "pipeline": caller("out.csv"), "workspace": w })).unwrap();
+        assert!(!trust.to_string().contains("does_not_compile"), "trust_report: {trust}");
+
+        let created = t_create_pipeline(&json!({
+            "name": "second caller", "id": "p_second", "workspace": w, "pipeline": caller("out.csv")
+        }));
+        assert!(created.is_ok(), "create_pipeline: {created:?}");
+
+        let updated = t_update_pipeline(&json!({
+            "workspace": w, "id": "p_caller", "patch": { "name": "renamed caller" }
+        }));
+        assert!(updated.is_ok(), "update_pipeline: {updated:?}");
+
+        assert_eq!(std::env::var_os("DUCKLE_WORKSPACE"), before, "a call's workspace outlived it");
+    }
+}
+
+#[cfg(test)]
+mod workspace_data_tools {
+    use super::*;
+
+    fn workspace() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "duckle-mcp-data-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        for sub in ["data/raw", "pipelines", ".duckle", "logs"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        std::fs::write(dir.join("data/orders.csv"), "id,customer,amount\n1,ann,10.5\n2,bo,3\n3,ann,4\n").unwrap();
+        std::fs::write(dir.join("data/raw/events.jsonl.gz"), "not really gzip").unwrap();
+        std::fs::write(dir.join("notes.md"), "# notes").unwrap();
+        std::fs::write(dir.join("pipelines/p1.json"), "{}").unwrap();
+        std::fs::write(dir.join(".duckle/settings.json"), "{}").unwrap();
+        std::fs::write(dir.join("logs/run.json"), "{}").unwrap();
+        std::fs::write(dir.join("repository.json"), "{}").unwrap();
+        dir
+    }
+
+    #[test]
+    fn workspace_files_lists_data_and_skips_duckles_own_folders() {
+        let ws = workspace();
+        let out = t_list_workspace_files(&json!({ "workspace": ws.to_string_lossy() })).unwrap();
+        let paths: Vec<&str> = out["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
+        assert_eq!(paths, ["data/orders.csv", "data/raw/events.jsonl.gz"], "{out}");
+        assert_eq!(out["files"][1]["format"], json!("jsonl"), "a compressed file is listed by what it holds");
+        assert_eq!(out["files"][0]["bytes"], json!(45));
+        assert_eq!(out["truncated"], json!(false));
+
+        let one = t_list_workspace_files(&json!({ "workspace": ws.to_string_lossy(), "limit": 1 })).unwrap();
+        assert_eq!(one["count"], json!(1));
+        assert_eq!(one["truncated"], json!(true));
+        let _ = std::fs::remove_dir_all(ws);
+    }
+
+    #[test]
+    fn inspect_source_needs_a_real_file_and_says_what_it_cannot_read() {
+        let ws = workspace();
+        let w = ws.to_string_lossy().to_string();
+        let missing = t_inspect_source(&json!({ "workspace": w, "path": "data/nope.csv" })).unwrap_err();
+        assert!(missing.starts_with("no file at"), "{missing}");
+        let unknown = t_inspect_source(&json!({ "workspace": w, "path": "notes.md" })).unwrap_err();
+        assert!(unknown.contains("pass 'format'"), "{unknown}");
+        let _ = std::fs::remove_dir_all(ws);
+    }
+
+    #[test]
+    fn inspect_source_reads_columns_and_rows_through_the_engine() {
+        let Ok(duckdb) = std::env::var("DUCKLE_DUCKDB_BIN") else {
+            eprintln!("skipped: DUCKLE_DUCKDB_BIN is not set");
+            return;
+        };
+        let ws = workspace();
+        // Named as a pipeline names it, ${workspace} and all.
+        let out = t_inspect_source(&json!({
+            "workspace": ws.to_string_lossy(),
+            "path": "${workspace}/data/orders.csv",
+            "sampleRows": 2,
+            "duckdb": duckdb,
+        }))
+        .unwrap();
+        assert_eq!(out["format"], json!("csv"));
+        let names: Vec<&str> = out["columns"]["columns"]
+            .as_array()
+            .or_else(|| out["columns"].as_array())
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["id", "customer", "amount"], "{out}");
+        assert_eq!(out["sampleRows"].as_array().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(ws);
     }
 }

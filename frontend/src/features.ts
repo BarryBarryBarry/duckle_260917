@@ -16,6 +16,8 @@ export const TOPBAR_LINEAGE = false;
 export const TOPBAR_TRUST = false;
 /** Git version control panel. */
 export const TOPBAR_GIT = false;
+/** Agent swarm: six agents turn a goal into a tested pipeline. */
+export const TOPBAR_SWARM = false;
 /** Execution engine picker (DuckDB, ...). The current engine still applies. */
 export const TOPBAR_ENGINE_SELECTOR = false;
 /** "by SlothFlowLabs" under the product name in the top bar. */

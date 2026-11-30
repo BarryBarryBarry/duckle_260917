@@ -53,8 +53,14 @@ WORKDIR /app
 #    sidecar's crates join the build set.
 #  - unixodbc-dev: the runner links the engine with the teradata (ODBC) feature
 #    on Linux, so the linker needs libodbc (-lodbc) to resolve.
+#  - libsqlite3-dev OUT: the runner links the SQLite that rusqlite bundles
+#    (3.54.1, which carries the fix for RUSTSEC-2026-0459). This base image ships
+#    its own libsqlite3-dev, 3.40.1, and with it installed the release link of the
+#    runner failed on `sqlite3_set_clientdata`, an API SQLite added in 3.44.
+#    Removing it leaves the bundled build as the only SQLite there is to link.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends curl ca-certificates unzip clang libclang-dev unixodbc-dev \
+    && apt-get remove -y libsqlite3-dev \
     && curl -fsSL -o /tmp/protoc.zip https://github.com/protocolbuffers/protobuf/releases/download/v28.3/protoc-28.3-linux-x86_64.zip \
     && unzip -o /tmp/protoc.zip -d /usr/local \
     && rm /tmp/protoc.zip && rm -rf /var/lib/apt/lists/*
@@ -78,12 +84,23 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/app/target \
     cargo build --release -p duckle-lance \
     && cargo build --release -p duckle-runner \
+    && cargo build --release -p duckle-mcp \
     && cp /app/target/release/duckle-runner /usr/local/bin/duckle-runner \
+    && cp /app/target/release/duckle-mcp /usr/local/bin/duckle-mcp \
     && cp /app/target/release/duckle-lance /usr/local/bin/duckle-lance
+
+# duckle-delta, the Delta Lake sidecar behind snk.delta's upsert / update / delete
+# and object-storage writes. Its own workspace and lockfile, built from its
+# manifest into the same cached target dir, and in its own invocation for the
+# memory reason above: it links DataFusion too.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/app/target \
+    CARGO_TARGET_DIR=/app/target cargo build --release --locked --manifest-path crates/duckle-delta/Cargo.toml \
+    && cp /app/target/release/duckle-delta /usr/local/bin/duckle-delta
 
 # 3) Runtime: runner + the built frontend + the DuckDB CLI.
 FROM debian:bookworm-slim
-ARG DUCKDB_VERSION=2.0.0
+ARG DUCKDB_VERSION=2.0.1
 # python3 powers the code.python UDF (per-row Python transform); curl stays for
 # the container healthcheck; libodbc2 is the unixODBC runtime the teradata
 # (ODBC) engine feature dynamically links against.
@@ -119,7 +136,10 @@ RUN apt-get update \
 # desktop omits it from its own pre-fetch for the same reason.
 RUN duckdb :memory: -c "INSTALL httpfs; INSTALL azure; INSTALL sqlite; INSTALL postgres; INSTALL mysql; INSTALL excel; INSTALL iceberg; INSTALL delta; INSTALL ducklake; INSTALL vss; INSTALL fts; INSTALL inet;"
 COPY --from=runner /usr/local/bin/duckle-runner /usr/local/bin/duckle-runner
+# The agent swarm runs in duckle-mcp, which the editor finds beside the runner.
+COPY --from=runner /usr/local/bin/duckle-mcp /usr/local/bin/duckle-mcp
 COPY --from=runner /usr/local/bin/duckle-lance /usr/local/bin/duckle-lance
+COPY --from=runner /usr/local/bin/duckle-delta /usr/local/bin/duckle-delta
 COPY --from=frontend /app/frontend/dist-web /app/dist-web
 # Feature parity with the desktop app: DuckDB engine and its extensions, the
 # LanceDB/Vortex sidecar, and a Python interpreter for code.python.
@@ -138,7 +158,8 @@ COPY --from=frontend /app/frontend/dist-web /app/dist-web
 # declares uv.lock with nothing installed now refuses loudly instead of running
 # quietly on the wrong interpreter.
 ENV DUCKLE_DUCKDB_BIN=/usr/local/bin/duckdb \
-    DUCKLE_LANCE_BIN=/usr/local/bin/duckle-lance
+    DUCKLE_LANCE_BIN=/usr/local/bin/duckle-lance \
+    DUCKLE_DELTA_BIN=/usr/local/bin/duckle-delta
 VOLUME ["/workspace"]
 EXPOSE 8080
 # /healthz needs no credential and says only "ok", so orchestrators can check

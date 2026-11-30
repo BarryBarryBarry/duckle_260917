@@ -134,6 +134,18 @@ pub struct HttpTransport {
     pub user_agent: Option<String>,
 }
 
+/// #256: how one node spaces its requests, and whether it keeps the cookies
+/// its server sets, for one run. Not part of [`HttpTransport`]: that is the key
+/// agents are cached and shared by, and a pace or a cookie jar must never be
+/// shared between nodes or runs.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HttpPacing {
+    /// At most this many requests a second. None: as fast as answers come.
+    pub requests_per_second: Option<f64>,
+    /// Send back the cookies the server sets, on this node's requests only.
+    pub keep_cookies: bool,
+}
+
 /// A read that has delivered nothing for this long is stalled, not slow. Set
 /// generously: the point is that a dead socket cannot park a stage forever, not
 /// to police how long a server may take. Override with DUCKLE_HTTP_READ_TIMEOUT.
@@ -270,6 +282,15 @@ pub fn http_agent_unshared(transport: &HttpTransport) -> ureq::Agent {
     build_agent(&resolved(transport))
 }
 
+/// #398: an agent that hands a redirect back instead of following it, for a
+/// request that carries a body. ureq follows a 301, 302 or 303 by sending a GET
+/// with no body, and hands a 307 or 308 back unfollowed, so either way the body
+/// never reaches the server it was meant for. With this agent the caller sees
+/// the 3xx and decides. Built per use, like the unshared agent: once a node run.
+pub fn http_agent_no_redirects(transport: &HttpTransport) -> ureq::Agent {
+    agent_builder(&resolved(transport)).redirects(0).build()
+}
+
 fn resolved(transport: &HttpTransport) -> HttpTransport {
     HttpTransport {
         proxy: transport.proxy.clone().or_else(current_proxy),
@@ -290,6 +311,10 @@ fn resolved(transport: &HttpTransport) -> HttpTransport {
 }
 
 fn build_agent(want: &HttpTransport) -> ureq::Agent {
+    agent_builder(want).build()
+}
+
+fn agent_builder(want: &HttpTransport) -> ureq::AgentBuilder {
     let mut builder = ureq::AgentBuilder::new().tls_config(Arc::new(build_client_config()));
     if crate::policy::network_is_restricted() {
         builder = with_network_policy(builder, want.proxy.is_some());
@@ -309,7 +334,7 @@ fn build_agent(want: &HttpTransport) -> ureq::Agent {
     if let Some(ua) = &want.user_agent {
         builder = builder.user_agent(ua);
     }
-    builder.build()
+    builder
 }
 
 #[cfg(test)]

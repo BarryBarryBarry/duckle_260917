@@ -1209,6 +1209,48 @@
     }
 
     #[test]
+    fn a_delete_flag_also_matches_the_tag_cdc_diff_gives() {
+        // xf.cdc.diff tags a removed row "deleted"; a sink's default delete value,
+        // "delete", is DuckLake CDC's tag. On the default both delete, in every
+        // write path that honours a delete column, so a diff into a sink removes
+        // the row instead of upserting it as a row of NULLs. A value the node sets
+        // matches only itself.
+        assert_eq!(delete_flag_values("delete"), ["delete", "deleted"]);
+        assert_eq!(delete_flag_values("D"), ["D"]);
+        let (deletes, stays) = delete_flag_sql("s.\"op\"", "delete", |v| v.replace('\'', "''"));
+        assert_eq!(deletes, "s.\"op\" IN ('delete', 'deleted')");
+        assert_eq!(stays, "(s.\"op\" IS NULL OR s.\"op\" NOT IN ('delete', 'deleted'))");
+
+        // Every SQL write path that honours a delete column: build_db_sink's upsert
+        // (DuckDB / SQLite), build_relational_sink's upsert, and the MERGE that merge
+        // mode compiles to (DuckDB-native targets only). Merge needs the input's
+        // columns, so the source declares them. Postgres, Cockroach and MySQL upserts
+        // run on the staged driver instead, which takes the same delete_flag_sql.
+        let db = r#""database":"/tmp/t.duckdb","tableName":"t""#;
+        let md = r#""database":"my_db","token":"T","tableName":"t""#;
+        for (component, target, mode) in [
+            ("snk.duckdb", db, "upsert"),
+            ("snk.duckdb", db, "merge"),
+            ("snk.motherduck", md, "upsert"),
+            ("snk.motherduck", md, "merge"),
+        ] {
+            let d = pipeline_from_json(&format!(
+                r#"{{"nodes":[
+                    {{"id":"s","position":{{"x":0,"y":0}},"data":{{"label":"S","componentId":"src.csv","properties":{{"path":"/tmp/in.csv"}},"schema":[{{"name":"id","type":"int64"}},{{"name":"name","type":"string"}},{{"name":"op","type":"string"}}]}}}},
+                    {{"id":"k","position":{{"x":0,"y":0}},"data":{{"label":"K","componentId":"{component}","properties":{{{target},"mode":"{mode}","conflictColumns":["id"],"deleteColumn":"op"}}}}}}
+                  ],"edges":[{{"id":"e1","source":"s","target":"k","data":{{"connectionType":"main"}}}}]}}"#
+            ));
+            let c = compile(&d).unwrap();
+            let sql = c.stages.iter().find(|s| s.node_id == "k").unwrap().sql.clone();
+            assert!(!sql.is_empty(), "{component} {mode} compiles to SQL, so the check below can see it");
+            assert!(
+                sql.contains("IN ('delete', 'deleted')"),
+                "{component} {mode} must take 'deleted' as a delete on the default value: {sql}"
+            );
+        }
+    }
+
+    #[test]
     fn sqlserver_bulk_carries_the_encrypt_toggle() {
         // #357: "Encrypt connection" was read only on the tiberius driver path,
         // and `bulk` defaults to true, so on the sink's default path the control
@@ -1381,17 +1423,18 @@
 
     #[test]
     fn diffsummary_reduces_change_feed() {
-        // xf.diffsummary: counts insert/delete/update_postimage from a change
-        // feed into one summary row (added/removed/updated/total + text).
+        // xf.diffsummary: counts a change feed into one summary row
+        // (added/removed/updated/total + text), in both vocabularies: DuckLake's
+        // insert/delete/update_postimage and xf.cdc.diff's inserted/deleted/updated.
         let mut ni = NodeInputs::default();
         ni.ports.insert("main".into(), vec!["up".into()]);
         let sql = build_diffsummary(&ni, &serde_json::json!({})).unwrap();
-        assert!(sql.contains("FILTER (WHERE \"change_type\" = 'insert') AS added"), "got: {}", sql);
+        assert!(sql.contains("FILTER (WHERE \"change_type\" IN ('insert', 'inserted')) AS added"), "got: {}", sql);
         assert!(sql.contains("(added + removed + updated) AS total_changes"), "got: {}", sql);
         assert!(sql.contains("FROM \"up\""), "got: {}", sql);
         // configurable change column
         let custom = build_diffsummary(&ni, &serde_json::json!({"changeColumn": "op"})).unwrap();
-        assert!(custom.contains("FILTER (WHERE \"op\" = 'delete') AS removed"), "got: {}", custom);
+        assert!(custom.contains("FILTER (WHERE \"op\" IN ('delete', 'deleted')) AS removed"), "got: {}", custom);
     }
 
     #[test]
@@ -2498,16 +2541,17 @@
         // A trigger says "after this". It constrains when a node runs; it does
         // not claim rows flow along it. Sorting on data edges alone meant the
         // canvas drew the link and the planner ignored it, so the two ends ran
-        // in whatever order the sort happened to produce.
+        // in whatever order the sort happened to produce. Pure SQL, the mode a
+        // CREATE runs in as written: wrapped as a query it could never run.
         let doc: super::PipelineDoc = serde_json::from_str(
             r#"{
               "nodes": [
                 {"id":"a","type":"source","position":{"x":0,"y":0},
                  "data":{"label":"a","componentId":"code.sql",
-                         "properties":{"sql":"CREATE OR REPLACE TABLE t1 AS SELECT 1 AS x"}}},
+                         "properties":{"sql":"CREATE OR REPLACE TABLE t1 AS SELECT 1 AS x","pureSql":true}}},
                 {"id":"b","type":"transform","position":{"x":200,"y":0},
                  "data":{"label":"b","componentId":"code.sql",
-                         "properties":{"sql":"CREATE OR REPLACE TABLE t2 AS SELECT 2 AS x"}}}
+                         "properties":{"sql":"CREATE OR REPLACE TABLE t2 AS SELECT 2 AS x","pureSql":true}}}
               ],
               "edges": [
                 {"id":"e1","source":"a","target":"b",
@@ -3454,18 +3498,80 @@
     fn attach_prelude_loads_user_extensions_for_sql_template() {
         // #113: loadExtensions installs + loads each named extension. Accepts a
         // comma/space-separated string or a JSON array; names are sanitized so
-        // they can never inject SQL; spatial is not loaded twice.
+        // they can never inject SQL; spatial is not loaded twice. One the core
+        // repository does not serve (h3, a5) installs from the community one: a
+        // bare INSTALL asked the core repository and the run failed there.
         let s = attach_prelude("code.sql", &serde_json::json!({ "loadExtensions": "h3, a5" }));
-        assert!(s.contains("INSTALL h3; LOAD h3;"), "h3: {}", s);
-        assert!(s.contains("INSTALL a5; LOAD a5;"), "a5: {}", s);
+        assert!(s.contains("INSTALL h3 FROM community; LOAD h3;"), "h3: {}", s);
+        // DuckDB 2.0.1's core repository serves sirius, which its
+        // duckdb_extensions() does not list, so the test below cannot see it.
+        let gpu = attach_prelude("code.sql", &serde_json::json!({ "loadExtensions": "sirius" }));
+        assert_eq!(gpu, "INSTALL sirius; LOAD sirius; ", "sirius is a core extension");
+        assert!(s.contains("INSTALL a5 FROM community; LOAD a5;"), "a5: {}", s);
         let arr = attach_prelude("code.sqltemplate", &serde_json::json!({ "loadExtensions": ["h3", "h3", "INET!"] }));
         // Dedup + sanitize: "INET!" -> "inet", duplicate h3 collapsed.
         assert_eq!(arr.matches("LOAD h3;").count(), 1, "dedup: {}", arr);
-        assert!(arr.contains("INSTALL inet; LOAD inet;"), "sanitized: {}", arr);
+        assert!(arr.contains("INSTALL inet; LOAD inet;"), "sanitized, and inet is a core extension: {}", arr);
         // spatial requested via both loadSpatial and loadExtensions -> once only.
         let both = attach_prelude("code.sql", &serde_json::json!({ "loadSpatial": true, "loadExtensions": "spatial,h3" }));
         assert_eq!(both.matches("LOAD spatial;").count(), 1, "spatial once: {}", both);
         assert!(both.contains("LOAD h3;"), "h3 alongside spatial: {}", both);
+        // The SQL source and the SQL sink load them the same way.
+        for id in ["src.sql", "snk.sql"] {
+            let p = attach_prelude(id, &serde_json::json!({ "loadExtensions": "opendal, spatial" }));
+            assert_eq!(p, "INSTALL opendal FROM community; LOAD opendal; INSTALL spatial; LOAD spatial; ", "{id}");
+        }
+    }
+
+    /// Every extension the pinned DuckDB knows, by name and by alias, installs
+    /// from the core repository. A core name missing from the list would be
+    /// asked of the community repository, which does not have it. One installed
+    /// from the community repository on this machine is listed too, and left out.
+    #[test]
+    fn every_extension_the_pinned_duckdb_knows_installs_from_the_core_repository() {
+        let Some(bin) = std::env::var("DUCKLE_DUCKDB_BIN").ok().filter(|b| std::path::Path::new(b).exists()) else {
+            eprintln!("skipping: set DUCKLE_DUCKDB_BIN to the pinned duckdb CLI");
+            return;
+        };
+        let out = std::process::Command::new(bin)
+            .args([
+                ":memory:",
+                "-noheader",
+                "-list",
+                "-c",
+                "SELECT extension_name || ' ' || array_to_string(aliases, ' ') FROM duckdb_extensions() \
+                 WHERE installed_from IS DISTINCT FROM 'community'",
+            ])
+            .output()
+            .expect("run duckdb");
+        let names: Vec<String> = String::from_utf8_lossy(&out.stdout).split_whitespace().map(str::to_string).collect();
+        assert!(names.len() > 20, "duckdb_extensions() gave {names:?}: {}", String::from_utf8_lossy(&out.stderr));
+        for name in names {
+            let p = attach_prelude("code.sql", &serde_json::json!({ "loadExtensions": name }));
+            assert!(!p.contains("FROM community"), "{name} is a core extension: {p}");
+        }
+    }
+
+    /// The raw text sink writes through a staging file the executor publishes,
+    /// as the other text sinks do, so a stopped run leaves nothing under the
+    /// output's name for a glob to read.
+    #[test]
+    fn a_raw_text_sink_writes_through_a_staging_file() {
+        let p = pipeline_from_json(
+            r#"{
+              "nodes": [
+                {"id":"s","position":{"x":0,"y":0},"data":{"label":"CSV","componentId":"src.csv",
+                  "properties":{"path":"/tmp/in.csv","hasHeader":true}}},
+                {"id":"k","position":{"x":0,"y":0},"data":{"label":"Text","componentId":"snk.text",
+                  "properties":{"path":"/tmp/out.txt","column":"line"}}}
+              ],
+              "edges": [{"id":"e1","source":"s","target":"k","data":{"connectionType":"main"}}]
+            }"#,
+        );
+        let compiled = compile(&p).unwrap();
+        let k = compiled.stages.iter().find(|s| s.node_id == "k").unwrap();
+        assert!(k.sql.contains("TO '/tmp/out.txt.duckle-partial' (FORMAT CSV, HEADER false, QUOTE ''"), "{}", k.sql);
+        assert_eq!(k.staged_write.as_deref(), Some("/tmp/out.txt.duckle-partial"));
     }
 
     #[test]
@@ -5339,6 +5445,53 @@
     }
 
     #[test]
+    fn classify_through_kev_needs_no_key_and_defaults_to_a_local_server() {
+        // Kev runs on your own machine, and its server is open unless it was
+        // started with KEV_API_KEY, so a Kev node needs no key. The host and
+        // model default to what `python -m kev.serve` binds and answers to.
+        let classify = |props: serde_json::Value| {
+            pipeline_from_json(
+                &serde_json::json!({
+                    "nodes": [
+                        {"id": "s", "position": {"x": 0, "y": 0}, "data": {
+                            "label": "CSV", "componentId": "src.csv",
+                            "properties": {"path": "/tmp/t.csv", "hasHeader": true}}},
+                        {"id": "c", "position": {"x": 0, "y": 0}, "data": {
+                            "label": "Classify", "componentId": "xf.ai.classify",
+                            "properties": props}}
+                    ],
+                    "edges": [
+                        {"id": "e1", "source": "s", "target": "c",
+                         "data": {"connectionType": "main"}}
+                    ]
+                })
+                .to_string(),
+            )
+        };
+        let p = classify(serde_json::json!({"provider": "kev", "categories": "spam, ham"}));
+        let stage = compile(&p)
+            .expect("a Kev node with no key compiles")
+            .stages
+            .into_iter()
+            .find(|s| s.node_id == "c")
+            .unwrap();
+        match stage.runtime {
+            Some(RuntimeSpec::AiClassify(spec)) => {
+                assert_eq!(spec.base_url, "http://127.0.0.1:8008");
+                assert_eq!(spec.model, "kev-latest");
+                assert_eq!(spec.api_key, "");
+            }
+            other => panic!("expected an AiClassify runtime, got: {:?}", other),
+        }
+        // Every other engine still needs its key.
+        for provider in ["jev", "openai"] {
+            let p = classify(serde_json::json!({"provider": provider, "categories": "spam, ham"}));
+            let err = compile(&p).unwrap_err().to_string();
+            assert!(err.contains("apiKey required"), "{provider}: {err}");
+        }
+    }
+
+    #[test]
     fn driver_sink_upsert_rejects_missing_conflict_columns() {
         // The driver sinks (mongo / oracle / databricks / snowflake / sqlserver)
         // route through upsert_keys_from rather than build_sink_sql, and every
@@ -6958,6 +7111,888 @@ mod graphql_source {
     }
 }
 
+/// src.eventhubs reads an Event Hub over its namespace's Kafka endpoint, so all
+/// it needs is the connection string the Azure portal hands out: the namespace,
+/// the credential and often the hub are all in it.
+#[cfg(test)]
+mod eventhubs_source {
+    use super::*;
+
+    /// A key issued for one hub: EntityPath names it. A SharedAccessKey is
+    /// base64, so it can carry `+`, `/` and `=` padding.
+    const HUB_KEY: &str = "Endpoint=sb://acme-prod.servicebus.windows.net/;SharedAccessKeyName=listen;SharedAccessKey=k3y+/AbC=;EntityPath=orders";
+    /// A key for the whole namespace, which names no hub.
+    const NAMESPACE_KEY: &str = "Endpoint=sb://acme-prod.servicebus.windows.net/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=n4m3=";
+
+    fn spec(props: serde_json::Value) -> Result<crate::plan::KafkaSourceSpec, crate::EngineError> {
+        let doc: PipelineDoc = serde_json::from_value(serde_json::json!({
+            "nodes": [
+                {"id":"e","position":{"x":0,"y":0},
+                 "data":{"label":"EH","componentId":"src.eventhubs","properties": props}},
+                {"id":"k","position":{"x":0,"y":0},
+                 "data":{"label":"out","componentId":"snk.csv","properties":{"path":"/tmp/o.csv"}}}
+            ],
+            "edges":[{"id":"x","source":"e","target":"k","data":{"connectionType":"main"}}]
+        }))
+        .unwrap();
+        let plan = compile(&doc)?;
+        Ok(plan
+            .stages
+            .iter()
+            .find_map(|s| match s.runtime.as_ref() {
+                Some(crate::plan::RuntimeSpec::KafkaSource(k)) => Some(k.clone()),
+                _ => None,
+            })
+            .expect("an Event Hubs read is a Kafka read"))
+    }
+
+    #[test]
+    fn the_connection_string_is_the_whole_kafka_configuration() {
+        let k = spec(serde_json::json!({
+            "connectionString": HUB_KEY, "offset": "latest", "partitionId": 3, "maxRecords": 50,
+        }))
+        .unwrap();
+        assert_eq!(k.bootstrap_servers, "acme-prod.servicebus.windows.net:9093");
+        assert_eq!(k.topic, "orders", "the hub the key was issued for");
+        assert!(k.tls, "the Kafka endpoint takes TLS only");
+        let sasl = k.sasl.expect("signed in with the string");
+        assert_eq!(sasl.mechanism, "PLAIN");
+        assert_eq!(sasl.username, "$ConnectionString");
+        assert_eq!(sasl.password, HUB_KEY, "the whole string, key padding included");
+        assert_eq!((k.partition_id, k.start_offset, k.max_records), (3, -2, 50));
+    }
+
+    /// Reading every partition is a switch, off unless turned on, so a node saved
+    /// before it reads the one partition it always read.
+    #[test]
+    fn every_partition_is_read_only_when_asked() {
+        assert!(!spec(serde_json::json!({ "connectionString": HUB_KEY })).unwrap().all_partitions);
+        let all = spec(serde_json::json!({ "connectionString": HUB_KEY, "allPartitions": true })).unwrap();
+        assert!(all.all_partitions);
+    }
+
+    #[test]
+    fn a_namespace_key_reads_the_hub_the_node_names() {
+        let k = spec(serde_json::json!({ "connectionString": NAMESPACE_KEY, "eventHub": "clicks" })).unwrap();
+        assert_eq!(k.topic, "clicks");
+        assert_eq!(k.bootstrap_servers, "acme-prod.servicebus.windows.net:9093");
+    }
+
+    /// A key issued for one hub is refused by any other, so naming another is
+    /// a mistake to point out now rather than an authentication failure later.
+    #[test]
+    fn a_hub_the_key_was_not_issued_for_is_refused() {
+        let e = spec(serde_json::json!({ "connectionString": HUB_KEY, "eventHub": "clicks" }))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("orders") && e.contains("clicks"), "{e}");
+        // Event Hubs names are not case-sensitive, so this one is the same hub.
+        let same = spec(serde_json::json!({ "connectionString": HUB_KEY, "eventHub": "ORDERS" })).unwrap();
+        assert_eq!(same.topic, "orders");
+    }
+
+    #[test]
+    fn what_cannot_connect_is_refused_before_the_run() {
+        let no_hub = spec(serde_json::json!({ "connectionString": NAMESPACE_KEY })).unwrap_err().to_string();
+        assert!(no_hub.contains("Event Hub"), "{no_hub}");
+        let no_endpoint = spec(serde_json::json!({
+            "connectionString": "SharedAccessKeyName=a;SharedAccessKey=b", "eventHub": "x",
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(no_endpoint.contains("Endpoint"), "{no_endpoint}");
+        let nothing = spec(serde_json::json!({ "eventHub": "x" })).unwrap_err().to_string();
+        assert!(nothing.contains("connection string"), "{nothing}");
+    }
+}
+
+/// snk.kinesis: what reaches PutRecords is held to what Kinesis takes.
+#[cfg(test)]
+mod kinesis_sink {
+    use super::*;
+
+    fn spec(props: serde_json::Value) -> Result<crate::plan::KinesisSinkSpec, crate::EngineError> {
+        let doc: PipelineDoc = serde_json::from_value(serde_json::json!({
+            "nodes": [
+                {"id":"s","position":{"x":0,"y":0},
+                 "data":{"label":"in","componentId":"src.csv","properties":{"path":"/tmp/i.csv"}}},
+                {"id":"k","position":{"x":0,"y":0},
+                 "data":{"label":"K","componentId":"snk.kinesis","properties": props}}
+            ],
+            "edges":[{"id":"x","source":"s","target":"k","data":{"connectionType":"main"}}]
+        }))
+        .unwrap();
+        let plan = compile(&doc)?;
+        Ok(plan
+            .stages
+            .iter()
+            .find_map(|s| match s.runtime.as_ref() {
+                Some(crate::plan::RuntimeSpec::KinesisSink(k)) => Some(k.clone()),
+                _ => None,
+            })
+            .expect("a Kinesis write"))
+    }
+
+    fn props(extra: serde_json::Value) -> serde_json::Value {
+        let mut p = serde_json::json!({
+            "region": "us-east-1", "streamName": "s", "accessKeyId": "a", "secretAccessKey": "b",
+        });
+        for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+            p[k] = v;
+        }
+        p
+    }
+
+    /// PutRecords takes 500 records a call, so a larger Batch size is held to it.
+    #[test]
+    fn a_batch_is_never_more_than_kinesis_takes_in_one_call() {
+        assert_eq!(spec(props(serde_json::json!({}))).unwrap().batch_size, 500);
+        assert_eq!(spec(props(serde_json::json!({ "batchSize": 1000 }))).unwrap().batch_size, 500);
+        assert_eq!(spec(props(serde_json::json!({ "batchSize": 50 }))).unwrap().batch_size, 50);
+    }
+
+    #[test]
+    fn what_cannot_be_signed_or_addressed_is_refused_before_the_run() {
+        for missing in ["region", "streamName", "accessKeyId", "secretAccessKey"] {
+            let mut p = props(serde_json::json!({}));
+            p.as_object_mut().unwrap().remove(missing);
+            let e = spec(p).unwrap_err().to_string();
+            assert!(e.contains(missing), "{missing}: {e}");
+        }
+    }
+}
+
+/// src.kinesis: one shard or every shard, and where its calls go.
+mod kinesis_source {
+    use super::*;
+
+    fn spec(extra: serde_json::Value) -> crate::plan::KinesisSourceSpec {
+        let mut props = serde_json::json!({
+            "region": "us-east-1", "streamName": "s", "accessKeyId": "a", "secretAccessKey": "b",
+        });
+        for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+            props[k] = v;
+        }
+        let doc: PipelineDoc = serde_json::from_value(serde_json::json!({
+            "nodes": [
+                {"id":"k","position":{"x":0,"y":0},
+                 "data":{"label":"K","componentId":"src.kinesis","properties": props}},
+                {"id":"o","position":{"x":0,"y":0},
+                 "data":{"label":"out","componentId":"snk.csv","properties":{"path":"/tmp/o.csv"}}}
+            ],
+            "edges":[{"id":"x","source":"k","target":"o","data":{"connectionType":"main"}}]
+        }))
+        .unwrap();
+        compile(&doc)
+            .unwrap()
+            .stages
+            .iter()
+            .find_map(|s| match s.runtime.as_ref() {
+                Some(crate::plan::RuntimeSpec::KinesisSource(k)) => Some(k.clone()),
+                _ => None,
+            })
+            .expect("a Kinesis read")
+    }
+
+    /// Reading every shard is a switch, off unless turned on, so a node saved
+    /// before it reads the one shard it always read.
+    #[test]
+    fn every_shard_is_read_only_when_asked() {
+        assert!(!spec(serde_json::json!({})).all_shards);
+        assert!(spec(serde_json::json!({ "allShards": true })).all_shards);
+    }
+
+    /// A VPC endpoint or a local Kinesis, taken as snk.kinesis takes it.
+    #[test]
+    fn an_endpoint_is_taken_without_a_trailing_slash() {
+        assert_eq!(spec(serde_json::json!({})).endpoint, "");
+        assert_eq!(
+            spec(serde_json::json!({ "endpoint": " http://localhost:4568/ " })).endpoint,
+            "http://localhost:4568"
+        );
+    }
+}
+
+/// src.email: how it signs in, worked out before the run.
+mod email_auth {
+    use super::*;
+    use crate::plan::EmailAuth;
+
+    fn auth(extra: serde_json::Value) -> Result<EmailAuth, crate::EngineError> {
+        let mut props = serde_json::json!({ "host": "imap.example.com", "user": "ops@example.com" });
+        for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+            props[k] = v;
+        }
+        let doc: PipelineDoc = serde_json::from_value(serde_json::json!({
+            "nodes": [
+                {"id":"m","position":{"x":0,"y":0},"data":{"label":"M","componentId":"src.email","properties": props}},
+                {"id":"o","position":{"x":0,"y":0},"data":{"label":"out","componentId":"snk.csv","properties":{"path":"/tmp/o.csv"}}}
+            ],
+            "edges": [{"id":"e","source":"m","target":"o","data":{"connectionType":"main"}}]
+        }))
+        .unwrap();
+        Ok(compile(&doc)?
+            .stages
+            .iter()
+            .find_map(|s| match s.runtime.as_ref() {
+                Some(crate::plan::RuntimeSpec::EmailSource(e)) => Some(e.auth.clone()),
+                _ => None,
+            })
+            .expect("an email read"))
+    }
+
+    fn oauth(extra: serde_json::Value) -> Result<(String, Option<String>), crate::EngineError> {
+        let mut props = serde_json::json!({ "authType": "oauth2", "clientId": "app" });
+        for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+            props[k] = v;
+        }
+        match auth(props)? {
+            EmailAuth::OAuth { token_url, scope, .. } => Ok((token_url, scope)),
+            other => panic!("not OAuth: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_password_unless_oauth2_is_chosen() {
+        assert!(matches!(auth(serde_json::json!({ "password": "pw" })).unwrap(), EmailAuth::Password(p) if p == "pw"));
+        assert!(auth(serde_json::json!({})).unwrap_err().to_string().contains("password"));
+        assert!(auth(serde_json::json!({ "authType": "oauth2" })).unwrap_err().to_string().contains("clientId"));
+    }
+
+    /// Google signs a person in by a refresh token at its own token endpoint;
+    /// it signs an app in by a service account, which this does not do.
+    #[test]
+    fn google_takes_a_refresh_token() {
+        assert_eq!(
+            oauth(serde_json::json!({ "oauthProvider": "google", "refreshToken": "r" })).unwrap(),
+            ("https://oauth2.googleapis.com/token".to_string(), None)
+        );
+        let e = oauth(serde_json::json!({ "oauthProvider": "google", "clientSecret": "s" })).unwrap_err().to_string();
+        assert!(e.contains("refresh token"), "{e}");
+    }
+
+    /// Microsoft signs a person in by a refresh token, for the IMAP scope, and an
+    /// app by the client credentials grant, for its tenant.
+    #[test]
+    fn microsoft_takes_a_refresh_token_or_an_app_for_its_tenant() {
+        assert_eq!(
+            oauth(serde_json::json!({ "oauthProvider": "microsoft", "refreshToken": "r" })).unwrap(),
+            (
+                "https://login.microsoftonline.com/common/oauth2/v2.0/token".to_string(),
+                Some("https://outlook.office.com/IMAP.AccessAsUser.All offline_access".to_string())
+            )
+        );
+        assert_eq!(
+            oauth(serde_json::json!({ "oauthProvider": "microsoft", "tenantId": "contoso", "clientSecret": "s" })).unwrap(),
+            (
+                "https://login.microsoftonline.com/contoso/oauth2/v2.0/token".to_string(),
+                Some("https://outlook.office365.com/.default".to_string())
+            )
+        );
+        let e = oauth(serde_json::json!({ "oauthProvider": "microsoft", "clientSecret": "s" })).unwrap_err().to_string();
+        assert!(e.contains("tenant"), "{e}");
+    }
+
+    /// Another provider names its token endpoint; any provider's can be named
+    /// instead, and a scope named is the one asked for.
+    #[test]
+    fn a_token_endpoint_and_scope_can_be_named() {
+        let e = oauth(serde_json::json!({ "oauthProvider": "other", "refreshToken": "r" })).unwrap_err().to_string();
+        assert!(e.contains("tokenUrl"), "{e}");
+        assert_eq!(
+            oauth(serde_json::json!({
+                "oauthProvider": "microsoft", "refreshToken": "r", "tokenUrl": "https://login.microsoftonline.us/t/oauth2/v2.0/token", "scope": "imap",
+            }))
+            .unwrap(),
+            ("https://login.microsoftonline.us/t/oauth2/v2.0/token".to_string(), Some("imap".to_string()))
+        );
+        let e = oauth(serde_json::json!({ "oauthProvider": "other", "tokenUrl": "https://id.example.com/token" })).unwrap_err().to_string();
+        assert!(e.contains("clientSecret"), "{e}");
+    }
+
+    #[test]
+    fn no_secret_prints() {
+        let printed = format!(
+            "{:?} {:?}",
+            auth(serde_json::json!({ "password": "pw-1" })).unwrap(),
+            auth(serde_json::json!({
+                "authType": "oauth2", "clientId": "app", "clientSecret": "cs-1", "refreshToken": "rt-1", "oauthProvider": "google",
+            }))
+            .unwrap()
+        );
+        assert!(!["pw-1", "cs-1", "rt-1"].iter().any(|s| printed.contains(s)), "{printed}");
+        assert!(crate::util::is_secret_prop_key("refreshToken"));
+    }
+}
+
+/// src.grpc: what a call needs, worked out before the run.
+mod grpc_source {
+    use super::*;
+
+    fn spec(props: serde_json::Value) -> Result<crate::plan::GrpcSourceSpec, crate::EngineError> {
+        let doc: PipelineDoc = serde_json::from_value(serde_json::json!({
+            "nodes": [
+                {"id":"g","position":{"x":0,"y":0},"data":{"label":"G","componentId":"src.grpc","properties": props}},
+                {"id":"o","position":{"x":0,"y":0},"data":{"label":"out","componentId":"snk.csv","properties":{"path":"/tmp/o.csv"}}}
+            ],
+            "edges": [{"id":"e","source":"g","target":"o","data":{"connectionType":"main"}}]
+        }))
+        .unwrap();
+        Ok(compile(&doc)?
+            .stages
+            .iter()
+            .find_map(|s| match s.runtime.as_ref() {
+                Some(crate::plan::RuntimeSpec::GrpcSource(g)) => Some(g.clone()),
+                _ => None,
+            })
+            .expect("a gRPC call"))
+    }
+
+    /// A method named as grpcurl takes one, with a slash or a dot before the
+    /// method's own name.
+    #[test]
+    fn a_method_is_named_service_then_method() {
+        for method in ["grpc.health.v1.Health/Check", "grpc.health.v1.Health.Check"] {
+            let s = spec(serde_json::json!({ "endpoint": "http://h:50051", "method": method })).unwrap();
+            assert_eq!((s.service.as_str(), s.method.as_str()), ("grpc.health.v1.Health", "Check"), "{method}");
+        }
+        let e = spec(serde_json::json!({ "endpoint": "http://h:50051", "method": "Check" })).unwrap_err().to_string();
+        assert!(e.contains("method"), "{e}");
+    }
+
+    #[test]
+    fn the_endpoint_is_an_http_address() {
+        let s = spec(serde_json::json!({ "endpoint": "https://h:443/", "method": "a.B/C" })).unwrap();
+        assert_eq!(s.endpoint, "https://h:443");
+        let e = spec(serde_json::json!({ "endpoint": "h:50051", "method": "a.B/C" })).unwrap_err().to_string();
+        assert!(e.contains("endpoint"), "{e}");
+    }
+
+    /// The request is a JSON object, checked before the run; none is an empty one.
+    #[test]
+    fn the_request_is_a_json_object() {
+        let s = spec(serde_json::json!({ "endpoint": "http://h:1", "method": "a.B/C" })).unwrap();
+        assert_eq!(s.request, serde_json::json!({}));
+        let s = spec(serde_json::json!({ "endpoint": "http://h:1", "method": "a.B/C", "request": r#"{"service": "x"}"# })).unwrap();
+        assert_eq!(s.request, serde_json::json!({ "service": "x" }));
+        for bad in ["{service", "[1]"] {
+            let e = spec(serde_json::json!({ "endpoint": "http://h:1", "method": "a.B/C", "request": bad })).unwrap_err().to_string();
+            assert!(e.contains("request"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_metadata_value_never_prints() {
+        let s = spec(serde_json::json!({
+            "endpoint": "http://h:1", "method": "a.B/C",
+            "headers": [{ "key": "authorization", "value": "Bearer t0k3n" }],
+        }))
+        .unwrap();
+        assert_eq!(s.metadata, vec![("authorization".to_string(), "Bearer t0k3n".to_string())]);
+        assert!(!format!("{s:?}").contains("t0k3n"));
+    }
+}
+
+/// src.pinecone: where the index is and how its records are read, worked out
+/// before the run.
+mod pinecone_source {
+    use super::*;
+
+    fn spec(props: serde_json::Value) -> Result<crate::plan::PineconeSourceSpec, crate::EngineError> {
+        let doc: PipelineDoc = serde_json::from_value(serde_json::json!({
+            "nodes": [
+                {"id":"p","position":{"x":0,"y":0},"data":{"label":"P","componentId":"src.pinecone","properties": props}},
+                {"id":"o","position":{"x":0,"y":0},"data":{"label":"out","componentId":"snk.csv","properties":{"path":"/tmp/o.csv"}}}
+            ],
+            "edges": [{"id":"e","source":"p","target":"o","data":{"connectionType":"main"}}]
+        }))
+        .unwrap();
+        Ok(compile(&doc)?
+            .stages
+            .iter()
+            .find_map(|s| match s.runtime.as_ref() {
+                Some(crate::plan::RuntimeSpec::PineconeSource(p)) => Some(p.clone()),
+                _ => None,
+            })
+            .expect("a Pinecone read"))
+    }
+
+    /// A host as the console shows one is https; an address with its scheme is
+    /// taken as it is, so a local index can be read.
+    #[test]
+    fn the_index_host_is_an_address() {
+        let url = |host: &str| spec(serde_json::json!({ "indexHost": host, "apiKey": "k" })).map(|s| s.index_url);
+        assert_eq!(url("idx-abc.svc.aped-1.pinecone.io").unwrap(), "https://idx-abc.svc.aped-1.pinecone.io");
+        assert_eq!(url("http://localhost:5081/").unwrap(), "http://localhost:5081");
+        assert!(url("").unwrap_err().to_string().contains("indexHost"));
+    }
+
+    #[test]
+    fn a_key_is_required_and_never_prints() {
+        let e = spec(serde_json::json!({ "indexHost": "h" })).unwrap_err().to_string();
+        assert!(e.contains("apiKey"), "{e}");
+        let s = spec(serde_json::json!({ "indexHost": "h", "apiKey": "pk-secret" })).unwrap();
+        assert!(!format!("{s:?}").contains("pk-secret"));
+    }
+
+    /// Pinecone lists at most 100 ids a page; the default namespace is the empty
+    /// one, and vectors come only when asked for.
+    #[test]
+    fn a_page_is_at_most_what_pinecone_lists() {
+        let s = spec(serde_json::json!({ "indexHost": "h", "apiKey": "k" })).unwrap();
+        assert_eq!((s.page_size, s.max_pages, s.namespace.as_str(), s.prefix.as_deref(), s.with_vector), (100, 100, "", None, false));
+        let s = spec(serde_json::json!({
+            "indexHost": "h", "apiKey": "k", "pageSize": 500, "maxPages": 3, "namespace": "ns1", "prefix": "doc#", "withVector": true,
+        }))
+        .unwrap();
+        assert_eq!((s.page_size, s.max_pages, s.namespace.as_str(), s.prefix.as_deref(), s.with_vector), (100, 3, "ns1", Some("doc#"), true));
+    }
+}
+
+/// src.pulsar and snk.pulsar: where the topic lives and how a read starts,
+/// worked out before the run.
+mod pulsar {
+    use super::*;
+
+    fn doc_of(nodes: serde_json::Value, edge: (&str, &str)) -> PipelineDoc {
+        serde_json::from_value(serde_json::json!({
+            "nodes": nodes,
+            "edges": [{"id":"e","source":edge.0,"target":edge.1,"data":{"connectionType":"main"}}]
+        }))
+        .unwrap()
+    }
+
+    fn source(props: serde_json::Value) -> Result<crate::plan::PulsarSourceSpec, crate::EngineError> {
+        let doc = doc_of(
+            serde_json::json!([
+                {"id":"p","position":{"x":0,"y":0},"data":{"label":"P","componentId":"src.pulsar","properties": props}},
+                {"id":"o","position":{"x":0,"y":0},"data":{"label":"out","componentId":"snk.csv","properties":{"path":"/tmp/o.csv"}}}
+            ]),
+            ("p", "o"),
+        );
+        Ok(compile(&doc)?
+            .stages
+            .iter()
+            .find_map(|s| match s.runtime.as_ref() {
+                Some(crate::plan::RuntimeSpec::PulsarSource(p)) => Some(p.clone()),
+                _ => None,
+            })
+            .expect("a Pulsar read"))
+    }
+
+    fn sink(props: serde_json::Value) -> Result<crate::plan::PulsarSinkSpec, crate::EngineError> {
+        let doc = doc_of(
+            serde_json::json!([
+                {"id":"s","position":{"x":0,"y":0},"data":{"label":"in","componentId":"src.csv","properties":{"path":"/tmp/i.csv"}}},
+                {"id":"k","position":{"x":0,"y":0},"data":{"label":"K","componentId":"snk.pulsar","properties": props}}
+            ]),
+            ("s", "k"),
+        );
+        Ok(compile(&doc)?
+            .stages
+            .iter()
+            .find_map(|s| match s.runtime.as_ref() {
+                Some(crate::plan::RuntimeSpec::PulsarSink(k)) => Some(k.clone()),
+                _ => None,
+            })
+            .expect("a Pulsar write"))
+    }
+
+    /// A bare name is public/default's, as Pulsar's own clients take it; a topic
+    /// named in full is taken as it is.
+    #[test]
+    fn a_topic_is_read_as_pulsar_names_it() {
+        let path = |topic: &str| {
+            source(serde_json::json!({ "serviceUrl": "http://p:8080", "topic": topic })).map(|s| s.target.topic_path)
+        };
+        for (topic, want) in [
+            ("orders", "persistent/public/default/orders"),
+            ("acme/sales/orders", "persistent/acme/sales/orders"),
+            ("persistent://acme/sales/orders", "persistent/acme/sales/orders"),
+            ("non-persistent://acme/sales/ticks", "non-persistent/acme/sales/ticks"),
+        ] {
+            assert_eq!(path(topic).unwrap(), want, "{topic}");
+        }
+        for bad in ["kafka://acme/sales/orders", "acme/orders", "acme//orders"] {
+            assert!(path(bad).unwrap_err().to_string().contains("topic"), "{bad}");
+        }
+    }
+
+    /// The WebSocket API is served on the broker's HTTP port: an http(s) address
+    /// becomes ws(s), and anything else is refused.
+    #[test]
+    fn the_service_url_becomes_the_websocket_address() {
+        let ws = |url: &str| source(serde_json::json!({ "serviceUrl": url, "topic": "t" })).map(|s| s.target.ws_url);
+        assert_eq!(ws("http://p:8080/").unwrap(), "ws://p:8080");
+        assert_eq!(ws("https://p.example:8443").unwrap(), "wss://p.example:8443");
+        assert_eq!(ws("ws://p:8080").unwrap(), "ws://p:8080");
+        assert!(ws("pulsar://p:6650").unwrap_err().to_string().contains("serviceUrl"));
+    }
+
+    #[test]
+    fn a_read_starts_at_the_oldest_and_resumes_only_when_asked() {
+        let s = source(serde_json::json!({ "serviceUrl": "http://p:8080", "topic": "t" })).unwrap();
+        assert_eq!((s.earliest, s.track_position, s.max_messages, s.idle_ms), (true, false, 1000, 5000));
+        let s = source(serde_json::json!({
+            "serviceUrl": "http://p:8080", "topic": "t", "offset": "latest", "trackOffset": true,
+            "maxRecords": 50, "timeoutMs": 800,
+        }))
+        .unwrap();
+        assert_eq!((s.earliest, s.track_position, s.max_messages, s.idle_ms), (false, true, 50, 800));
+    }
+
+    #[test]
+    fn the_token_never_prints() {
+        let s = sink(serde_json::json!({
+            "serviceUrl": "http://p:8080", "topic": "t", "token": "eyJ-secret", "keyColumn": "id",
+        }))
+        .unwrap();
+        assert!(!format!("{s:?}").contains("eyJ-secret"));
+        assert_eq!(s.key_column.as_deref(), Some("id"));
+        assert!(crate::util::is_secret_prop_key("token"));
+    }
+}
+
+/// src.chroma and snk.chroma: where the collection lives and what a row maps to,
+/// worked out before the run.
+mod chroma {
+    use super::*;
+
+    fn doc_of(nodes: serde_json::Value, edge: (&str, &str)) -> PipelineDoc {
+        serde_json::from_value(serde_json::json!({
+            "nodes": nodes,
+            "edges": [{"id":"e","source":edge.0,"target":edge.1,"data":{"connectionType":"main"}}]
+        }))
+        .unwrap()
+    }
+
+    fn source(props: serde_json::Value) -> Result<crate::plan::ChromaSourceSpec, crate::EngineError> {
+        let doc = doc_of(
+            serde_json::json!([
+                {"id":"c","position":{"x":0,"y":0},"data":{"label":"C","componentId":"src.chroma","properties": props}},
+                {"id":"o","position":{"x":0,"y":0},"data":{"label":"out","componentId":"snk.csv","properties":{"path":"/tmp/o.csv"}}}
+            ]),
+            ("c", "o"),
+        );
+        Ok(compile(&doc)?
+            .stages
+            .iter()
+            .find_map(|s| match s.runtime.as_ref() {
+                Some(crate::plan::RuntimeSpec::ChromaSource(c)) => Some(c.clone()),
+                _ => None,
+            })
+            .expect("a Chroma read"))
+    }
+
+    fn sink(props: serde_json::Value) -> Result<crate::plan::ChromaSinkSpec, crate::EngineError> {
+        let doc = doc_of(
+            serde_json::json!([
+                {"id":"s","position":{"x":0,"y":0},"data":{"label":"in","componentId":"src.csv","properties":{"path":"/tmp/i.csv"}}},
+                {"id":"k","position":{"x":0,"y":0},"data":{"label":"K","componentId":"snk.chroma","properties": props}}
+            ]),
+            ("s", "k"),
+        );
+        Ok(compile(&doc)?
+            .stages
+            .iter()
+            .find_map(|s| match s.runtime.as_ref() {
+                Some(crate::plan::RuntimeSpec::ChromaSink(k)) => Some(k.clone()),
+                _ => None,
+            })
+            .expect("a Chroma write"))
+    }
+
+    /// A local server, and Chroma's own tenant and database, unless the node
+    /// names others, as Chroma Cloud's would.
+    #[test]
+    fn a_local_server_and_chromas_own_tenant_and_database_unless_named() {
+        let local = source(serde_json::json!({ "collection": "docs" })).unwrap();
+        assert_eq!(
+            (local.target.endpoint.as_str(), local.target.tenant.as_str(), local.target.database.as_str()),
+            ("http://localhost:8000", "default_tenant", "default_database")
+        );
+        let cloud = source(serde_json::json!({
+            "collection": "docs", "endpoint": "https://api.trychroma.com/", "tenant": "t1", "database": "prod",
+        }))
+        .unwrap();
+        assert_eq!(
+            (cloud.target.endpoint.as_str(), cloud.target.tenant.as_str(), cloud.target.database.as_str()),
+            ("https://api.trychroma.com", "t1", "prod")
+        );
+    }
+
+    #[test]
+    fn a_collection_is_required_by_both() {
+        assert!(source(serde_json::json!({})).unwrap_err().to_string().contains("collection"));
+        assert!(sink(serde_json::json!({})).unwrap_err().to_string().contains("collection"));
+    }
+
+    /// A metadata filter is a JSON object, checked before the run.
+    #[test]
+    fn a_filter_is_a_json_object() {
+        let c = source(serde_json::json!({ "collection": "docs", "filter": r#"{"category": "x"}"# })).unwrap();
+        assert_eq!(c.filter, Some(serde_json::json!({ "category": "x" })));
+        for bad in ["{category", r#"["x"]"#] {
+            let e = source(serde_json::json!({ "collection": "docs", "filter": bad })).unwrap_err().to_string();
+            assert!(e.contains("filter"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn the_source_reads_pages_without_vectors_unless_asked() {
+        let c = source(serde_json::json!({ "collection": "docs" })).unwrap();
+        assert_eq!((c.page_size, c.max_pages, c.with_vector), (100, 100, false));
+        let c = source(serde_json::json!({ "collection": "docs", "pageSize": 7, "maxPages": 3, "withVector": true })).unwrap();
+        assert_eq!((c.page_size, c.max_pages, c.with_vector), (7, 3, true));
+    }
+
+    #[test]
+    fn a_row_maps_by_its_id_vector_and_document_columns() {
+        let s = sink(serde_json::json!({ "collection": "docs" })).unwrap();
+        assert_eq!((s.id_column.as_str(), s.vector_column.as_str(), s.document_column.as_deref()), ("id", "vector", None));
+        let named = sink(serde_json::json!({
+            "collection": "docs", "idColumn": "doc_id", "vectorColumn": "embedding", "documentColumn": "text",
+        }))
+        .unwrap();
+        assert_eq!(
+            (named.id_column.as_str(), named.vector_column.as_str(), named.document_column.as_deref()),
+            ("doc_id", "embedding", Some("text"))
+        );
+    }
+
+    #[test]
+    fn the_api_key_never_prints() {
+        let c = source(serde_json::json!({ "collection": "docs", "apiKey": "ck-secret" })).unwrap();
+        assert!(!format!("{c:?}").contains("ck-secret"));
+        assert!(crate::util::is_secret_prop_key("apiKey"));
+    }
+}
+
+/// src.excel-online: what a node needs to reach a workbook, worked out before the
+/// run.
+mod excel_online_source {
+    use super::*;
+
+    fn props(extra: serde_json::Value) -> serde_json::Value {
+        let mut p = serde_json::json!({
+            "tenantId": "contoso.onmicrosoft.com", "clientId": "app-id", "clientSecret": "s3cret",
+            "workbook": "https://contoso.sharepoint.com/:x:/s/Finance/EbWhc?e=4Yk6Pq",
+        });
+        for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+            p[k] = v;
+        }
+        p
+    }
+
+    fn spec(props: serde_json::Value) -> Result<crate::plan::ExcelOnlineSourceSpec, crate::EngineError> {
+        let doc: PipelineDoc = serde_json::from_value(serde_json::json!({
+            "nodes": [
+                {"id":"x","position":{"x":0,"y":0},
+                 "data":{"label":"X","componentId":"src.excel-online","properties": props}},
+                {"id":"o","position":{"x":0,"y":0},
+                 "data":{"label":"out","componentId":"snk.csv","properties":{"path":"/tmp/o.csv"}}}
+            ],
+            "edges":[{"id":"e","source":"x","target":"o","data":{"connectionType":"main"}}]
+        }))
+        .unwrap();
+        Ok(compile(&doc)?
+            .stages
+            .iter()
+            .find_map(|s| match s.runtime.as_ref() {
+                Some(crate::plan::RuntimeSpec::ExcelOnlineSource(x)) => Some(x.clone()),
+                _ => None,
+            })
+            .expect("an Excel Online read"))
+    }
+
+    #[test]
+    fn what_cannot_sign_in_or_find_the_workbook_is_refused_before_the_run() {
+        for missing in ["tenantId", "clientId", "clientSecret", "workbook"] {
+            let mut p = props(serde_json::json!({}));
+            p.as_object_mut().unwrap().remove(missing);
+            let e = spec(p).unwrap_err().to_string();
+            assert!(e.contains(missing), "{missing}: {e}");
+        }
+    }
+
+    /// Microsoft's public cloud, unless the node names a national cloud's hosts.
+    #[test]
+    fn the_public_cloud_unless_another_is_named() {
+        let public = spec(props(serde_json::json!({}))).unwrap();
+        assert_eq!(public.login_endpoint, "https://login.microsoftonline.com");
+        assert_eq!(public.graph_endpoint, "https://graph.microsoft.com");
+        let us = spec(props(serde_json::json!({
+            "loginEndpoint": "https://login.microsoftonline.us/", "graphEndpoint": " https://graph.microsoft.us/ ",
+        })))
+        .unwrap();
+        assert_eq!(
+            (us.login_endpoint.as_str(), us.graph_endpoint.as_str()),
+            ("https://login.microsoftonline.us", "https://graph.microsoft.us")
+        );
+    }
+
+    /// The downloaded workbook is read by the props src.excel reads one by, and
+    /// by no other.
+    #[test]
+    fn the_workbook_is_read_by_the_props_src_excel_takes() {
+        let x = spec(props(serde_json::json!({
+            "sheet": "Q3", "range": "A1:D20", "hasHeader": false, "allSheets": false, "sheetColumn": true,
+            "path": "C:/elsewhere.xlsx",
+        })))
+        .unwrap();
+        assert_eq!(
+            x.read,
+            serde_json::json!({ "sheet": "Q3", "range": "A1:D20", "hasHeader": false, "allSheets": false, "sheetColumn": true })
+        );
+    }
+
+    #[test]
+    fn the_secret_never_prints() {
+        let x = spec(props(serde_json::json!({}))).unwrap();
+        assert!(!format!("{x:?}").contains("s3cret"));
+        assert!(crate::util::is_secret_prop_key("clientSecret"));
+    }
+}
+
+/// src.gsheets: what a node needs to reach a sheet, worked out before the run.
+#[cfg(test)]
+mod gsheets_source {
+    use super::*;
+    use crate::plan::GSheetsAuth;
+
+    fn spec(props: serde_json::Value) -> Result<crate::plan::GSheetsSourceSpec, crate::EngineError> {
+        let doc: PipelineDoc = serde_json::from_value(serde_json::json!({
+            "nodes": [
+                {"id":"g","position":{"x":0,"y":0},
+                 "data":{"label":"Sheet","componentId":"src.gsheets","properties": props}},
+                {"id":"k","position":{"x":0,"y":0},
+                 "data":{"label":"out","componentId":"snk.csv","properties":{"path":"/tmp/o.csv"}}}
+            ],
+            "edges":[{"id":"x","source":"g","target":"k","data":{"connectionType":"main"}}]
+        }))
+        .unwrap();
+        let plan = compile(&doc)?;
+        Ok(plan
+            .stages
+            .iter()
+            .find_map(|s| match s.runtime.as_ref() {
+                Some(crate::plan::RuntimeSpec::GSheetsSource(g)) => Some(g.clone()),
+                _ => None,
+            })
+            .expect("a Sheets read"))
+    }
+
+    /// The spreadsheet can be named by the link the browser shows, or by its id.
+    #[test]
+    fn a_spreadsheet_is_named_by_its_link_or_its_id() {
+        let link = spec(serde_json::json!({
+            "spreadsheet": "https://docs.google.com/spreadsheets/d/1AbC_x-9/edit#gid=0", "apiKey": "k",
+        }))
+        .unwrap();
+        assert_eq!(link.spreadsheet_id, "1AbC_x-9");
+        let id = spec(serde_json::json!({ "spreadsheet": " 1AbC_x-9 ", "apiKey": "k" })).unwrap();
+        assert_eq!(id.spreadsheet_id, "1AbC_x-9");
+    }
+
+    /// A key file names its own token endpoint; one that does not gets Google's.
+    #[test]
+    fn a_service_account_key_without_a_token_uri_uses_googles() {
+        let key = serde_json::json!({
+            "client_email": "a@b.iam.gserviceaccount.com",
+            "private_key": "-----BEGIN PRIVATE KEY-----\nx\n-----END PRIVATE KEY-----\n",
+        })
+        .to_string();
+        let s = spec(serde_json::json!({ "spreadsheet": "1x", "serviceAccountKey": key })).unwrap();
+        assert!(matches!(s.auth, GSheetsAuth::ServiceAccount(_)), "{:?}", s.auth);
+        let (email, _, token_uri) = crate::plan::google_service_account(&key).unwrap();
+        assert_eq!(email, "a@b.iam.gserviceaccount.com");
+        assert_eq!(token_uri, "https://oauth2.googleapis.com/token");
+    }
+
+    /// Both key fields are credentials by the engine's own rules, so they are
+    /// masked, kept out of logs and refused by deploy like any other.
+    #[test]
+    fn the_key_fields_are_secrets_by_the_engines_rules() {
+        assert!(crate::util::is_secret_prop_key("serviceAccountKey"));
+        assert!(crate::util::is_secret_prop_key("apiKey"));
+    }
+
+    /// The sink writes as a service account and nothing else: an API key only reads.
+    #[test]
+    fn the_sink_writes_as_a_service_account_and_never_with_an_api_key() {
+        let sink = |props: serde_json::Value| -> Result<crate::plan::GSheetsSinkSpec, crate::EngineError> {
+            let doc: PipelineDoc = serde_json::from_value(serde_json::json!({
+                "nodes": [
+                    {"id":"s","position":{"x":0,"y":0},
+                     "data":{"label":"in","componentId":"src.csv","properties":{"path":"/tmp/i.csv"}}},
+                    {"id":"k","position":{"x":0,"y":0},
+                     "data":{"label":"Sheet","componentId":"snk.gsheets","properties": props}}
+                ],
+                "edges":[{"id":"x","source":"s","target":"k","data":{"connectionType":"main"}}]
+            }))
+            .unwrap();
+            let plan = compile(&doc)?;
+            Ok(plan
+                .stages
+                .iter()
+                .find_map(|s| match s.runtime.as_ref() {
+                    Some(crate::plan::RuntimeSpec::GSheetsSink(g)) => Some(g.clone()),
+                    _ => None,
+                })
+                .expect("a Sheets write"))
+        };
+        let key = serde_json::json!({
+            "client_email": "w@b.iam.gserviceaccount.com",
+            "private_key": "-----BEGIN PRIVATE KEY-----\nx\n-----END PRIVATE KEY-----\n",
+        })
+        .to_string();
+        let s = sink(serde_json::json!({
+            "spreadsheet": "https://docs.google.com/spreadsheets/d/1W/edit", "serviceAccountKey": key,
+        }))
+        .unwrap();
+        assert_eq!(s.spreadsheet_id, "1W");
+        assert_eq!(s.mode, crate::plan::GSheetsWriteMode::Replace, "a new node replaces its range");
+        assert!(s.write_header);
+        assert_eq!(s.range, None, "the first sheet");
+        let no_header = sink(serde_json::json!({ "spreadsheet": "1W", "serviceAccountKey": key, "writeHeader": false }));
+        assert!(!no_header.unwrap().write_header, "a header turned off stays off");
+        let e = sink(serde_json::json!({ "spreadsheet": "1W", "apiKey": "k" })).unwrap_err().to_string();
+        assert!(e.contains("service account") && e.contains("API key"), "{e}");
+        let e = sink(serde_json::json!({ "spreadsheet": "1W", "serviceAccountKey": key, "mode": "upsert" }))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("upsert"), "{e}");
+    }
+
+    /// A key kept in the environment is only there at run time, so planning
+    /// does not try to read it.
+    #[test]
+    fn a_key_from_the_environment_is_read_when_the_run_has_it() {
+        let s = spec(serde_json::json!({ "spreadsheet": "1x", "serviceAccountKey": "${ENV:DUCKLE_TEST_SHEETS_KEY_UNSET}" }));
+        assert!(s.is_ok(), "{:?}", s.err());
+    }
+
+    /// What cannot reach a sheet is refused before the run, and a key file is
+    /// never repeated back in the message.
+    #[test]
+    fn what_cannot_reach_a_sheet_is_refused_before_the_run() {
+        let none = spec(serde_json::json!({ "spreadsheet": "1x" })).unwrap_err().to_string();
+        assert!(none.contains("service account") && none.contains("API key"), "{none}");
+        let no_book = spec(serde_json::json!({ "apiKey": "k" })).unwrap_err().to_string();
+        assert!(no_book.contains("spreadsheet"), "{no_book}");
+        let secret = "-----BEGIN PRIVATE KEY-----\nSECRETBYTES\n-----END PRIVATE KEY-----\n";
+        let no_email = serde_json::json!({ "private_key": secret }).to_string();
+        let e = spec(serde_json::json!({ "spreadsheet": "1x", "serviceAccountKey": no_email }))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("client_email") && !e.contains("SECRETBYTES"), "{e}");
+        let garbage = spec(serde_json::json!({ "spreadsheet": "1x", "serviceAccountKey": "{not json SECRETBYTES" }))
+            .unwrap_err()
+            .to_string();
+        assert!(garbage.contains("service account") && !garbage.contains("SECRETBYTES"), "{garbage}");
+    }
+}
+
 /// The join family declares a `reject` output port and nothing could fill it.
 ///
 /// build_reject_sql is a per-component match and the joins were simply not in
@@ -7507,4 +8542,863 @@ fn a_file_list_with_no_folder_and_no_path_refuses() {
     )
     .expect("a folder is enough");
     assert!(deep.contains("/data/in/**/*.csv"), "{deep}");
+}
+
+mod orc {
+    use super::*;
+    use crate::plan::{OrcCompression, RuntimeSpec};
+
+    fn compiled(nodes: serde_json::Value) -> Result<Vec<RuntimeSpec>, crate::EngineError> {
+        let doc: PipelineDoc = serde_json::from_value(serde_json::json!({
+            "nodes": nodes,
+            "edges": [{"id":"e","source":"a","target":"b","data":{"connectionType":"main"}}]
+        }))
+        .unwrap();
+        Ok(compile(&doc)?.stages.into_iter().filter_map(|s| s.runtime).collect())
+    }
+
+    fn read(props: serde_json::Value) -> Result<Vec<RuntimeSpec>, crate::EngineError> {
+        compiled(serde_json::json!([
+            {"id":"a","position":{"x":0,"y":0},"data":{"label":"A","componentId":"src.orc","properties": props}},
+            {"id":"b","position":{"x":0,"y":0},"data":{"label":"B","componentId":"snk.csv","properties":{"path":"/tmp/b.csv"}}}
+        ]))
+    }
+
+    fn compression(props: serde_json::Value) -> Result<OrcCompression, crate::EngineError> {
+        let specs = compiled(serde_json::json!([
+            {"id":"a","position":{"x":0,"y":0},"data":{"label":"A","componentId":"src.csv","properties":{"path":"/tmp/a.csv"}}},
+            {"id":"b","position":{"x":0,"y":0},"data":{"label":"B","componentId":"snk.orc","properties": props}}
+        ]))?;
+        Ok(specs
+            .into_iter()
+            .find_map(|s| match s {
+                RuntimeSpec::OrcSink(o) => Some(o.compression),
+                _ => None,
+            })
+            .expect("an ORC write"))
+    }
+
+    #[test]
+    fn a_source_reads_the_path_it_is_given() {
+        let specs = read(serde_json::json!({ "path": "/lake/t/*.orc" })).unwrap();
+        assert!(
+            specs.iter().any(|s| matches!(s, RuntimeSpec::OrcSource(o) if o.path == "/lake/t/*.orc" && o.node_id == "a")),
+            "{specs:?}"
+        );
+        let err = read(serde_json::json!({ "path": "  " })).unwrap_err().to_string();
+        assert!(err.contains("path"), "say what is missing: {err}");
+    }
+
+    #[test]
+    fn a_sink_compresses_with_snappy_unless_told_otherwise() {
+        let at = |extra: serde_json::Value| {
+            let mut props = serde_json::json!({ "path": "/tmp/o.orc" });
+            for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+                props[k] = v;
+            }
+            compression(props)
+        };
+        assert_eq!(at(serde_json::json!({})).unwrap(), OrcCompression::Snappy);
+        assert_eq!(at(serde_json::json!({ "compression": "" })).unwrap(), OrcCompression::Snappy);
+        assert_eq!(at(serde_json::json!({ "compression": "zstd" })).unwrap(), OrcCompression::Zstd);
+        assert_eq!(at(serde_json::json!({ "compression": "ZLIB" })).unwrap(), OrcCompression::Zlib);
+        assert_eq!(at(serde_json::json!({ "compression": "lz4" })).unwrap(), OrcCompression::Lz4);
+        assert_eq!(at(serde_json::json!({ "compression": "none" })).unwrap(), OrcCompression::None);
+        // LZO is an ORC codec the writer cannot produce: refused before the run.
+        let err = at(serde_json::json!({ "compression": "lzo" })).unwrap_err().to_string();
+        assert!(err.contains("lzo") && err.contains("snappy"), "name it and the choices: {err}");
+        let err = compression(serde_json::json!({})).unwrap_err().to_string();
+        assert!(err.contains("path"), "say what is missing: {err}");
+    }
+}
+
+mod sqs {
+    use super::*;
+    use crate::plan::RuntimeSpec;
+
+    fn specs(component: &str, props: serde_json::Value) -> Result<Vec<RuntimeSpec>, crate::EngineError> {
+        let node = |id: &str, component: &str, props: serde_json::Value| {
+            serde_json::json!({"id": id, "position": {"x": 0, "y": 0}, "data": {"label": id, "componentId": component, "properties": props}})
+        };
+        let nodes = if component.starts_with("src.") {
+            [node("a", component, props), node("b", "snk.csv", serde_json::json!({ "path": "/tmp/b.csv" }))]
+        } else {
+            [node("a", "src.csv", serde_json::json!({ "path": "/tmp/a.csv" })), node("b", component, props)]
+        };
+        let doc: PipelineDoc = serde_json::from_value(serde_json::json!({
+            "nodes": nodes,
+            "edges": [{"id": "e", "source": "a", "target": "b", "data": {"connectionType": "main"}}]
+        }))
+        .unwrap();
+        Ok(compile(&doc)?.stages.into_iter().filter_map(|s| s.runtime).collect())
+    }
+
+    fn props(queue_url: &str, extra: serde_json::Value) -> serde_json::Value {
+        let mut p = serde_json::json!({
+            "queueUrl": queue_url, "accessKeyId": "AKID", "secretAccessKey": "s3cret", "sessionToken": "t0ken"
+        });
+        for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+            p[k] = v;
+        }
+        p
+    }
+
+    fn source(queue_url: &str, extra: serde_json::Value) -> Result<crate::plan::SqsSourceSpec, crate::EngineError> {
+        Ok(specs("src.sqs", props(queue_url, extra))?
+            .into_iter()
+            .find_map(|s| match s {
+                RuntimeSpec::SqsSource(q) => Some(q),
+                _ => None,
+            })
+            .expect("an SQS read"))
+    }
+
+    const AWS: &str = "https://sqs.eu-west-1.amazonaws.com/123456789012/orders";
+
+    #[test]
+    fn the_region_is_read_from_an_aws_queue_url() {
+        assert_eq!(source(AWS, serde_json::json!({})).unwrap().queue.region, "eu-west-1");
+        assert_eq!(source(AWS, serde_json::json!({ "region": "us-east-2" })).unwrap().queue.region, "us-east-2");
+        let local = "http://localhost:9324/000000000000/orders";
+        let err = source(local, serde_json::json!({})).unwrap_err().to_string();
+        assert!(err.contains("Region"), "{err}");
+        assert_eq!(source(local, serde_json::json!({ "region": "elasticmq" })).unwrap().queue.region, "elasticmq");
+    }
+
+    #[test]
+    fn a_receive_takes_its_numbers_as_written_and_within_what_sqs_allows() {
+        let read = source(AWS, serde_json::json!({})).unwrap();
+        assert_eq!((read.max_messages, read.wait_seconds, read.visibility_timeout), (1000, 1, 600));
+        let read = source(AWS, serde_json::json!({ "maxMessages": "13", "waitSeconds": 0, "visibilityTimeout": " 90 " })).unwrap();
+        assert_eq!((read.max_messages, read.wait_seconds, read.visibility_timeout), (13, 0, 90));
+        for (key, value) in [
+            ("maxMessages", serde_json::json!(0)),
+            ("waitSeconds", serde_json::json!(21)),
+            ("visibilityTimeout", serde_json::json!(43_201)),
+            ("maxMessages", serde_json::json!("lots")),
+        ] {
+            let err = source(AWS, serde_json::json!({ key: value })).unwrap_err().to_string();
+            assert!(err.contains(key), "{key}={value}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_fifo_queue_needs_a_message_group_column() {
+        let fifo = "https://sqs.eu-west-1.amazonaws.com/123456789012/orders.fifo";
+        let err = specs("snk.sqs", props(fifo, serde_json::json!({}))).unwrap_err().to_string();
+        assert!(err.contains("FIFO") && err.contains("group"), "{err}");
+        assert!(specs("snk.sqs", props(fifo, serde_json::json!({ "groupIdColumn": "customer" }))).is_ok());
+        assert!(specs("snk.sqs", props(AWS, serde_json::json!({}))).is_ok(), "a standard queue needs none");
+    }
+
+    #[test]
+    fn no_key_prints() {
+        let printed = format!("{:?}", source(AWS, serde_json::json!({})).unwrap());
+        assert!(!printed.contains("s3cret") && !printed.contains("t0ken"), "{printed}");
+        assert!(printed.contains("AKID"), "the key id is not a secret: {printed}");
+    }
+}
+
+mod trino {
+    use super::*;
+    use crate::plan::{RuntimeSpec, TrinoAuth, TrinoFlavor, TrinoSourceSpec};
+
+    fn read(extra: serde_json::Value) -> Result<TrinoSourceSpec, crate::EngineError> {
+        let mut props = serde_json::json!({ "server": "https://trino.example.com:8443", "user": "ada", "query": "SELECT 1" });
+        for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+            props[k] = v;
+        }
+        let doc: PipelineDoc = serde_json::from_value(serde_json::json!({
+            "nodes": [
+                {"id": "t", "position": {"x": 0, "y": 0}, "data": {"label": "t", "componentId": "src.trino", "properties": props}},
+                {"id": "o", "position": {"x": 0, "y": 0}, "data": {"label": "o", "componentId": "snk.csv", "properties": {"path": "/tmp/o.csv"}}}
+            ],
+            "edges": [{"id": "e", "source": "t", "target": "o", "data": {"connectionType": "main"}}]
+        }))
+        .unwrap();
+        Ok(compile(&doc)?
+            .stages
+            .into_iter()
+            .find_map(|s| match s.runtime {
+                Some(RuntimeSpec::TrinoSource(t)) => Some(t),
+                _ => None,
+            })
+            .expect("a Trino read"))
+    }
+
+    #[test]
+    fn a_query_needs_a_server_a_user_and_its_sql() {
+        for key in ["server", "user", "query"] {
+            let err = read(serde_json::json!({ key: " " })).unwrap_err().to_string();
+            assert!(err.contains(key), "{key}: {err}");
+        }
+        let err = read(serde_json::json!({ "server": "trino here" })).unwrap_err().to_string();
+        assert!(err.contains("not a URL"), "{err}");
+    }
+
+    #[test]
+    fn the_sql_loses_the_semicolon_trino_refuses() {
+        assert_eq!(read(serde_json::json!({ "query": "SELECT 1;  \n" })).unwrap().query, "SELECT 1");
+        assert_eq!(read(serde_json::json!({ "query": "SELECT ';' AS s" })).unwrap().query, "SELECT ';' AS s");
+    }
+
+    #[test]
+    fn a_password_or_a_token_not_both() {
+        assert_eq!(read(serde_json::json!({})).unwrap().auth, TrinoAuth::None);
+        assert_eq!(read(serde_json::json!({ "password": "pw" })).unwrap().auth, TrinoAuth::Password("pw".into()));
+        assert_eq!(read(serde_json::json!({ "accessToken": "jwt" })).unwrap().auth, TrinoAuth::Token("jwt".into()));
+        let err = read(serde_json::json!({ "password": "pw", "accessToken": "jwt" })).unwrap_err().to_string();
+        assert!(err.contains("not both"), "{err}");
+    }
+
+    #[test]
+    fn presto_is_the_one_other_flavor() {
+        assert_eq!(read(serde_json::json!({})).unwrap().flavor, TrinoFlavor::Trino);
+        assert_eq!(read(serde_json::json!({ "flavor": "Presto" })).unwrap().flavor, TrinoFlavor::Presto);
+        let err = read(serde_json::json!({ "flavor": "hive" })).unwrap_err().to_string();
+        assert!(err.contains("hive"), "{err}");
+    }
+
+    #[test]
+    fn no_password_or_token_prints() {
+        let printed = format!("{:?}", read(serde_json::json!({ "password": "s3cret" })).unwrap());
+        assert!(!printed.contains("s3cret"), "{printed}");
+        let printed = format!("{:?}", read(serde_json::json!({ "accessToken": "t0ken" })).unwrap());
+        assert!(!printed.contains("t0ken"), "{printed}");
+    }
+}
+
+mod sqlserver_cdc {
+    use super::*;
+    use crate::plan::{RuntimeSpec, SqlServerCdcSpec};
+
+    fn read(extra: serde_json::Value) -> Result<SqlServerCdcSpec, crate::EngineError> {
+        let mut props = serde_json::json!({
+            "host": "db.example.com", "user": "reader", "password": "s3cret", "database": "shop", "table": "dbo.orders"
+        });
+        for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+            props[k] = v;
+        }
+        let doc: PipelineDoc = serde_json::from_value(serde_json::json!({
+            "nodes": [
+                {"id": "c", "position": {"x": 0, "y": 0}, "data": {"label": "c", "componentId": "src.sqlserver.cdc", "properties": props}},
+                {"id": "o", "position": {"x": 0, "y": 0}, "data": {"label": "o", "componentId": "snk.csv", "properties": {"path": "/tmp/o.csv"}}}
+            ],
+            "edges": [{"id": "e", "source": "c", "target": "o", "data": {"connectionType": "main"}}]
+        }))
+        .unwrap();
+        Ok(compile(&doc)?
+            .stages
+            .into_iter()
+            .find_map(|s| match s.runtime {
+                Some(RuntimeSpec::SqlServerCdc(c)) => Some(c),
+                _ => None,
+            })
+            .expect("a CDC read"))
+    }
+
+    #[test]
+    fn the_table_is_schema_dot_name_and_dbo_by_default() {
+        let spec = read(serde_json::json!({})).unwrap();
+        assert_eq!((spec.schema.as_str(), spec.table.as_str()), ("dbo", "orders"));
+        let spec = read(serde_json::json!({ "table": "[sales].[order lines]" })).unwrap();
+        assert_eq!((spec.schema.as_str(), spec.table.as_str()), ("sales", "order lines"));
+        let spec = read(serde_json::json!({ "table": "orders" })).unwrap();
+        assert_eq!((spec.schema.as_str(), spec.table.as_str()), ("dbo", "orders"));
+        for key in ["table", "host", "user", "database"] {
+            let err = read(serde_json::json!({ key: "" })).unwrap_err().to_string();
+            assert!(err.contains(key), "{key}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_batch_and_a_port_are_whole_numbers_in_range() {
+        let spec = read(serde_json::json!({})).unwrap();
+        assert_eq!((spec.port, spec.batch_size), (1433, 100_000));
+        let spec = read(serde_json::json!({ "port": "14330", "batchSize": 50 })).unwrap();
+        assert_eq!((spec.port, spec.batch_size), (14330, 50));
+        for (key, value) in [("port", serde_json::json!(70_000)), ("batchSize", serde_json::json!(0)), ("port", serde_json::json!("x"))] {
+            let err = read(serde_json::json!({ key: value })).unwrap_err().to_string();
+            assert!(err.contains(key), "{key}={value}: {err}");
+        }
+    }
+
+    #[test]
+    fn no_password_prints() {
+        let printed = format!("{:?}", read(serde_json::json!({})).unwrap());
+        assert!(!printed.contains("s3cret"), "{printed}");
+    }
+}
+
+mod mongo_cdc {
+    use super::*;
+    use crate::plan::{MongoCdcSpec, RuntimeSpec};
+
+    fn read(extra: serde_json::Value) -> Result<MongoCdcSpec, crate::EngineError> {
+        let mut props = serde_json::json!({
+            "uri": "mongodb://reader:s3cret@db.example.com:27017/?replicaSet=rs0", "database": "shop", "collection": "orders"
+        });
+        for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+            props[k] = v;
+        }
+        let doc: PipelineDoc = serde_json::from_value(serde_json::json!({
+            "nodes": [
+                {"id": "c", "position": {"x": 0, "y": 0}, "data": {"label": "c", "componentId": "src.mongodb.cdc", "properties": props}},
+                {"id": "o", "position": {"x": 0, "y": 0}, "data": {"label": "o", "componentId": "snk.csv", "properties": {"path": "/tmp/o.csv"}}}
+            ],
+            "edges": [{"id": "e", "source": "c", "target": "o", "data": {"connectionType": "main"}}]
+        }))
+        .unwrap();
+        Ok(compile(&doc)?
+            .stages
+            .into_iter()
+            .find_map(|s| match s.runtime {
+                Some(RuntimeSpec::MongoCdc(c)) => Some(c),
+                _ => None,
+            })
+            .expect("a change stream read"))
+    }
+
+    #[test]
+    fn a_change_stream_needs_a_uri_a_database_and_a_collection() {
+        let spec = read(serde_json::json!({})).unwrap();
+        assert_eq!((spec.database.as_str(), spec.collection.as_str()), ("shop", "orders"));
+        for key in ["uri", "database", "collection"] {
+            let err = read(serde_json::json!({ key: " " })).unwrap_err().to_string();
+            assert!(err.contains(key), "{key}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_read_takes_its_limits_as_written_and_looks_up_whole_documents_by_default() {
+        let spec = read(serde_json::json!({})).unwrap();
+        assert_eq!((spec.max_events, spec.wait_ms, spec.full_document), (100_000, 1000, true));
+        let spec = read(serde_json::json!({ "maxEvents": "50", "waitMs": 200, "fullDocument": "none" })).unwrap();
+        assert_eq!((spec.max_events, spec.wait_ms, spec.full_document), (50, 200, false));
+        for (key, value) in [
+            ("maxEvents", serde_json::json!(0)),
+            ("waitMs", serde_json::json!(60_001)),
+            ("fullDocument", serde_json::json!("required")),
+        ] {
+            let err = read(serde_json::json!({ key: value })).unwrap_err().to_string();
+            assert!(err.contains(key), "{key}={value}: {err}");
+        }
+    }
+
+    #[test]
+    fn no_password_prints() {
+        let printed = format!("{:?}", read(serde_json::json!({})).unwrap());
+        assert!(!printed.contains("s3cret"), "{printed}");
+        assert!(printed.contains("db.example.com"), "the host is not a secret: {printed}");
+    }
+}
+
+mod servicebus {
+    use super::*;
+    use crate::plan::{RuntimeSpec, ServiceBusSinkSpec, ServiceBusSourceSpec};
+
+    const NAMESPACE: &str = "Endpoint=sb://acme.servicebus.windows.net/;SharedAccessKeyName=listen;SharedAccessKey=k3y+AbC/dEf=";
+
+    fn specs(component: &str, props: serde_json::Value) -> Result<Vec<RuntimeSpec>, crate::EngineError> {
+        let node = |id: &str, component: &str, props: serde_json::Value| {
+            serde_json::json!({"id": id, "position": {"x": 0, "y": 0}, "data": {"label": id, "componentId": component, "properties": props}})
+        };
+        let nodes = if component.starts_with("src.") {
+            [node("a", component, props), node("b", "snk.csv", serde_json::json!({ "path": "/tmp/b.csv" }))]
+        } else {
+            [node("a", "src.csv", serde_json::json!({ "path": "/tmp/a.csv" })), node("b", component, props)]
+        };
+        let doc: PipelineDoc = serde_json::from_value(serde_json::json!({
+            "nodes": nodes,
+            "edges": [{"id": "e", "source": "a", "target": "b", "data": {"connectionType": "main"}}]
+        }))
+        .unwrap();
+        Ok(compile(&doc)?.stages.into_iter().filter_map(|s| s.runtime).collect())
+    }
+
+    fn source(extra: serde_json::Value) -> Result<ServiceBusSourceSpec, crate::EngineError> {
+        let mut props = serde_json::json!({ "connectionString": NAMESPACE, "entity": "orders" });
+        for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+            props[k] = v;
+        }
+        Ok(specs("src.servicebus", props)?
+            .into_iter()
+            .find_map(|s| match s {
+                RuntimeSpec::ServiceBusSource(q) => Some(q),
+                _ => None,
+            })
+            .expect("a Service Bus read"))
+    }
+
+    fn sink(extra: serde_json::Value) -> Result<ServiceBusSinkSpec, crate::EngineError> {
+        let mut props = serde_json::json!({ "connectionString": NAMESPACE, "entity": "orders" });
+        for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+            props[k] = v;
+        }
+        Ok(specs("snk.servicebus", props)?
+            .into_iter()
+            .find_map(|s| match s {
+                RuntimeSpec::ServiceBusSink(q) => Some(q),
+                _ => None,
+            })
+            .expect("a Service Bus write"))
+    }
+
+    #[test]
+    fn the_connection_string_names_the_namespace_and_the_key() {
+        let t = source(serde_json::json!({})).unwrap().target;
+        assert_eq!(t.base_url, "https://acme.servicebus.windows.net");
+        assert_eq!((t.key_name.as_str(), t.key.as_str(), t.entity.as_str()), ("listen", "k3y+AbC/dEf=", "orders"));
+        assert_eq!(t.resource(), "https://acme.servicebus.windows.net/orders");
+        let t = source(serde_json::json!({ "endpoint": "http://127.0.0.1:9000/" })).unwrap().target;
+        assert_eq!(t.base_url, "http://127.0.0.1:9000");
+        for broken in ["SharedAccessKeyName=listen;SharedAccessKey=k", "Endpoint=sb://acme.servicebus.windows.net/;SharedAccessKey=k",
+                       "Endpoint=sb://acme.servicebus.windows.net/;SharedAccessKeyName=listen"] {
+            assert!(source(serde_json::json!({ "connectionString": broken })).is_err(), "{broken}");
+        }
+    }
+
+    #[test]
+    fn a_key_for_one_entity_names_it_and_cannot_reach_another() {
+        let with_path = format!("{NAMESPACE};EntityPath=orders");
+        assert_eq!(source(serde_json::json!({ "connectionString": with_path, "entity": "" })).unwrap().target.entity, "orders");
+        let err = source(serde_json::json!({ "connectionString": with_path, "entity": "invoices" })).unwrap_err().to_string();
+        assert!(err.contains("orders") && err.contains("invoices"), "{err}");
+        let err = source(serde_json::json!({ "entity": "" })).unwrap_err().to_string();
+        assert!(err.contains("queue or topic"), "{err}");
+    }
+
+    #[test]
+    fn a_topic_is_read_through_its_subscription() {
+        let t = source(serde_json::json!({ "entity": "events", "subscription": "audit" })).unwrap().target;
+        assert_eq!(t.receive_path(), "events/subscriptions/audit");
+        assert_eq!(t.resource(), "https://acme.servicebus.windows.net/events", "signed for the topic");
+        let t = sink(serde_json::json!({ "entity": "events", "subscription": "audit" })).unwrap().target;
+        assert_eq!(t.subscription, None, "a send goes to the topic");
+    }
+
+    #[test]
+    fn a_receive_takes_its_options_as_written() {
+        let s = source(serde_json::json!({})).unwrap();
+        assert_eq!((s.max_messages, s.wait_seconds, s.receive_and_delete), (1000, 1, false));
+        let s = source(serde_json::json!({ "maxMessages": "5", "waitSeconds": 0, "receiveMode": "receiveAndDelete" })).unwrap();
+        assert_eq!((s.max_messages, s.wait_seconds, s.receive_and_delete), (5, 0, true));
+        for (key, value) in [("maxMessages", serde_json::json!(0)), ("waitSeconds", serde_json::json!(61)), ("receiveMode", serde_json::json!("peek"))] {
+            let err = source(serde_json::json!({ key: value })).unwrap_err().to_string();
+            assert!(err.contains(key), "{key}={value}: {err}");
+        }
+    }
+
+    #[test]
+    fn no_key_prints() {
+        let printed = format!("{:?}", source(serde_json::json!({})).unwrap());
+        assert!(!printed.contains("k3y"), "{printed}");
+        assert!(printed.contains("listen"), "the key name is not a secret: {printed}");
+    }
+}
+
+mod mqtt {
+    use super::*;
+    use crate::plan::{MqttSinkSpec, MqttSourceSpec, RuntimeSpec};
+    use serde_json::json;
+
+    fn specs(component: &str, props: serde_json::Value) -> Result<Vec<RuntimeSpec>, crate::EngineError> {
+        let node = |id: &str, component: &str, props: serde_json::Value| {
+            json!({"id": id, "position": {"x": 0, "y": 0}, "data": {"label": id, "componentId": component, "properties": props}})
+        };
+        let nodes = if component.starts_with("src.") {
+            [node("a", component, props), node("b", "snk.csv", json!({ "path": "/tmp/b.csv" }))]
+        } else {
+            [node("a", "src.csv", json!({ "path": "/tmp/a.csv" })), node("b", component, props)]
+        };
+        let doc: PipelineDoc = serde_json::from_value(json!({
+            "nodes": nodes,
+            "edges": [{"id": "e", "source": "a", "target": "b", "data": {"connectionType": "main"}}]
+        }))
+        .unwrap();
+        Ok(compile(&doc)?.stages.into_iter().filter_map(|s| s.runtime).collect())
+    }
+
+    fn with(mut props: serde_json::Value, extra: serde_json::Value) -> serde_json::Value {
+        for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+            props[k] = v;
+        }
+        props
+    }
+
+    fn source(extra: serde_json::Value) -> Result<MqttSourceSpec, crate::EngineError> {
+        let props = with(json!({ "url": "mqtt://broker.example.com", "topics": "sensors/#" }), extra);
+        Ok(specs("src.mqtt", props)?
+            .into_iter()
+            .find_map(|s| match s {
+                RuntimeSpec::MqttSource(m) => Some(m),
+                _ => None,
+            })
+            .expect("an MQTT read"))
+    }
+
+    fn sink(extra: serde_json::Value) -> Result<MqttSinkSpec, crate::EngineError> {
+        let props = with(json!({ "url": "mqtt://broker.example.com" }), extra);
+        Ok(specs("snk.mqtt", props)?
+            .into_iter()
+            .find_map(|s| match s {
+                RuntimeSpec::MqttSink(m) => Some(m),
+                _ => None,
+            })
+            .expect("an MQTT write"))
+    }
+
+    #[test]
+    fn a_broker_url_names_its_host_its_port_and_whether_it_is_tls() {
+        for (url, host, port, tls) in [
+            ("mqtt://broker.example.com", "broker.example.com", 1883, false),
+            ("mqtts://broker.example.com", "broker.example.com", 8883, true),
+            ("tcp://10.0.0.5:1884", "10.0.0.5", 1884, false),
+            ("ssl://[::1]:8884", "::1", 8884, true),
+        ] {
+            let c = source(json!({ "url": url })).unwrap().conn;
+            assert_eq!((c.host.as_str(), c.port, c.tls), (host, port, tls), "{url}");
+        }
+        for bad in ["http://broker.example.com", "broker.example.com:1883", "mqtt://", ""] {
+            assert!(source(json!({ "url": bad })).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn topic_filters_are_listed_and_checked() {
+        let s = source(json!({ "topics": "sensors/+/temp, alerts/#\nplant" })).unwrap();
+        assert_eq!(s.topics, ["sensors/+/temp", "alerts/#", "plant"]);
+        for bad in ["a/#/b", "a+", "a/b#", "", " , "] {
+            let err = source(json!({ "topics": bad })).unwrap_err().to_string();
+            assert!(err.contains("topic"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_kept_session_needs_a_client_id() {
+        let err = source(json!({ "persistentSession": true })).unwrap_err().to_string();
+        assert!(err.contains("Client id"), "{err}");
+        let s = source(json!({ "persistentSession": true, "clientId": "plant-7" })).unwrap();
+        assert!(s.persistent_session);
+        assert_eq!(s.conn.client_id.as_deref(), Some("plant-7"));
+    }
+
+    #[test]
+    fn a_read_takes_its_options_as_written() {
+        let s = source(json!({})).unwrap();
+        assert_eq!((s.qos, s.max_messages, s.wait_ms, s.persistent_session), (1, 10_000, 2000, false));
+        assert_eq!(s.conn.client_id, None, "a fresh id each run unless one is set");
+        let s = source(json!({ "qos": "0", "maxMessages": "5", "waitMs": 0 })).unwrap();
+        assert_eq!((s.qos, s.max_messages, s.wait_ms), (0, 5, 0));
+        let err = source(json!({ "qos": "2" })).unwrap_err().to_string();
+        assert!(err.contains("QoS 2"), "{err}");
+        let err = source(json!({ "maxMessages": 0 })).unwrap_err().to_string();
+        assert!(err.contains("maxMessages"), "{err}");
+    }
+
+    #[test]
+    fn a_password_needs_a_user_name() {
+        assert!(source(json!({ "password": "pw" })).is_err());
+        let c = source(json!({ "user": "ada", "password": " pw " })).unwrap().conn;
+        assert_eq!((c.user.as_deref(), c.password.as_deref()), (Some("ada"), Some(" pw ")), "a password is kept as written");
+    }
+
+    #[test]
+    fn a_send_names_one_topic_or_a_column_that_holds_it() {
+        let s = sink(json!({ "topic": "plant/1" })).unwrap();
+        assert_eq!((s.topic.as_deref(), s.topic_column.as_deref(), s.qos, s.retain), (Some("plant/1"), None, 1, false));
+        let s = sink(json!({ "topicColumn": "t", "payloadColumn": "p", "qos": 0, "retain": true })).unwrap();
+        assert_eq!((s.topic_column.as_deref(), s.payload_column.as_deref(), s.qos, s.retain), (Some("t"), Some("p"), 0, true));
+        for bad in [json!({}), json!({ "topic": "plant/+" }), json!({ "topic": "a", "topicColumn": "t" })] {
+            assert!(sink(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn no_password_prints() {
+        let printed = format!("{:?}", source(json!({ "user": "ada", "password": "s3cr3t-pw" })).unwrap());
+        assert!(!printed.contains("s3cr3t"), "{printed}");
+        assert!(printed.contains("ada"), "the user name is not a secret: {printed}");
+    }
+}
+
+mod ldap {
+    use super::*;
+    use crate::plan::{LdapSourceSpec, RuntimeSpec};
+    use serde_json::json;
+
+    fn source(extra: serde_json::Value) -> Result<LdapSourceSpec, crate::EngineError> {
+        let mut props = json!({ "url": "ldap://dc1.corp.example.com", "baseDn": "dc=example,dc=org" });
+        for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+            props[k] = v;
+        }
+        let doc: PipelineDoc = serde_json::from_value(json!({
+            "nodes": [
+                {"id": "a", "position": {"x": 0, "y": 0}, "data": {"label": "a", "componentId": "src.ldap", "properties": props}},
+                {"id": "b", "position": {"x": 0, "y": 0}, "data": {"label": "b", "componentId": "snk.csv", "properties": { "path": "/tmp/b.csv" }}}
+            ],
+            "edges": [{"id": "e", "source": "a", "target": "b", "data": {"connectionType": "main"}}]
+        }))
+        .unwrap();
+        Ok(compile(&doc)?
+            .stages
+            .into_iter()
+            .filter_map(|s| s.runtime)
+            .find_map(|s| match s {
+                RuntimeSpec::LdapSource(l) => Some(l),
+                _ => None,
+            })
+            .expect("an LDAP search"))
+    }
+
+    #[test]
+    fn a_directory_is_reached_with_ldap_or_ldaps() {
+        assert_eq!(source(json!({})).unwrap().url, "ldap://dc1.corp.example.com");
+        assert!(source(json!({ "url": "ldaps://dc1.corp.example.com:636" })).is_ok());
+        for bad in ["http://dc1.corp.example.com", "dc1.corp.example.com:389", ""] {
+            assert!(source(json!({ "url": bad })).is_err(), "{bad}");
+        }
+        assert!(source(json!({ "startTls": true })).unwrap().start_tls);
+        let err = source(json!({ "url": "ldaps://dc1.corp.example.com", "startTls": true })).unwrap_err().to_string();
+        assert!(err.contains("StartTLS"), "{err}");
+    }
+
+    #[test]
+    fn a_bind_takes_a_dn_and_its_password_or_neither() {
+        let s = source(json!({})).unwrap();
+        assert_eq!((s.bind_dn, s.password), (None, None), "anonymous");
+        let s = source(json!({ "bindDn": "reader@corp.example.com", "password": " pw " })).unwrap();
+        assert_eq!((s.bind_dn.as_deref(), s.password.as_deref()), (Some("reader@corp.example.com"), Some(" pw ")), "a password is kept as written");
+        assert!(source(json!({ "password": "pw" })).is_err());
+        assert!(source(json!({ "bindDn": "cn=reader,dc=example,dc=org" })).is_err());
+    }
+
+    #[test]
+    fn a_search_takes_its_options_as_written() {
+        let s = source(json!({})).unwrap();
+        assert_eq!((s.scope.as_str(), s.filter.as_str(), s.page_size), ("sub", "(objectClass=*)", 500));
+        assert!(s.attributes.is_empty(), "every attribute, as JSON");
+        let s = source(json!({ "scope": "one", "filter": "(mail=*)", "pageSize": "50" })).unwrap();
+        assert_eq!((s.scope.as_str(), s.filter.as_str(), s.page_size), ("one", "(mail=*)", 50));
+        for (key, value) in [("scope", json!("subtree")), ("pageSize", json!(0)), ("pageSize", json!(100_001)), ("baseDn", json!(""))] {
+            assert!(source(json!({ key: value })).is_err(), "{key}={value}");
+        }
+    }
+
+    #[test]
+    fn attributes_are_listed_once_each_as_names() {
+        let s = source(json!({ "attributes": "cn, mail\nuserCertificate;binary, 2.5.4.3" })).unwrap();
+        assert_eq!(s.attributes, ["cn", "mail", "userCertificate;binary", "2.5.4.3"]);
+        for bad in ["*", "dn", "cn, CN", "mail@x", "-cn"] {
+            assert!(source(json!({ "attributes": bad })).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn no_password_prints() {
+        let printed = format!("{:?}", source(json!({ "bindDn": "cn=reader", "password": "s3cr3t-pw" })).unwrap());
+        assert!(!printed.contains("s3cr3t"), "{printed}");
+        assert!(printed.contains("cn=reader"), "the bind DN is not a secret: {printed}");
+    }
+}
+
+mod mysql_cdc {
+    use super::*;
+    use crate::plan::{MysqlCdcSpec, RuntimeSpec};
+    use serde_json::json;
+
+    fn spec(extra: serde_json::Value) -> Result<MysqlCdcSpec, crate::EngineError> {
+        let mut props = json!({ "host": "db.example.com", "user": "repl", "password": "pw", "database": "shop", "table": "orders" });
+        for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+            props[k] = v;
+        }
+        let doc: PipelineDoc = serde_json::from_value(json!({
+            "nodes": [
+                {"id": "a", "position": {"x": 0, "y": 0}, "data": {"label": "a", "componentId": "src.mysql.cdc", "properties": props}},
+                {"id": "b", "position": {"x": 0, "y": 0}, "data": {"label": "b", "componentId": "snk.csv", "properties": { "path": "/tmp/b.csv" }}}
+            ],
+            "edges": [{"id": "e", "source": "a", "target": "b", "data": {"connectionType": "main"}}]
+        }))
+        .unwrap();
+        Ok(compile(&doc)?
+            .stages
+            .into_iter()
+            .filter_map(|s| s.runtime)
+            .find_map(|s| match s {
+                RuntimeSpec::MysqlCdc(m) => Some(m),
+                _ => None,
+            })
+            .expect("a MySQL change feed"))
+    }
+
+    #[test]
+    fn a_change_feed_needs_a_host_a_user_a_database_and_a_table() {
+        let s = spec(json!({})).unwrap();
+        assert_eq!((s.host.as_str(), s.port, s.user.as_str(), s.database.as_str(), s.table.as_str()), ("db.example.com", 3306, "repl", "shop", "orders"));
+        assert_eq!(spec(json!({ "user": "", "username": "reader" })).unwrap().user, "reader", "the connection form's key");
+        for key in ["host", "database", "table"] {
+            let err = spec(json!({ key: "" })).unwrap_err().to_string();
+            assert!(err.contains(key) || err.contains("table"), "{key}: {err}");
+        }
+        assert!(spec(json!({ "user": "" })).is_err());
+        assert!(spec(json!({ "port": 70000 })).is_err());
+    }
+
+    #[test]
+    fn a_read_takes_its_options_as_written() {
+        let s = spec(json!({ "password": " pw " })).unwrap();
+        assert_eq!((s.batch_size, s.server_id, s.ssl_mode.as_str(), s.password.as_str()), (100_000, None, "preferred", " pw "));
+        let s = spec(json!({ "batchSize": "50", "serverId": 4_000_000_000_u64, "sslMode": "VERIFY_CA" })).unwrap();
+        assert_eq!((s.batch_size, s.server_id, s.ssl_mode.as_str()), (50, Some(4_000_000_000), "verify_ca"));
+        for (key, value) in [("batchSize", json!(0)), ("serverId", json!(0)), ("serverId", json!(5_000_000_000_u64)), ("sslMode", json!("on"))] {
+            let err = spec(json!({ key: value })).unwrap_err().to_string();
+            assert!(err.contains(key), "{key}={value}: {err}");
+        }
+    }
+
+    #[test]
+    fn no_password_prints() {
+        let printed = format!("{:?}", spec(json!({ "password": "s3cr3t-pw" })).unwrap());
+        assert!(!printed.contains("s3cr3t"), "{printed}");
+        assert!(printed.contains("repl"), "the user is not a secret: {printed}");
+    }
+}
+
+mod arrow_file {
+    use super::*;
+    use crate::plan::{ArrowCompression, ArrowSinkSpec, RuntimeSpec};
+    use serde_json::json;
+
+    fn sink(props: serde_json::Value) -> Result<ArrowSinkSpec, crate::EngineError> {
+        let doc: PipelineDoc = serde_json::from_value(json!({
+            "nodes": [
+                {"id": "a", "position": {"x": 0, "y": 0}, "data": {"label": "a", "componentId": "src.csv", "properties": { "path": "/tmp/a.csv" }}},
+                {"id": "b", "position": {"x": 0, "y": 0}, "data": {"label": "b", "componentId": "snk.arrow", "properties": props}}
+            ],
+            "edges": [{"id": "e", "source": "a", "target": "b", "data": {"connectionType": "main"}}]
+        }))
+        .unwrap();
+        Ok(compile(&doc)?
+            .stages
+            .into_iter()
+            .filter_map(|s| s.runtime)
+            .find_map(|s| match s {
+                RuntimeSpec::ArrowSink(a) => Some(a),
+                _ => None,
+            })
+            .expect("an Arrow write"))
+    }
+
+    #[test]
+    fn a_write_is_a_feather_file_unless_it_asks_for_a_stream() {
+        let s = sink(json!({ "path": "out.arrow" })).unwrap();
+        assert_eq!((s.stream, s.compression), (false, ArrowCompression::None));
+        let s = sink(json!({ "path": "out.arrows", "format": "Stream", "compression": "ZSTD" })).unwrap();
+        assert_eq!((s.stream, s.compression), (true, ArrowCompression::Zstd));
+        assert_eq!(sink(json!({ "path": "o", "compression": "lz4" })).unwrap().compression, ArrowCompression::Lz4);
+        for (key, value) in [("format", "parquet"), ("compression", "snappy")] {
+            let err = sink(json!({ "path": "o", key: value })).unwrap_err().to_string();
+            assert!(err.contains(value), "{key}={value}: {err}");
+        }
+        assert!(sink(json!({ "path": " " })).is_err());
+    }
+}
+
+mod edi {
+    use super::*;
+    use crate::plan::RuntimeSpec;
+    use serde_json::json;
+
+    #[test]
+    fn an_edi_read_needs_a_path() {
+        let doc = |props: serde_json::Value| -> PipelineDoc {
+            serde_json::from_value(json!({
+                "nodes": [
+                    {"id": "a", "position": {"x": 0, "y": 0}, "data": {"label": "a", "componentId": "src.edi", "properties": props}},
+                    {"id": "b", "position": {"x": 0, "y": 0}, "data": {"label": "b", "componentId": "snk.csv", "properties": { "path": "/tmp/b.csv" }}}
+                ],
+                "edges": [{"id": "e", "source": "a", "target": "b", "data": {"connectionType": "main"}}]
+            }))
+            .unwrap()
+        };
+        let plan = compile(&doc(json!({ "path": "inbound/*.edi" }))).unwrap();
+        let spec = plan.stages.into_iter().filter_map(|s| s.runtime).find_map(|s| match s {
+            RuntimeSpec::EdiSource(e) => Some(e),
+            _ => None,
+        });
+        assert_eq!(spec.map(|e| e.path).as_deref(), Some("inbound/*.edi"));
+        assert!(compile(&doc(json!({ "path": "  " }))).is_err());
+    }
+}
+
+mod influxdb {
+    use super::*;
+    use crate::plan::{InfluxSinkSpec, InfluxSourceSpec, RuntimeSpec};
+    use serde_json::json;
+
+    fn compiled(component: &str, props: serde_json::Value) -> Result<Vec<RuntimeSpec>, crate::EngineError> {
+        let node = |id: &str, component: &str, props: serde_json::Value| {
+            json!({"id": id, "position": {"x": 0, "y": 0}, "data": {"label": id, "componentId": component, "properties": props}})
+        };
+        let nodes = if component.starts_with("src.") {
+            [node("a", component, props), node("b", "snk.csv", json!({ "path": "/tmp/b.csv" }))]
+        } else {
+            [node("a", "src.csv", json!({ "path": "/tmp/a.csv" })), node("b", component, props)]
+        };
+        let doc: PipelineDoc = serde_json::from_value(json!({
+            "nodes": nodes,
+            "edges": [{"id": "e", "source": "a", "target": "b", "data": {"connectionType": "main"}}]
+        }))
+        .unwrap();
+        Ok(compile(&doc)?.stages.into_iter().filter_map(|s| s.runtime).collect())
+    }
+
+    fn base(extra: serde_json::Value) -> serde_json::Value {
+        let mut props = json!({ "url": "http://influx.example.com:8181/", "token": " t0k ", "database": "telemetry" });
+        for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+            props[k] = v;
+        }
+        props
+    }
+
+    fn source(extra: serde_json::Value) -> Result<InfluxSourceSpec, crate::EngineError> {
+        Ok(compiled("src.influxdb", base(extra))?.into_iter().find_map(|s| match s {
+            RuntimeSpec::InfluxSource(i) => Some(i),
+            _ => None,
+        }).expect("an InfluxDB read"))
+    }
+
+    fn sink(extra: serde_json::Value) -> Result<InfluxSinkSpec, crate::EngineError> {
+        Ok(compiled("snk.influxdb", base(extra))?.into_iter().find_map(|s| match s {
+            RuntimeSpec::InfluxSink(i) => Some(i),
+            _ => None,
+        }).expect("an InfluxDB write"))
+    }
+
+    #[test]
+    fn a_read_takes_sql_unless_it_asks_for_influxql() {
+        let s = source(json!({ "query": "SELECT 1" })).unwrap();
+        assert_eq!((s.base_url.as_str(), s.token.as_deref(), s.database.as_str(), s.influxql), ("http://influx.example.com:8181", Some(" t0k "), "telemetry", false));
+        assert!(source(json!({ "query": "SELECT 1", "language": "InfluxQL" })).unwrap().influxql);
+        for bad in [json!({ "query": "" }), json!({ "query": "q", "language": "flux" }), json!({ "query": "q", "url": "influx:8181" }), json!({ "query": "q", "database": "" })] {
+            assert!(source(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_write_names_its_measurement_once_and_each_column_once() {
+        let s = sink(json!({ "measurement": "cpu", "tags": "host, region", "timeColumn": "t" })).unwrap();
+        assert_eq!((s.measurement.as_deref(), s.tags.clone(), s.fields.is_empty(), s.time_column.as_deref(), s.precision.as_str()), (Some("cpu"), vec!["host".to_string(), "region".to_string()], true, Some("t"), "ns"));
+        let s = sink(json!({ "measurementColumn": "m", "fields": ["used"], "precision": "MS", "org": "acme" })).unwrap();
+        assert_eq!((s.measurement_column.as_deref(), s.fields.clone(), s.precision.as_str(), s.org.as_deref()), (Some("m"), vec!["used".to_string()], "ms", Some("acme")));
+        for bad in [json!({}), json!({ "measurement": "a", "measurementColumn": "m" }), json!({ "measurement": "a", "tags": "host", "fields": "host" }), json!({ "measurement": "a", "precision": "h" })] {
+            assert!(sink(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn no_token_prints() {
+        let printed = format!("{:?}{:?}", source(json!({ "query": "q", "token": "s3cr3t-t" })).unwrap(), sink(json!({ "measurement": "a", "token": "s3cr3t-t" })).unwrap());
+        assert!(!printed.contains("s3cr3t"), "{printed}");
+    }
 }

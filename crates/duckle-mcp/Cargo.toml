@@ -23,6 +23,9 @@ serde_json = { workspace = true }
 # Names the node/edge and field a malformed pipeline is missing, so an agent
 # can fix it instead of guessing ("nodes[2].data: missing field `label`").
 serde_path_to_error = "0.1"
+# The swarm's model calls (swarm.rs, llm.rs). The engine's own version and
+# features, so the build gains no new crate.
+ureq = { version = "2.10", default-features = false, features = ["tls", "json", "gzip"] }
 
 # Teradata and DB2 (ODBC via odbc-api) are enabled everywhere except macOS, whose
 # cross-arch ODBC driver manager is awkward to link in the release build. On

@@ -16,26 +16,29 @@
   "sidebar": {
     "ariaLabel": "Yan panel",
     "project": "Layihə",
-    "components": "Komponentlər"
+    "components": "Komponentlər",
+    "importJob": "Talend",
+    "importJobTitle": "Talend .item işini idxal et"
   },
   "editorTabs": {
     "ariaLabel": "Redaktor baxışları",
     "canvas": "Kətan",
     "plan": "Plan",
-    "run": "Qaç"
+    "run": "İcra",
+    "history": "Tarixçə"
   },
   "header": {
     "unsavedChanges": "saxlanmamış dəyişikliklər",
     "closeTab": "{{name}}-ni bağlayın",
-    "newPipeline": "Yeni boru kəməri",
+    "newPipeline": "Yeni konveyer",
     "stop": "Dayan",
-    "stopTooltip": "Boru kəmərini dayandırın (F6)",
-    "run": "Qaç",
-    "runTooltip": "Boru kəmərini işə salın (F5)",
+    "stopTooltip": "Konveyeri dayandırın (F6)",
+    "run": "İşə sal",
+    "runTooltip": "Konveyeri işə salın (F5)",
     "save": "Saxla",
     "saveTooltip": "Saxla (Ctrl+S)",
     "validate": "Doğrulayın",
-    "validateTooltip": "Boru kəmərini təsdiqləyin",
+    "validateTooltip": "Konveyeri yoxlayın",
     "autoLayout": "Avtomatik tərtib",
     "more": "Daha çox",
     "moreTooltip": "Daha çox hərəkət",
@@ -46,7 +49,14 @@
     "exportJson": ".etl.json kimi ixrac edin",
     "exportJsonDesc": "Düyünləri + kənarları portativ JSON kimi endirin",
     "importJson": ".etl.json faylını idxal edin...",
-    "importJsonDesc": "Portativ JSON-u yeni boru kəməri kimi açın"
+    "importJsonDesc": "Portativ JSON-u yeni konveyer kimi açın",
+    "live": "Canlı",
+    "liveTooltip": "Canlı önizləmə: düyünü seçəndə və ya redaktə edəndə ona qədər icra edir",
+    "liveOnTooltip": "Canlı önizləmə aktivdir - düyünü seçmək və ya redaktə etmək konveyeri ona qədər icra edir",
+    "generateDocs": "Sənədləşmə yarat",
+    "generateDocsDesc": "Hər addım, parametr və sütunla HTML səhifəsi",
+    "importJob": "Talend işini idxal et...",
+    "importJobDesc": "Talend .item işini konveyerə çevir"
   },
   "palette": {
     "sources": "Mənbələr",
@@ -93,7 +103,7 @@
       "debug": "Debug",
       "routing": "Marşrutlaşdırma",
       "timing": "Zamanlama",
-      "pipelines": "Boru kəmərləri",
+      "pipelines": "Konveyerlər",
       "errorHandling": "Xətanın idarə edilməsi",
       "validation": "Doğrulama",
       "profiling": "Profilləşdirmə",
@@ -117,8 +127,8 @@
     "installCta": "Quraşdırma (~1,1 GB)",
     "installFailedTitle": "Quraşdırma uğursuz oldu",
     "retry": "Yenidən cəhd edin",
-    "emptyTitle": "Boru kəmərini təsvir edin",
-    "emptyHint": "Köməkçi kətana daxil etmək üçün klikləyə biləcəyiniz Ördək boru kəmərini çıxarır.",
+    "emptyTitle": "Konveyeri təsvir edin",
+    "emptyHint": "Köməkçi kətana daxil etmək üçün klikləyə biləcəyiniz Duckle konveyerini çıxarır.",
     "insertIntoCanvas": "Kətana daxil edin",
     "thinking": "Düşünür...",
     "placeholder": "Lazım olanı təsvir edin...",
@@ -147,7 +157,7 @@
     "noSchema": "Hələ sxem yoxdur",
     "noSchemaDesc": "Nümunə datanı burada görmək üçün sxemin avtomatik aşkarlanmasını (Sxem nişanı) işə salın və ya yuxarı axın nodu birləşdirin.",
     "noSample": "Nümunə sıraları yoxdur",
-    "noSampleDescHtml": "Nümunə götürmək üçün Sxem tabında <b>Avtomatik aşkarla</b> üzərinə klikləyin və ya bunu doldurmaq üçün boru xəttini işə salın."
+    "noSampleDescHtml": "Nümunə götürmək üçün Sxem tabında <b>Avtomatik aşkarla</b> üzərinə klikləyin və ya bunu doldurmaq üçün konveyeri işə salın."
   },
   "bottom": {
     "problems": "Problemlər",
@@ -156,24 +166,25 @@
     "expand": "Paneli genişləndirin",
     "collapse": "Paneli yığcamlaşdırın",
     "noProblems": "Heç bir problem aşkarlanmadı",
-    "noProblemsDesc": "Tələb olunan xüsusiyyətlər, sallanan kənarlar, dövrlər və icra xətaları burada üzə çıxır. Siz boru kəmərini redaktə etdikcə doğrulama canlı olaraq həyata keçirilir.",
-    "running": "Qaçış...",
-    "runningDesc": "Boru kəmərinin DuckDB mühərriki vasitəsilə icrası.",
+    "noProblemsDesc": "Tələb olunan xüsusiyyətlər, sallanan kənarlar, dövrlər və icra xətaları burada üzə çıxır. Siz konveyeri redaktə etdikcə doğrulama canlı olaraq həyata keçirilir.",
+    "running": "İcra olunur...",
+    "runningDesc": "Konveyerin DuckDB mühərriki vasitəsilə icrası.",
     "noRunYet": "Hələ çıxış çıxışı yoxdur",
-    "noRunYetDesc": "Boru kəmərini yerinə yetirmək üçün F5 düyməsini basın və ya Run düyməsini basın. Qeydlər, hər node sıra sayıları və icra vaxtları burada axın edir.",
-    "runSucceeded": "Qaçış uğur qazandı",
-    "runFailed": "Qaçış uğursuz oldu",
+    "noRunYetDesc": "Konveyeri icra etmək üçün F5 düyməsini basın və ya İşə sal düyməsini basın. Qeydlər, hər node sıra sayıları və icra vaxtları burada axın edir.",
+    "runSucceeded": "İcra uğurla başa çatdı",
+    "runFailed": "İcra uğursuz oldu",
     "nodesLabel": "qovşaqlar",
     "rowsWritten": "sıralar yazılmışdır",
     "total": "cəmi",
     "preview": "Önizləmə",
     "ready": "[hazır]",
-    "consoleDesc": "İcra jurnalı. Boru kəmərini işə salın və hər mərhələnin statusu, sıra sayı və vaxtı - üstəgəl istənilən səhvlər - burada görünür.",
-    "pipelineFinished": "Boru kəməri tamamlandı",
-    "pipelineLabel": "Boru kəməri"
+    "consoleDesc": "İcra jurnalı. Konveyeri işə salın və hər mərhələnin statusu, sıra sayı və vaxtı - üstəgəl istənilən səhvlər - burada görünür.",
+    "pipelineFinished": "Konveyer tamamlandı",
+    "pipelineLabel": "Konveyer",
+    "dismissError": "Xətanı bağla"
   },
   "status": {
-    "pipelineLabel": "Boru kəməri:",
+    "pipelineLabel": "Konveyer:",
     "untitled": "başlıqsız-1",
     "error": "səhv",
     "errors": "səhvlər",
@@ -197,11 +208,14 @@
     "custom": "Xüsusi",
     "needsConfig": "Tələb olunan sahələr yoxdur - konfiqurasiya etmək üçün Əsas sekmesini açın",
     "disabled": "əlil",
-    "running": "Qaçış",
+    "running": "İcra olunur",
     "failed": "Uğursuz oldu",
     "ok": "OK",
     "colsSingular": "kol",
-    "colsPlural": "cols"
+    "colsPlural": "cols",
+    "rowsSingular": "sətir",
+    "rowsPlural": "sətir",
+    "rowsIn": "{{ms}} ms ərzində {{rows}} {{unit}}"
   },
   "common": {
     "save": "Saxla",
@@ -214,5 +228,29 @@
     "loading": "Yüklənir...",
     "error": "Xəta",
     "success": "Uğur"
+  },
+  "import": {
+    "reportTitle": "İş idxal edildi",
+    "reportCounts": "{{total}} komponentdən {{translated}} çevrildi",
+    "reportNotReady": "Bu konveyer hələ icraya hazır deyil. Əvvəlcə aşağıdakı siyahıya baxın.",
+    "reportClean": "Bütün komponentlər çevrildi və həll edilməmiş heç nə qalmadı.",
+    "reportNeedsAttention": "Diqqət tələb edir ({{n}})",
+    "reportComponentsSeen": "İş faylındakı komponentlər",
+    "failed": "Heç nə idxal edilmədi"
+  },
+  "launcher": {
+    "title": "Əsas səhifə",
+    "goHome": "Əsas səhifə",
+    "subtitle": "Nə etmək istədiyinizi seçin",
+    "subtitleWs": "İş sahəsi: {{name}}",
+    "planned": "Planlaşdırılıb",
+    "showOnStartup": "Duckle açılanda bunu göstər",
+    "readyCount": "{{n}} indi mövcuddur",
+    "groupCount": "{{total}} içindən {{ready}} hazırdır",
+    "group": {
+      "build": "Qurmaq",
+      "operate": "İdarə etmək",
+      "govern": "Nəzarət"
+    }
   }
 }

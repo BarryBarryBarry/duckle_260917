@@ -16,22 +16,25 @@
   "sidebar": {
     "ariaLabel": "Sidebar",
     "project": "Proyecto",
-    "components": "Componentes"
+    "components": "Componentes",
+    "importJob": "Talend",
+    "importJobTitle": "Importar un trabajo .item de Talend"
   },
   "editorTabs": {
     "ariaLabel": "Vistas del editor",
     "canvas": "Lienzo",
     "plan": "Plan",
-    "run": "Ejecutar"
+    "run": "Ejecutar",
+    "history": "Historial"
   },
   "header": {
     "unsavedChanges": "Cambios no guardados",
     "closeTab": "Cerrar {{name}}",
-    "newPipeline": "New pipeline",
+    "newPipeline": "Nuevo pipeline",
     "stop": "Parar",
-    "stopTooltip": "Tubería de parada (F6)",
+    "stopTooltip": "Detener pipeline (F6)",
     "run": "Ejecutar",
-    "runTooltip": "Ejecutar tubería (F5)",
+    "runTooltip": "Ejecutar pipeline (F5)",
     "save": "Guardar",
     "saveTooltip": "Guardar (Ctrl+S)",
     "validate": "Validar",
@@ -46,7 +49,14 @@
     "exportJson": "Exportar como .etl.json",
     "exportJsonDesc": "Descargar nodos + bordes como JSON portátil",
     "importJson": "Importar .etl.json...",
-    "importJsonDesc": "Abrir un JSON portátil como un nuevo canal"
+    "importJsonDesc": "Abrir un JSON portátil como un nuevo pipeline",
+    "live": "En vivo",
+    "liveTooltip": "Vista previa en vivo: ejecuta hasta un nodo al seleccionarlo o editarlo",
+    "liveOnTooltip": "Vista previa en vivo activada - seleccionar o editar un nodo ejecuta el pipeline hasta él",
+    "generateDocs": "Generar documentación",
+    "generateDocsDesc": "Una página HTML con cada paso, ajuste y columna",
+    "importJob": "Importar trabajo de Talend...",
+    "importJobDesc": "Convertir un trabajo .item de Talend en un pipeline"
   },
   "palette": {
     "sources": "Origenes",
@@ -117,8 +127,8 @@
     "installCta": "Instalar (~ 1,1 GB)",
     "installFailedTitle": "Ha fallado la instalación",
     "retry": "Reintentar",
-    "emptyTitle": "Describe un proceso",
-    "emptyHint": "El asistente genera una canalización Otter ETL agent en la que puede hacer clic para insertarla en el lienzo.",
+    "emptyTitle": "Describe un pipeline",
+    "emptyHint": "El asistente genera un pipeline de Otter ETL agent en el que puede hacer clic para insertarlo en el lienzo.",
     "insertIntoCanvas": "Insertar en el lienzo",
     "thinking": "Pensando",
     "placeholder": "\"Describa lo que necesita\"",
@@ -147,7 +157,7 @@
     "noSchema": "Aún no hay ningún esquema",
     "noSchemaDesc": "Ejecute la detección automática del esquema (pestaña Esquema) o conecte un nodo ascendente para ver los datos de ejemplo aquí.",
     "noSample": "Ninguna muestra",
-    "noSampleDescHtml": "Haga clic en <b>Detectar automáticamente</b> en la pestaña Esquema para extraer una muestra o ejecute la canalización para completarla."
+    "noSampleDescHtml": "Haga clic en <b>Detectar automáticamente</b> en la pestaña Esquema para extraer una muestra o ejecute el pipeline para completarla."
   },
   "bottom": {
     "problems": "Problemas",
@@ -156,11 +166,11 @@
     "expand": "Expandir panel",
     "collapse": "Contraer panel",
     "noProblems": "Problemas detectados",
-    "noProblemsDesc": "Las propiedades requeridas, los bordes colgantes, los ciclos y los errores de ejecución aparecen aquí. La validación se ejecuta en vivo a medida que edita la canalización.",
+    "noProblemsDesc": "Las propiedades requeridas, los bordes colgantes, los ciclos y los errores de ejecución aparecen aquí. La validación se ejecuta en vivo a medida que edita el pipeline.",
     "running": "sin problemas",
-    "runningDesc": "Ejecución de la tubería a través del motor DuckDB.",
+    "runningDesc": "Ejecución del pipeline a través del motor DuckDB.",
     "noRunYet": "Aún no hay salida de ejecución",
-    "noRunYetDesc": "Pulse F5 o haga clic en Ejecutar para ejecutar la canalización. Los registros, los recuentos de filas por nodo y los tiempos de ejecución se transmiten aquí.",
+    "noRunYetDesc": "Pulse F5 o haga clic en Ejecutar para ejecutar el pipeline. Los registros, los recuentos de filas por nodo y los tiempos de ejecución se transmiten aquí.",
     "runSucceeded": "Ejecución realizada con éxito",
     "runFailed": "Se produjo un error durante la ejecución",
     "nodesLabel": "nodos",
@@ -168,9 +178,10 @@
     "total": "total",
     "preview": "Vista previa",
     "ready": "Listo",
-    "consoleDesc": "El registro de ejecución. Ejecute una canalización y el estado, el recuento de filas y el tiempo de cada etapa, además de cualquier error, aparecerán aquí.",
-    "pipelineFinished": "Tubería terminada",
-    "pipelineLabel": "Tubería"
+    "consoleDesc": "El registro de ejecución. Ejecute un pipeline y el estado, el recuento de filas y el tiempo de cada etapa, además de cualquier error, aparecerán aquí.",
+    "pipelineFinished": "Pipeline terminado",
+    "pipelineLabel": "Pipeline",
+    "dismissError": "Descartar error"
   },
   "status": {
     "pipelineLabel": "Pipeline:",
@@ -197,11 +208,14 @@
     "custom": "Personalizado",
     "needsConfig": "Faltan campos obligatorios: abra la pestaña Básico para configurar",
     "disabled": "desactivado",
-    "running": "Marcha",
+    "running": "En ejecución",
     "failed": "Error",
     "ok": "OK",
     "colsSingular": "COLLADO",
-    "colsPlural": "Columnas"
+    "colsPlural": "Columnas",
+    "rowsSingular": "fila",
+    "rowsPlural": "filas",
+    "rowsIn": "{{rows}} {{unit}} en {{ms}} ms"
   },
   "common": {
     "save": "Guardar",
@@ -214,5 +228,29 @@
     "loading": "Cargando...",
     "error": "Error",
     "success": "Realizado con éxito"
+  },
+  "import": {
+    "reportTitle": "Trabajo importado",
+    "reportCounts": "{{translated}} de {{total}} componentes convertidos",
+    "reportNotReady": "Este pipeline aún no está listo para ejecutarse. Revisa primero la lista de abajo.",
+    "reportClean": "Todos los componentes convertidos y nada pendiente de resolver.",
+    "reportNeedsAttention": "Requiere atención ({{n}})",
+    "reportComponentsSeen": "Componentes en el archivo del trabajo",
+    "failed": "No se importó nada"
+  },
+  "launcher": {
+    "title": "Inicio",
+    "goHome": "Inicio",
+    "subtitle": "Elige qué quieres hacer",
+    "subtitleWs": "Espacio de trabajo: {{name}}",
+    "planned": "Previsto",
+    "showOnStartup": "Mostrar al abrir Duckle",
+    "readyCount": "{{n}} disponibles ahora",
+    "groupCount": "{{ready}} de {{total}} listos",
+    "group": {
+      "build": "Crear",
+      "operate": "Operar",
+      "govern": "Gobernar"
+    }
   }
 }

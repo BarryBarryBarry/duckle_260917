@@ -2125,6 +2125,25 @@ textarea:focus-visible {
     background: rgba(196, 168, 90, 0.14);
 }
 
+/* A breakpoint on a link: a red dot and its condition. */
+.edge-label-breakpoint {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-family: ui-monospace, 'SF Mono', 'Cascadia Code', Consolas, monospace;
+    font-size: 0.6923rem;
+    color: var(--danger);
+}
+
+.edge-label-breakpoint::before {
+    content: '';
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--danger);
+    box-shadow: 0 0 0 2px var(--bg-1);
+}
+
 .edge-label-cond {
     color: var(--text-3);
     font-size: 0.7692rem;
@@ -2498,10 +2517,15 @@ textarea:focus-visible {
     pointer-events: auto;
 }
 
-/* React Flow nodes set inline visibility:visible, so explicitly hide all
-   children in inactive tabs to prevent canvas nodes bleeding into other views. */
+/* React Flow writes `visibility: visible` and `pointer-events: all` onto every
+   node it has measured, as inline styles, and a value set on an element wins
+   over the `hidden` and `none` it would inherit. So a hidden tab's canvas went
+   on drawing its steps over the tab in front (plainly so over Tests) and
+   catching clicks meant for it. Everything inside an inactive panel is hidden
+   and inert, whatever it says about itself. */
 .tab-panel:not(.tab-panel-active) * {
     visibility: hidden !important;
+    pointer-events: none !important;
 }
 
 /* Empty state ------------------------------------------------------------- */
@@ -4259,6 +4283,292 @@ html[dir='rtl'] .topbar-lang {
 
 .preview-table tr:hover td {
     background: var(--bg-3);
+}
+
+/* #372: the map of a preview's GEOMETRY column, and the row it shares with the table. */
+.preview-table tr.is-selected td,
+.bottom-preview-table tr.is-selected td,
+.dive-table tr.is-selected td {
+    background: var(--accent-soft);
+    color: var(--text-1);
+}
+
+.preview-map-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-left: 8px;
+    padding: 1px 8px;
+    border: 1px solid var(--border-strong);
+    border-radius: 999px;
+    background: var(--bg-3);
+    color: var(--text-2);
+    font: inherit;
+    font-size: 0.7692rem;
+    text-transform: none;
+    letter-spacing: normal;
+    cursor: pointer;
+}
+
+.preview-map-toggle:hover,
+.preview-map-toggle.is-on {
+    border-color: var(--accent);
+    color: var(--text-1);
+}
+
+.geo-map {
+    margin-bottom: 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-2);
+    overflow: hidden;
+}
+
+.geo-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 8px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-1);
+    font-size: 0.8462rem;
+    color: var(--text-2);
+}
+
+.geo-col {
+    font-family: ui-monospace, 'SF Mono', 'Cascadia Code', Consolas, monospace;
+    font-weight: 600;
+    color: var(--text-1);
+}
+
+.geo-col-select,
+.geo-limit input {
+    background: var(--bg-2);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    color: var(--text-1);
+    font: inherit;
+    padding: 1px 4px;
+}
+
+.geo-limit input {
+    width: 70px;
+}
+
+.geo-crs {
+    color: var(--text-3);
+}
+
+.geo-spacer {
+    flex: 1;
+}
+
+.geo-limit {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--text-3);
+}
+
+.geo-load.btn {
+    padding: 2px 8px;
+    font-size: 0.8462rem;
+}
+
+.geo-icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 3px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-3);
+    color: var(--text-2);
+    cursor: pointer;
+}
+
+.geo-icon-btn:hover {
+    border-color: var(--border-bright);
+    color: var(--text-1);
+}
+
+.geo-canvas {
+    position: relative;
+    background: var(--bg-0);
+    cursor: grab;
+    touch-action: none;
+    user-select: none;
+}
+
+.geo-canvas.is-dragging {
+    cursor: grabbing;
+}
+
+.geo-canvas svg {
+    display: block;
+}
+
+/* Strokes stay the same width at every zoom; a point is a round-capped
+   zero-length stroke, so it stays a dot of the same size too. */
+.geo-canvas path {
+    vector-effect: non-scaling-stroke;
+}
+
+.geo-shape {
+    cursor: pointer;
+}
+
+.geo-area {
+    fill: var(--accent-soft);
+    fill-rule: evenodd;
+    stroke: var(--accent);
+    stroke-width: 1.2;
+}
+
+.geo-line {
+    fill: none;
+    stroke: var(--accent);
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+
+/* A wider, invisible copy of each line, so a thin line can be clicked. */
+.geo-hit {
+    fill: none;
+    stroke: transparent;
+    stroke-width: 10;
+    pointer-events: stroke;
+}
+
+.geo-point {
+    fill: none;
+    stroke: var(--accent);
+    stroke-width: 8;
+    stroke-linecap: round;
+}
+
+.geo-shape.is-selected .geo-area {
+    fill: rgba(46, 175, 255, 0.28);
+    stroke: var(--kind-source);
+    stroke-width: 2;
+}
+
+.geo-shape.is-selected .geo-line {
+    stroke: var(--kind-source);
+    stroke-width: 3;
+}
+
+.geo-shape.is-selected .geo-point {
+    stroke: var(--kind-source);
+    stroke-width: 11;
+}
+
+.geo-empty {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 100%;
+    color: var(--text-3);
+    font-size: 0.8462rem;
+}
+
+.geo-cursor {
+    position: absolute;
+    right: 6px;
+    bottom: 6px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: var(--bg-1);
+    color: var(--text-3);
+    font-family: ui-monospace, 'SF Mono', 'Cascadia Code', Consolas, monospace;
+    font-size: 0.7692rem;
+    pointer-events: none;
+}
+
+/* #372: the credit a tile server's terms ask for, kept clear of the cursor readout. */
+.geo-attribution {
+    position: absolute;
+    left: 6px;
+    bottom: 6px;
+    max-width: 60%;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: var(--bg-1);
+    color: var(--text-3);
+    font-size: 0.7692rem;
+    pointer-events: none;
+}
+
+.geo-card {
+    position: absolute;
+    top: 6px;
+    left: 6px;
+    max-width: 60%;
+    max-height: calc(100% - 12px);
+    overflow: auto;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+    box-shadow: var(--shadow-2);
+    font-size: 0.8462rem;
+}
+
+.geo-card-head {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 6px;
+    border-bottom: 1px solid var(--border);
+    color: var(--text-1);
+    font-weight: 600;
+}
+
+.geo-card dl {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 2px 10px;
+    margin: 0;
+    padding: 6px 8px;
+}
+
+.geo-card dt {
+    color: var(--text-3);
+}
+
+.geo-card dd {
+    margin: 0;
+    color: var(--text-1);
+    font-family: ui-monospace, 'SF Mono', 'Cascadia Code', Consolas, monospace;
+    word-break: break-all;
+}
+
+.geo-status {
+    padding: 4px 8px;
+    border-top: 1px solid var(--border);
+    color: var(--text-3);
+    font-size: 0.7692rem;
+}
+
+.bottom-output-stopped-banner {
+    margin: 8px 12px;
+    padding: 8px 12px;
+    border: 1px solid var(--warn);
+    border-radius: var(--radius-sm);
+    background: var(--bg-2);
+    color: var(--text-1);
+    font-size: 0.8462rem;
+}
+
+.bottom-output-stopped-banner code {
+    color: var(--danger);
+}
+
+.bottom-preview-more {
+    padding: 6px 12px;
+    color: var(--text-3);
+    font-size: 0.7692rem;
 }
 
 /* Modal --------------------------------------------------------------------- */
@@ -6307,6 +6617,13 @@ select.modal-select:focus {
     border: 1px solid rgba(255, 77, 109, 0.3);
 }
 
+/* Stopped at a breakpoint: not a failure, and not done either. */
+.bottom-status.status-stopped {
+    background: rgba(251, 191, 36, 0.1);
+    color: var(--warn);
+    border: 1px solid rgba(251, 191, 36, 0.3);
+}
+
 .bottom-output-stat b {
     color: var(--text-1);
     font-variant-numeric: tabular-nums;
@@ -6606,6 +6923,198 @@ select.modal-select:focus {
     height: 18px;
     border-radius: 50%;
     flex-shrink: 0;
+}
+
+/* The rows a step produced, beside its run badge. */
+.node-run-rows {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 0.6923rem;
+    font-family: ui-monospace, 'SF Mono', 'Cascadia Code', Consolas, monospace;
+    color: var(--text-2);
+}
+
+/* Canvas groups: a frame around steps, never part of a run. Open, only the
+   header takes the pointer, so the steps inside stay clickable and a box
+   selection can start inside the frame. */
+.react-flow__node.frame-open {
+    pointer-events: none !important;
+}
+
+.canvas-frame {
+    --frame: var(--accent);
+    position: relative;
+    width: 100%;
+    height: 100%;
+    border: 1.5px dashed var(--frame);
+    border-radius: 12px;
+}
+
+.canvas-frame::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    background: var(--frame);
+    opacity: 0.06;
+    pointer-events: none;
+}
+
+.canvas-frame[data-color='blue'] {
+    --frame: var(--kind-source);
+}
+
+.canvas-frame[data-color='slate'] {
+    --frame: var(--kind-transform);
+}
+
+.canvas-frame[data-color='purple'] {
+    --frame: #a78bfa;
+}
+
+.canvas-frame[data-color='yellow'] {
+    --frame: var(--kind-quality);
+}
+
+.canvas-frame[data-color='red'] {
+    --frame: var(--danger);
+}
+
+.canvas-frame.is-selected {
+    border-style: solid;
+    box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.canvas-frame.is-collapsed {
+    border-style: solid;
+    background: var(--bg-2);
+    box-shadow: var(--shadow-2);
+}
+
+.canvas-frame.is-collapsed::before {
+    opacity: 0.12;
+}
+
+.canvas-frame-head {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 36px;
+    padding: 0 10px 0 6px;
+    pointer-events: all;
+    cursor: grab;
+    color: var(--text-1);
+    font-size: 0.9231rem;
+    font-weight: 650;
+}
+
+.canvas-frame.is-collapsed .canvas-frame-head {
+    height: 100%;
+}
+
+.canvas-frame-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 2px;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--frame);
+    cursor: pointer;
+}
+
+.canvas-frame-toggle:hover {
+    background: var(--bg-3);
+}
+
+.canvas-frame-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.canvas-frame-input {
+    min-width: 0;
+    flex: 1;
+    padding: 2px 6px;
+    border: 1px solid var(--frame);
+    border-radius: 4px;
+    background: var(--bg-1);
+    color: var(--text-1);
+    font: inherit;
+}
+
+.canvas-frame-count {
+    color: var(--text-3);
+    font-size: 0.7692rem;
+    font-weight: 500;
+    white-space: nowrap;
+}
+
+.canvas-frame-status {
+    width: 8px;
+    height: 8px;
+    flex: none;
+    border-radius: 50%;
+}
+
+.canvas-frame-status.is-ok {
+    background: var(--success);
+}
+
+.canvas-frame-status.is-error {
+    background: var(--danger);
+}
+
+.canvas-frame-status.is-running {
+    background: var(--warn);
+}
+
+/* Canvas notes: text on the canvas, never part of a run. */
+.canvas-note {
+    width: 220px;
+    min-height: 56px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--warn) 14%, var(--bg-2));
+    border: 1px solid color-mix(in srgb, var(--warn) 40%, transparent);
+    color: var(--text-1);
+    font-size: 0.8462rem;
+    line-height: 1.45;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+}
+
+.canvas-note.is-selected {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 1px var(--accent);
+}
+
+.canvas-note-text {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+.canvas-note-placeholder {
+    color: var(--text-3);
+    font-style: italic;
+}
+
+.canvas-note-input {
+    display: block;
+    width: 100%;
+    min-height: 72px;
+    padding: 0;
+    resize: vertical;
+    background: transparent;
+    border: none;
+    outline: none;
+    color: inherit;
+    font: inherit;
+    line-height: inherit;
 }
 
 .node-run-badge-running {
@@ -12970,4 +13479,47 @@ select.modal-select:focus {
 }
 .properties .properties-kind-row {
     padding-right: 66px;
+}
+
+/* Recycle bin: one row per deleted batch, with its two actions beside it. */
+.modal.recycle-bin {
+    width: min(640px, 92vw);
+}
+
+.recycle-bin-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    max-height: 50vh;
+    overflow-y: auto;
+}
+
+.recycle-bin-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 0;
+    border-bottom: 1px solid var(--border);
+}
+
+.recycle-bin-what {
+    flex: 1;
+    min-width: 0;
+}
+
+.recycle-bin-name {
+    color: var(--text-1);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.recycle-bin-when {
+    font-size: 0.8462rem;
+    color: var(--text-3);
+}
+
+.recycle-bin-error {
+    color: var(--danger);
+    margin-bottom: 8px;
 }

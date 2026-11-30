@@ -12,6 +12,10 @@ export type ScheduleEdit = {
      * Left out, the values the schedule already has are kept.
      */
     params?: Record<string, string>;
+    /** #296: what becomes of an occurrence that comes due while the last run is still going. */
+    overlap?: Schedule['overlap'];
+    /** #296: what becomes of the cron occurrences missed while the app was closed. */
+    misfire?: Schedule['misfire'];
 };
 
 /**
@@ -45,6 +49,10 @@ export function serverSchedule(s: Schedule | undefined, name: string): Record<st
         ...(s.timezone ? { timezone: s.timezone } : {}),
         ...(s.exclude ? { exclude: s.exclude } : {}),
         ...(s.params ? { params: s.params } : {}),
+        // #296: the server's schedule API takes the policies now; absent keeps its own.
+        ...(s.overlap ? { overlap: s.overlap } : {}),
+        ...(s.misfire ? { misfire: s.misfire } : {}),
+        ...(s.catchup ? { catchup: s.catchup } : {}),
     };
 }
 
@@ -87,5 +95,7 @@ export function scheduleForSave(loaded: Schedule | undefined, edit: ScheduleEdit
         enabled: edit.enabled,
         kind: edit.kind,
         ...(edit.params !== undefined ? { params: edit.params } : {}),
+        ...(edit.overlap !== undefined ? { overlap: edit.overlap } : {}),
+        ...(edit.misfire !== undefined ? { misfire: edit.misfire } : {}),
     };
 }

@@ -1,6 +1,6 @@
 {
   "topbar": {
-    "workspaceTooltip": "Espai de treball: {{camí}}\nFeu clic per canviar",
+    "workspaceTooltip": "Espai de treball: {{path}}\nFeu clic per canviar",
     "activeContextHint": "Context actiu: els camps es poden unir a les seves variables",
     "noContext": "Sense context",
     "git": "Git (espai de treball)",
@@ -10,32 +10,35 @@
     "switchLight": "Canvia al mode de llum",
     "switchDark": "Canvia al mode fosc",
     "themeAriaToggle": "Canvia el tema",
-    "runtime": "temps d'execució: {{nom}}",
+    "runtime": "temps d'execució: {{name}}",
     "languageAriaLabel": "Trieu l'idioma"
   },
   "sidebar": {
     "ariaLabel": "Barra lateral",
     "project": "Projecte",
-    "components": "Components"
+    "components": "Components",
+    "importJob": "Talend",
+    "importJobTitle": "Importa un treball .item de Talend"
   },
   "editorTabs": {
     "ariaLabel": "Visualitzacions de l'editor",
     "canvas": "Tela",
     "plan": "Pla",
-    "run": "Corre"
+    "run": "Execució",
+    "history": "Historial"
   },
   "header": {
     "unsavedChanges": "canvis no desats",
     "closeTab": "Tanca {{name}}",
-    "newPipeline": "Nova canonada",
+    "newPipeline": "Nova canalització",
     "stop": "Atureu-vos",
-    "stopTooltip": "Atura la canonada (F6)",
-    "run": "Corre",
-    "runTooltip": "Executar la canonada (F5)",
+    "stopTooltip": "Atura la canalització (F6)",
+    "run": "Executa",
+    "runTooltip": "Executa la canalització (F5)",
     "save": "Desa",
     "saveTooltip": "Desa (Ctrl+S)",
     "validate": "Valida",
-    "validateTooltip": "Validar la canonada",
+    "validateTooltip": "Valida la canalització",
     "autoLayout": "Disseny automàtic",
     "more": "Més",
     "moreTooltip": "Més accions",
@@ -46,7 +49,14 @@
     "exportJson": "Exporta com a .etl.json",
     "exportJsonDesc": "Baixeu nodes + vores com a JSON portàtil",
     "importJson": "Importa .etl.json...",
-    "importJsonDesc": "Obriu un JSON portàtil com a canalització nova"
+    "importJsonDesc": "Obriu un JSON portàtil com a canalització nova",
+    "live": "En directe",
+    "liveTooltip": "Previsualització en directe: executa fins a un node quan el selecciones o l'edites",
+    "liveOnTooltip": "Previsualització en directe activada - seleccionar o editar un node executa la canalització fins a aquest node",
+    "generateDocs": "Genera la documentació",
+    "generateDocsDesc": "Una pàgina HTML amb cada pas, configuració i columna",
+    "importJob": "Importa un treball de Talend...",
+    "importJobDesc": "Tradueix un treball .item de Talend a una canalització"
   },
   "palette": {
     "sources": "Fonts",
@@ -93,7 +103,7 @@
       "debug": "Depuració",
       "routing": "Encaminament",
       "timing": "Temporització",
-      "pipelines": "Conduccions",
+      "pipelines": "Canalitzacions",
       "errorHandling": "Gestió d'errors",
       "validation": "Validació",
       "profiling": "Elaboració de perfils",
@@ -117,7 +127,7 @@
     "installCta": "Instal·lació (~1,1 GB)",
     "installFailedTitle": "La instal·lació ha fallat",
     "retry": "Torna-ho a provar",
-    "emptyTitle": "Descriu una canonada",
+    "emptyTitle": "Descriu una canalització",
     "emptyHint": "L'assistent genera una canalització Otter ETL agent que podeu fer clic per inserir-la al llenç.",
     "insertIntoCanvas": "Insereix al llenç",
     "thinking": "Pensant...",
@@ -157,8 +167,8 @@
     "collapse": "Redueix el tauler",
     "noProblems": "No s'han detectat problemes",
     "noProblemsDesc": "Aquí apareixen propietats necessàries, vores penjants, cicles i errors d'execució. La validació s'executa en directe mentre editeu la canalització.",
-    "running": "Córrer...",
-    "runningDesc": "Execució de la canonada a través del motor DuckDB.",
+    "running": "S'està executant...",
+    "runningDesc": "Execució de la canalització a través del motor DuckDB.",
     "noRunYet": "Encara no hi ha sortida d'execució",
     "noRunYetDesc": "Premeu F5 o feu clic a Executar per executar la canalització. Aquí es transmeten registres, recomptes de files per node i temps d'execució.",
     "runSucceeded": "La carrera ha estat correcta",
@@ -169,11 +179,12 @@
     "preview": "Vista prèvia",
     "ready": "[preparat]",
     "consoleDesc": "El registre d'execució. Executeu una canalització i l'estat de cada etapa, el recompte de files i el temps (a més dels errors) apareixen aquí.",
-    "pipelineFinished": "Conducte acabat",
-    "pipelineLabel": "Gasoducte"
+    "pipelineFinished": "Canalització acabada",
+    "pipelineLabel": "Canalització",
+    "dismissError": "Descarta l'error"
   },
   "status": {
-    "pipelineLabel": "Conducte:",
+    "pipelineLabel": "Canalització:",
     "untitled": "sense títol-1",
     "error": "error",
     "errors": "errors",
@@ -197,11 +208,14 @@
     "custom": "Personalitzat",
     "needsConfig": "Falten camps obligatoris: obriu la pestanya Bàsic per configurar-lo",
     "disabled": "discapacitat",
-    "running": "Córrer",
+    "running": "En execució",
     "failed": "Ha fallat",
     "ok": "D'acord",
     "colsSingular": "col",
-    "colsPlural": "cols"
+    "colsPlural": "cols",
+    "rowsSingular": "fila",
+    "rowsPlural": "files",
+    "rowsIn": "{{rows}} {{unit}} en {{ms}} ms"
   },
   "common": {
     "save": "Desa",
@@ -214,5 +228,29 @@
     "loading": "Carregant...",
     "error": "Error",
     "success": "Èxit"
+  },
+  "import": {
+    "reportTitle": "Treball importat",
+    "reportCounts": "{{translated}} de {{total}} components traduïts",
+    "reportNotReady": "Aquesta canalització encara no està a punt per executar-se. Revisa primer la llista de sota.",
+    "reportClean": "Tots els components traduïts i res pendent de resoldre.",
+    "reportNeedsAttention": "Cal revisar ({{n}})",
+    "reportComponentsSeen": "Components del fitxer del treball",
+    "failed": "No s'ha importat res"
+  },
+  "launcher": {
+    "title": "Inici",
+    "goHome": "Inici",
+    "subtitle": "Tria què vols fer",
+    "subtitleWs": "Espai de treball: {{name}}",
+    "planned": "Previst",
+    "showOnStartup": "Mostra-ho quan s'obri Duckle",
+    "readyCount": "{{n}} disponibles ara",
+    "groupCount": "{{ready}} de {{total}} a punt",
+    "group": {
+      "build": "Crear",
+      "operate": "Operar",
+      "govern": "Governar"
+    }
   }
 }

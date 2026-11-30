@@ -58,7 +58,7 @@
       "debug": "Felsök",
       "routing": "Routing",
       "timing": "Timing",
-      "pipelines": "Rörledningar",
+      "pipelines": "Pipelines",
       "errorHandling": "Felhantering",
       "validation": "Godkännande",
       "profiling": "Profilering",
@@ -83,7 +83,7 @@
     "installFailedTitle": "Installation av %s misslyckades",
     "retry": "Försök igen",
     "emptyTitle": "Beskriv en pipeline",
-    "emptyHint": "Assistenten matar ut en Otter ETL agent-rörledning som du kan klicka på för att infoga i duken.",
+    "emptyHint": "Assistenten matar ut en Otter ETL agent-pipeline som du kan klicka på för att infoga i duken.",
     "insertIntoCanvas": "Infoga i arbetsytan",
     "thinking": "Tänkande",
     "placeholder": "Beskriv vad du behöver...",
@@ -105,13 +105,16 @@
   "sidebar": {
     "ariaLabel": "Sidofält",
     "project": "Projekt",
-    "components": "Komponenter"
+    "components": "Komponenter",
+    "importJob": "Talend",
+    "importJobTitle": "Importera ett Talend .item-jobb"
   },
   "editorTabs": {
     "ariaLabel": "Redaktörsvyer",
     "canvas": "Duk",
     "plan": "Planera",
-    "run": "Sikt"
+    "run": "Körning",
+    "history": "Historik"
   },
   "header": {
     "unsavedChanges": "osparade ändringar",
@@ -119,7 +122,7 @@
     "newPipeline": "Ny pipeline",
     "stop": "Stopp",
     "stopTooltip": "Stoppa pipeline (F6)",
-    "run": "Sikt",
+    "run": "Kör",
     "runTooltip": "Kör pipeline (F5)",
     "save": "Spara",
     "saveTooltip": "Spara (Ctrl+S)",
@@ -135,7 +138,14 @@
     "exportJson": "Exportera som .etl.json",
     "exportJsonDesc": "Ladda ner noder + kanter som bärbar JSON",
     "importJson": "Importera .etl.json...",
-    "importJsonDesc": "Öppna en bärbar JSON som en ny pipeline"
+    "importJsonDesc": "Öppna en bärbar JSON som en ny pipeline",
+    "live": "Live",
+    "liveTooltip": "Liveförhandsvisning: kör fram till en nod när du markerar eller redigerar den",
+    "liveOnTooltip": "Liveförhandsvisning på - att markera eller redigera en nod kör pipelinen fram till den",
+    "generateDocs": "Generera dokumentation",
+    "generateDocsDesc": "En HTML-sida med varje steg, inställning och kolumn",
+    "importJob": "Importera Talend-jobb...",
+    "importJobDesc": "Översätt ett Talend .item-jobb till en pipeline"
   },
   "properties": {
     "nothingSelected": "Inget valt",
@@ -169,7 +179,7 @@
     "collapse": "Dölj panelen",
     "noProblems": "Inga problem upptäcktes",
     "noProblemsDesc": "Nödvändiga egenskaper, hängande kanter, cykler och exekveringsfel dyker upp här. Validering körs live när du redigerar pipelinen.",
-    "running": "Spring...",
+    "running": "Körs...",
     "runningDesc": "Utför pipelinen genom DuckDB-motorn.",
     "noRunYet": "Ingen körutgång ännu",
     "noRunYetDesc": "Tryck på F5 eller klicka på Kör för att köra pipelinen. Loggar, antal rader per nod och körningstider strömmar här.",
@@ -182,10 +192,11 @@
     "ready": "[redo]",
     "consoleDesc": "Utförandeloggen. Kör en pipeline och varje stegs status, radantal och timing - plus eventuella fel - visas här.",
     "pipelineFinished": "Pipeline färdig",
-    "pipelineLabel": "Rörledning"
+    "pipelineLabel": "Pipeline",
+    "dismissError": "Stäng felet"
   },
   "status": {
-    "pipelineLabel": "Rörledning:",
+    "pipelineLabel": "Pipeline:",
     "untitled": "namnlös-1",
     "error": "fel",
     "errors": "fel",
@@ -209,10 +220,37 @@
     "custom": "Beställnings",
     "needsConfig": "Obligatoriska fält saknas - öppna fliken Grundläggande för att konfigurera",
     "disabled": "funktionshindrade",
-    "running": "Spring",
+    "running": "Körs",
     "failed": "Misslyckades",
     "ok": "OK",
     "colsSingular": "kol",
-    "colsPlural": "cols"
+    "colsPlural": "cols",
+    "rowsSingular": "rad",
+    "rowsPlural": "rader",
+    "rowsIn": "{{rows}} {{unit}} på {{ms}} ms"
+  },
+  "import": {
+    "reportTitle": "Jobb importerat",
+    "reportCounts": "{{translated}} av {{total}} komponenter översatta",
+    "reportNotReady": "Den här pipelinen är inte redo att köras än. Gå igenom listan nedan först.",
+    "reportClean": "Alla komponenter översatta och inget olöst.",
+    "reportNeedsAttention": "Kräver åtgärd ({{n}})",
+    "reportComponentsSeen": "Komponenter i jobbfilen",
+    "failed": "Inget importerades"
+  },
+  "launcher": {
+    "title": "Hem",
+    "goHome": "Hem",
+    "subtitle": "Välj vad du vill göra",
+    "subtitleWs": "Arbetsyta: {{name}}",
+    "planned": "Planerad",
+    "showOnStartup": "Visa detta när Duckle öppnas",
+    "readyCount": "{{n}} tillgängliga nu",
+    "groupCount": "{{ready}} av {{total}} klara",
+    "group": {
+      "build": "Bygg",
+      "operate": "Drift",
+      "govern": "Styrning"
+    }
   }
 }

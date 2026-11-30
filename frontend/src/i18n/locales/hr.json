@@ -16,13 +16,16 @@
   "sidebar": {
     "ariaLabel": "Bočna traka",
     "project": "Projekt",
-    "components": "Komponente"
+    "components": "Komponente",
+    "importJob": "Talend",
+    "importJobTitle": "Uvezi Talend .item posao"
   },
   "editorTabs": {
     "ariaLabel": "Pregledi urednika",
     "canvas": "Platno",
     "plan": "Plan",
-    "run": "Trčanje"
+    "run": "Pokretanje",
+    "history": "Povijest"
   },
   "header": {
     "unsavedChanges": "nespremljene promjene",
@@ -30,7 +33,7 @@
     "newPipeline": "Novi cjevovod",
     "stop": "Stop",
     "stopTooltip": "Zaustavi cjevovod (F6)",
-    "run": "Trčanje",
+    "run": "Pokreni",
     "runTooltip": "Pokreni cjevovod (F5)",
     "save": "Uštedjeti",
     "saveTooltip": "Spremi (Ctrl+S)",
@@ -46,7 +49,14 @@
     "exportJson": "Izvezi kao .etl.json",
     "exportJsonDesc": "Preuzmite čvorove + rubove kao prijenosni JSON",
     "importJson": "Uvezi .etl.json...",
-    "importJsonDesc": "Otvorite prijenosni JSON kao novi cjevovod"
+    "importJsonDesc": "Otvorite prijenosni JSON kao novi cjevovod",
+    "live": "Uživo",
+    "liveTooltip": "Pregled uživo: pokreni do čvora kad ga odabereš ili urediš",
+    "liveOnTooltip": "Pregled uživo uključen - odabir ili uređivanje čvora pokreće pipeline do njega",
+    "generateDocs": "Generiraj dokumentaciju",
+    "generateDocsDesc": "HTML stranica sa svakim korakom, postavkom i stupcem",
+    "importJob": "Uvezi Talend posao...",
+    "importJobDesc": "Pretvori Talend .item posao u pipeline"
   },
   "palette": {
     "sources": "Izvori",
@@ -157,11 +167,11 @@
     "collapse": "Sažmi ploču",
     "noProblems": "Nikakvi problemi nisu otkriveni",
     "noProblemsDesc": "Ovdje se pojavljuju potrebna svojstva, viseći rubovi, ciklusi i pogreške u izvršenju. Provjera valjanosti radi uživo dok uređujete cjevovod.",
-    "running": "Trčanje...",
+    "running": "Izvodi se...",
     "runningDesc": "Izvršavanje cjevovoda kroz DuckDB motor.",
     "noRunYet": "Još nema rezultata rada",
     "noRunYetDesc": "Pritisnite F5 ili kliknite Pokreni da biste izvršili cjevovod. Zapisi, brojevi redaka po čvorovima i vremena izvršenja prikazuju se ovdje.",
-    "runSucceeded": "Trčanje je uspjelo",
+    "runSucceeded": "Izvođenje je uspjelo",
     "runFailed": "Izvođenje nije uspjelo",
     "nodesLabel": "čvorovi",
     "rowsWritten": "redovi napisani",
@@ -170,7 +180,8 @@
     "ready": "[spreman]",
     "consoleDesc": "Dnevnik izvršenja. Pokrenite cjevovod i ovdje će se pojaviti status svake faze, broj redaka i vrijeme - plus sve pogreške.",
     "pipelineFinished": "Cjevovod završen",
-    "pipelineLabel": "Cjevovod"
+    "pipelineLabel": "Cjevovod",
+    "dismissError": "Zatvori pogrešku"
   },
   "status": {
     "pipelineLabel": "Cjevovod:",
@@ -197,11 +208,14 @@
     "custom": "Običaj",
     "needsConfig": "Nedostaju obavezna polja - otvorite karticu Osnovno za konfiguraciju",
     "disabled": "onemogućeno",
-    "running": "Trčanje",
+    "running": "Izvodi se",
     "failed": "neuspješno",
     "ok": "U REDU",
     "colsSingular": "kol",
-    "colsPlural": "cols"
+    "colsPlural": "cols",
+    "rowsSingular": "redak",
+    "rowsPlural": "redaka",
+    "rowsIn": "{{rows}} {{unit}} za {{ms}} ms"
   },
   "common": {
     "save": "Uštedjeti",
@@ -214,5 +228,29 @@
     "loading": "Učitavanje...",
     "error": "Greška",
     "success": "Uspjeh"
+  },
+  "import": {
+    "reportTitle": "Posao uvezen",
+    "reportCounts": "Pretvoreno {{translated}} od {{total}} komponenti",
+    "reportNotReady": "Ovaj pipeline još nije spreman za pokretanje. Najprije prođi kroz popis u nastavku.",
+    "reportClean": "Sve komponente su pretvorene i ništa nije ostalo neriješeno.",
+    "reportNeedsAttention": "Treba pažnju ({{n}})",
+    "reportComponentsSeen": "Komponente u datoteci posla",
+    "failed": "Ništa nije uvezeno"
+  },
+  "launcher": {
+    "title": "Početna",
+    "goHome": "Početna",
+    "subtitle": "Odaberi što želiš napraviti",
+    "subtitleWs": "Radni prostor: {{name}}",
+    "planned": "Planirano",
+    "showOnStartup": "Prikaži ovo kad se Duckle otvori",
+    "readyCount": "{{n}} dostupno sada",
+    "groupCount": "{{ready}} od {{total}} spremno",
+    "group": {
+      "build": "Izrada",
+      "operate": "Rad",
+      "govern": "Upravljanje"
+    }
   }
 }

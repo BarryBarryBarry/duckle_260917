@@ -14,7 +14,13 @@ import type { TimelineEntry } from './run-timeline';
  * #317: what a run carries besides its graph - the pipeline's own top-level
  * fields, and the declared parameters' values for the engine to check and apply.
  */
-export type RunInput = { fields?: PipelineRunFields; params?: Record<string, string> };
+export type RunInput = {
+    fields?: PipelineRunFields;
+    params?: Record<string, string>;
+    /** #372: rows a run-to-here keeps for its target, so the map can draw more
+     *  than the 100 every step keeps. Ignored by a full run. */
+    previewRows?: number;
+};
 
 type AutodetectPayload = {
     columns: Column[];
@@ -121,6 +127,23 @@ export type NodePreview = {
     node_id: string;
     columns: Column[];
     rows: Record<string, unknown>[];
+    /** Each column's DuckDB type as DESCRIBE printed it, aligned with `columns`;
+     *  a geometry's CRS is written there, as GEOMETRY('EPSG:4326'). */
+    sql_types?: string[];
+};
+
+/** A link's rows from a port other than `main`; `node_id` is the step the link leaves. */
+export type LinkPreview = NodePreview & { port: string };
+
+/** A breakpoint that matched: its link, condition, how many rows matched and the first of them. */
+export type BreakpointHit = {
+    edge_id: string;
+    source: string;
+    target: string;
+    port: string;
+    condition: string;
+    matched: number;
+    preview: NodePreview;
 };
 
 export type RunLogLine = {
@@ -130,10 +153,16 @@ export type RunLogLine = {
 };
 
 export type RunResult = {
-    status: 'ok' | 'error' | 'cancelled';
+    /** 'stopped': an editor run stopped at a breakpoint on a link (see stopped_at). */
+    status: 'ok' | 'error' | 'cancelled' | 'stopped';
     duration_ms: number;
     nodes: Record<string, NodeRunStatus>;
     preview: NodePreview[];
+    /** The rows a link carried when they are not its step's own preview: what a
+     *  reject, filter or switch-case port sent on. */
+    link_previews?: LinkPreview[];
+    /** Where an editor run stopped at a breakpoint, and the rows that matched. */
+    stopped_at?: BreakpointHit;
     error?: string;
     /** Coarse bucket of `error` (see NodeRunStatus.category). */
     category?: string;
@@ -199,6 +228,7 @@ async function runViaSse(
     workspacePath?: string | null,
     targetNodeId?: string,
     params?: Record<string, string>,
+    previewRows?: number,
 ): Promise<RunResult | null> {
     const fail = (error: string): RunResult => ({
         status: 'error',
@@ -219,6 +249,7 @@ async function runViaSse(
                 // Present for run-to-here (partial); omitted/null = full run.
                 targetNodeId: targetNodeId ?? null,
                 params: params ?? null,
+                previewRows: previewRows ?? null,
             }),
         });
         if (!res.ok) {
@@ -325,13 +356,23 @@ export async function runPipelinePartial(
     // Web edition: run-to-here streams over SSE like a full run, passing the
     // target node so the server runs only the subgraph up to it.
     if (isWebBackend()) {
-        return runViaSse(pipeline, onEvent, pipelineId, pipelineName, workspacePath, targetNodeId, input?.params);
+        return runViaSse(
+            pipeline,
+            onEvent,
+            pipelineId,
+            pipelineName,
+            workspacePath,
+            targetNodeId,
+            input?.params,
+            input?.previewRows,
+        );
     }
     const channel = new Channel<PipelineEvent>();
     if (onEvent) channel.onmessage = onEvent;
     try {
         return await invoke<RunResult>('run_pipeline_partial', {
             params: input?.params ?? null,
+            previewRows: input?.previewRows ?? null,
             pipeline,
             targetNodeId,
             onEvent: channel,
@@ -1677,6 +1718,7 @@ export type Schedule = {
     exclude?: { weekdays?: string[]; dates?: string[] };
     misfire?: 'skip' | 'latest' | 'all';
     catchup?: { maxCatchupRuns: number; maxCatchupAgeDays: number };
+    overlap?: 'skip' | 'queue' | 'replace' | 'allow';
     /**
      * #317: the parameter values this schedule's runs are given, checked against the
      * pipeline's declared contract. Absent means "this save did not say", which the
@@ -2064,11 +2106,15 @@ export async function settingsSetMemoryLimit(workspace: string, mb: number | nul
 
 // ---- Power mode ---------------------------------------------------------
 
+/** GPU acceleration through NVIDIA Sirius: `null` is the default, auto. */
+export type GpuMode = 'auto' | 'on' | 'off';
+
 /** Throughput settings for a workspace. `cpuCount` is reported, not settable. */
 export type PowerConfig = {
     maxConcurrentRuns: number | null;
     memoryLimitMb: number | null;
     spillDir: string | null;
+    gpu: GpuMode | null;
     cpuCount: number;
 };
 
@@ -2078,6 +2124,7 @@ export async function settingsGetPower(workspace: string): Promise<PowerConfig> 
         maxConcurrentRuns: null,
         memoryLimitMb: null,
         spillDir: null,
+        gpu: null,
         cpuCount: 1,
     };
     if (!workspace) return empty;
@@ -2100,7 +2147,31 @@ export async function settingsSetPower(workspace: string, cfg: Omit<PowerConfig,
         maxConcurrentRuns: cfg.maxConcurrentRuns,
         memoryLimitMb: cfg.memoryLimitMb,
         spillDir: cfg.spillDir,
+        gpu: cfg.gpu,
     });
+}
+
+/**
+ * Whether runs on this machine can use the GPU, and why not when they cannot.
+ * `state` is `ready` when NVIDIA Sirius loaded and took over execution,
+ * `unavailable` when something stops it (`reason` says what), and `off` when
+ * the setting is off.
+ */
+export type GpuStatus = {
+    mode: GpuMode;
+    state: 'ready' | 'unavailable' | 'off';
+    reason: string | null;
+    backend: string | null;
+    cudaVersion: string | null;
+};
+
+/**
+ * Check the GPU as the next run would. On Linux with an NVIDIA driver this
+ * loads Sirius once, which downloads its GPU backend the first time; `recheck`
+ * discards the answer this process remembered and looks again.
+ */
+export async function gpuStatus(recheck = false): Promise<GpuStatus> {
+    return await invoke<GpuStatus>('gpu_status', { recheck });
 }
 
 /** #143: read whether this workspace allows loading unsigned DuckDB extensions. */

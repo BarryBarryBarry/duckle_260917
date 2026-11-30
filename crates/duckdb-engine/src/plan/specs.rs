@@ -101,6 +101,19 @@ pub struct DeltaSinkSpec {
     /// Partition columns for a table this sink creates. An existing table
     /// keeps the partitioning it was made with.
     pub partition_by: Vec<String>,
+    /// append | upsert | update | delete. A local append goes through DuckDB's
+    /// delta extension; every other write goes through the duckle-delta sidecar
+    /// (delta-rs), because the extension can only INSERT and only locally.
+    pub mode: String,
+    /// The key for upsert, update and delete (`conflictColumns`).
+    pub keys: Vec<String>,
+    /// With upsert: a row whose value here is `delete_value` deletes the matching
+    /// row instead. A control column: never written to the table.
+    pub delete_column: Option<String>,
+    pub delete_value: Option<String>,
+    /// delta-rs storage options for a table on object storage (azure_client_id,
+    /// aws_region, ...). The runner's AZURE_* / AWS_* / GOOGLE_* variables apply too.
+    pub storage_options: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -486,6 +499,104 @@ pub struct KafkaSinkSpec {
     pub batch_size: usize,
 }
 
+/// src.gsheets: read a range of a Google Sheet through the Sheets API.
+#[derive(Debug, Clone)]
+pub struct GSheetsSourceSpec {
+    pub node_id: String,
+    pub spreadsheet_id: String,
+    /// A1 notation. None reads the first sheet.
+    pub range: Option<String>,
+    /// The first row names the columns.
+    pub has_header: bool,
+    pub auth: GSheetsAuth,
+    /// The API's base URL: `https://sheets.googleapis.com` unless set.
+    pub endpoint: String,
+}
+
+/// snk.gsheets: write the upstream rows into a Google Sheet through the Sheets API.
+#[derive(Clone)]
+pub struct GSheetsSinkSpec {
+    pub from_view: String,
+    pub spreadsheet_id: String,
+    /// A1 notation of where the rows go. None writes to the first sheet.
+    pub range: Option<String>,
+    pub mode: GSheetsWriteMode,
+    /// A header row first, in replace mode. Append never writes one.
+    pub write_header: bool,
+    /// A service account's key file, as given, read at run time. Writing needs
+    /// an account: an API key only reads.
+    pub service_account_key: String,
+    /// The API's base URL: `https://sheets.googleapis.com` unless set.
+    pub endpoint: String,
+}
+
+/// Written by hand so a plan printed for a person never carries the key.
+impl std::fmt::Debug for GSheetsSinkSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GSheetsSinkSpec")
+            .field("from_view", &self.from_view)
+            .field("spreadsheet_id", &self.spreadsheet_id)
+            .field("range", &self.range)
+            .field("mode", &self.mode)
+            .field("write_header", &self.write_header)
+            .field("service_account_key", &"***")
+            .field("endpoint", &self.endpoint)
+            .finish()
+    }
+}
+
+/// How snk.gsheets writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GSheetsWriteMode {
+    /// Clear the range, then write a header and the rows.
+    Replace,
+    /// Add the rows below the table already there, inserting rows so nothing
+    /// under it is written over.
+    Append,
+}
+
+/// Who reads the sheet.
+#[derive(Clone)]
+pub enum GSheetsAuth {
+    /// A service account's key file, as given. It is read at run time, since a
+    /// `${ENV:...}` in it is only filled in by then; a token is minted per run
+    /// from a JWT its private key signs.
+    ServiceAccount(String),
+    /// An API key, for a sheet anyone with the link can view.
+    ApiKey(String),
+}
+
+/// Written by hand so a plan printed for a person never carries a key.
+impl std::fmt::Debug for GSheetsAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GSheetsAuth::ServiceAccount(_) => f.write_str("ServiceAccount(***)"),
+            GSheetsAuth::ApiKey(_) => f.write_str("ApiKey(***)"),
+        }
+    }
+}
+
+/// snk.kinesis: put each upstream row into a Kinesis data stream as one record,
+/// its data the row as JSON, with PutRecords over HTTP + SigV4 (src.kinesis's
+/// signing). The records a call has refused are sent again; any still refused
+/// fail the run.
+#[derive(Debug, Clone)]
+pub struct KinesisSinkSpec {
+    pub from_view: String,
+    pub region: String,
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub session_token: Option<String>,
+    pub stream_name: String,
+    /// The column whose value is each record's partition key. Empty spreads the
+    /// records over the shards by their position.
+    pub partition_key_column: String,
+    /// Where PutRecords goes. Empty is the region's own endpoint.
+    pub endpoint: String,
+    /// Records per call: at most 500, what one PutRecords call takes.
+    pub batch_size: usize,
+}
+
 /// src.kafka / src.redpanda: batch-consume up to `max_records`
 /// messages from a single partition starting at `start_offset`
 /// (negative = read from earliest). Emits {offset, key, value, timestamp_ms}
@@ -504,6 +615,10 @@ pub struct KafkaSourceSpec {
     pub bootstrap_servers: String,
     pub topic: String,
     pub partition_id: i32,
+    /// Read every partition the topic has, in turn, rather than `partition_id`
+    /// alone. Each record then carries its partition, `max_records` covers
+    /// them together, and the resume point is kept per partition.
+    pub all_partitions: bool,
     pub start_offset: i64,
     pub max_records: u64,
     /// Remember where this node got to, and resume there next run.
@@ -678,6 +793,8 @@ pub struct HtmlSourceSpec {
     /// #256: per-node transport (proxy, timeouts, User-Agent), usually filled
     /// from a saved `http` connection. None uses the shared default agent.
     pub transport: Option<crate::tls::HttpTransport>,
+    /// #256: requests per second, and whether to keep the server's cookies.
+    pub pacing: crate::tls::HttpPacing,
     pub node_id: String,
     /// A local filesystem path, or an `http(s)://` URL fetched through the
     /// shared proxy- and CA-aware agent.
@@ -798,6 +915,484 @@ pub struct AvroSinkSpec {
 pub struct QvdSinkSpec {
     pub from_view: String,
     pub path: String,
+}
+
+/// src.orc: read Apache ORC files with `orc-rust`, through a Parquet temp file
+/// into DuckDB, as src.gizmosql does. Each file carries its own schema.
+#[derive(Debug, Clone)]
+pub struct OrcSourceSpec {
+    pub node_id: String,
+    /// One file, or a pattern (`*`, `?`, `[`) naming several with the same columns.
+    pub path: String,
+}
+
+/// snk.orc: write the upstream rows as one ORC file. DuckDB copies them to a
+/// Parquet temp file first, so the columns arrive typed.
+#[derive(Debug, Clone)]
+pub struct OrcSinkSpec {
+    pub from_view: String,
+    pub path: String,
+    pub compression: OrcCompression,
+}
+
+/// The codecs `orc-rust` can write. ORC also defines LZO, which it cannot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrcCompression {
+    None,
+    Snappy,
+    Zstd,
+    Zlib,
+    Lz4,
+}
+
+/// An Amazon SQS queue and the keys to sign for it (src.sqs and snk.sqs).
+#[derive(Clone)]
+pub struct SqsQueue {
+    pub queue_url: String,
+    pub region: String,
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub session_token: Option<String>,
+}
+
+impl std::fmt::Debug for SqsQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqsQueue")
+            .field("queue_url", &self.queue_url)
+            .field("region", &self.region)
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &"***")
+            .field("session_token", &self.session_token.as_ref().map(|_| "***"))
+            .finish()
+    }
+}
+
+/// src.sqs: receive messages, at most `max_messages`, ten a call. They stay
+/// hidden for `visibility_timeout` seconds and are deleted once the run succeeds.
+#[derive(Debug, Clone)]
+pub struct SqsSourceSpec {
+    pub node_id: String,
+    pub queue: SqsQueue,
+    pub max_messages: usize,
+    pub wait_seconds: u32,
+    pub visibility_timeout: u32,
+}
+
+/// snk.sqs: each upstream row as one message: the row as JSON, or one column.
+#[derive(Debug, Clone)]
+pub struct SqsSinkSpec {
+    pub from_view: String,
+    pub queue: SqsQueue,
+    pub body_column: Option<String>,
+    /// For a FIFO queue, which needs one.
+    pub group_id_column: Option<String>,
+    pub deduplication_id_column: Option<String>,
+}
+
+/// The server src.trino talks to. Presto speaks the same protocol under its
+/// own header names; Starburst is Trino.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrinoFlavor {
+    Trino,
+    Presto,
+}
+
+impl TrinoFlavor {
+    pub fn header_prefix(self) -> &'static str {
+        match self {
+            TrinoFlavor::Trino => "X-Trino-",
+            TrinoFlavor::Presto => "X-Presto-",
+        }
+    }
+}
+
+/// How src.trino signs in: not at all, with a password (HTTP Basic), or with a
+/// bearer token (OAuth2 or JWT).
+#[derive(Clone, PartialEq, Eq)]
+pub enum TrinoAuth {
+    None,
+    Password(String),
+    Token(String),
+}
+
+impl std::fmt::Debug for TrinoAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            TrinoAuth::None => "None",
+            TrinoAuth::Password(_) => "Password(***)",
+            TrinoAuth::Token(_) => "Token(***)",
+        })
+    }
+}
+
+/// An Azure Service Bus queue or topic, and the SAS key to sign for it.
+#[derive(Clone)]
+pub struct ServiceBusTarget {
+    /// https://<namespace>, or the endpoint a node names.
+    pub base_url: String,
+    pub key_name: String,
+    pub key: String,
+    /// A queue, or a topic.
+    pub entity: String,
+    /// The subscription to read, for a topic.
+    pub subscription: Option<String>,
+}
+
+impl ServiceBusTarget {
+    /// What a SAS token is signed for: the queue or topic.
+    pub fn resource(&self) -> String {
+        format!("{}/{}", self.base_url, self.entity)
+    }
+
+    /// Where messages are received from: the queue, or the topic's subscription.
+    pub fn receive_path(&self) -> String {
+        match &self.subscription {
+            Some(s) => format!("{}/subscriptions/{}", self.entity, s),
+            None => self.entity.clone(),
+        }
+    }
+}
+
+impl std::fmt::Debug for ServiceBusTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceBusTarget")
+            .field("base_url", &self.base_url)
+            .field("key_name", &self.key_name)
+            .field("key", &"***")
+            .field("entity", &self.entity)
+            .field("subscription", &self.subscription)
+            .finish()
+    }
+}
+
+/// src.servicebus: receive up to `max_messages`, one a call, under a peek-lock
+/// completed after the run succeeds, or removed as read.
+#[derive(Debug, Clone)]
+pub struct ServiceBusSourceSpec {
+    pub node_id: String,
+    pub target: ServiceBusTarget,
+    pub max_messages: usize,
+    pub wait_seconds: u32,
+    pub receive_and_delete: bool,
+}
+
+/// snk.servicebus: each upstream row as one message.
+#[derive(Debug, Clone)]
+pub struct ServiceBusSinkSpec {
+    pub from_view: String,
+    pub target: ServiceBusTarget,
+    pub body_column: Option<String>,
+    pub message_id_column: Option<String>,
+    pub session_id_column: Option<String>,
+}
+
+/// An MQTT broker and how to sign in to it (src.mqtt and snk.mqtt).
+#[derive(Clone)]
+pub struct MqttConn {
+    pub host: String,
+    pub port: u16,
+    /// mqtts://: TLS from the first byte.
+    pub tls: bool,
+    /// None: a fresh id for each connection.
+    pub client_id: Option<String>,
+    pub user: Option<String>,
+    pub password: Option<String>,
+}
+
+impl std::fmt::Debug for MqttConn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MqttConn")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("tls", &self.tls)
+            .field("client_id", &self.client_id)
+            .field("user", &self.user)
+            .field("password", &self.password.as_ref().map(|_| "***"))
+            .finish()
+    }
+}
+
+/// src.mqtt: subscribe to `topics`, then take messages until `max_messages`,
+/// or until `wait_ms` passes with none.
+#[derive(Debug, Clone)]
+pub struct MqttSourceSpec {
+    pub node_id: String,
+    pub conn: MqttConn,
+    pub topics: Vec<String>,
+    /// 0 or 1.
+    pub qos: u8,
+    /// Keep the session for the client id between runs.
+    pub persistent_session: bool,
+    pub max_messages: usize,
+    pub wait_ms: u64,
+}
+
+/// snk.mqtt: each upstream row as one message, to `topic` or to the topic in
+/// `topic_column`.
+#[derive(Debug, Clone)]
+pub struct MqttSinkSpec {
+    pub from_view: String,
+    pub conn: MqttConn,
+    pub topic: Option<String>,
+    pub topic_column: Option<String>,
+    pub payload_column: Option<String>,
+    /// 0 or 1.
+    pub qos: u8,
+    pub retain: bool,
+}
+
+/// src.ldap: a search of an LDAP directory, a page at a time.
+#[derive(Clone)]
+pub struct LdapSourceSpec {
+    pub node_id: String,
+    /// ldap:// or ldaps://.
+    pub url: String,
+    pub start_tls: bool,
+    /// Both or neither: neither binds anonymously.
+    pub bind_dn: Option<String>,
+    pub password: Option<String>,
+    pub base_dn: String,
+    /// base, one or sub.
+    pub scope: String,
+    pub filter: String,
+    /// Empty: every user attribute, in one JSON object.
+    pub attributes: Vec<String>,
+    pub page_size: u32,
+}
+
+impl std::fmt::Debug for LdapSourceSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LdapSourceSpec")
+            .field("node_id", &self.node_id)
+            .field("url", &self.url)
+            .field("start_tls", &self.start_tls)
+            .field("bind_dn", &self.bind_dn)
+            .field("password", &self.password.as_ref().map(|_| "***"))
+            .field("base_dn", &self.base_dn)
+            .field("scope", &self.scope)
+            .field("filter", &self.filter)
+            .field("attributes", &self.attributes)
+            .field("page_size", &self.page_size)
+            .finish()
+    }
+}
+
+/// src.mysql.cdc: the changes the binary log holds for one MySQL table.
+#[derive(Clone)]
+pub struct MysqlCdcSpec {
+    pub node_id: String,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub password: String,
+    pub database: String,
+    pub table: String,
+    /// The most changes one run reads, rounded up to the end of a transaction.
+    pub batch_size: u64,
+    /// The replica id the read registers as; None: one made from the pipeline and node.
+    pub server_id: Option<u32>,
+    /// disabled, preferred, required, verify_ca or verify_identity, as MySQL's --ssl-mode.
+    pub ssl_mode: String,
+}
+
+impl std::fmt::Debug for MysqlCdcSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MysqlCdcSpec")
+            .field("node_id", &self.node_id)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("password", &"***")
+            .field("database", &self.database)
+            .field("table", &self.table)
+            .field("batch_size", &self.batch_size)
+            .field("server_id", &self.server_id)
+            .field("ssl_mode", &self.ssl_mode)
+            .finish()
+    }
+}
+
+/// src.arrow: an Arrow IPC file or stream, or every file a pattern names.
+#[derive(Debug, Clone)]
+pub struct ArrowSourceSpec {
+    pub node_id: String,
+    pub path: String,
+}
+
+/// How snk.arrow compresses each buffer, as the IPC format allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrowCompression {
+    None,
+    Lz4,
+    Zstd,
+}
+
+/// snk.arrow: the upstream rows as one Arrow IPC file, or a stream.
+#[derive(Debug, Clone)]
+pub struct ArrowSinkSpec {
+    pub from_view: String,
+    pub path: String,
+    /// The stream format rather than the file format (Feather v2).
+    pub stream: bool,
+    pub compression: ArrowCompression,
+}
+
+/// src.edi: X12 and EDIFACT interchanges, a file or every file a pattern names.
+#[derive(Debug, Clone)]
+pub struct EdiSourceSpec {
+    pub node_id: String,
+    pub path: String,
+}
+
+/// src.influxdb: a SQL query to InfluxDB 3, or an InfluxQL one to any InfluxDB.
+#[derive(Clone)]
+pub struct InfluxSourceSpec {
+    pub node_id: String,
+    /// http(s)://host:port, no trailing slash.
+    pub base_url: String,
+    pub token: Option<String>,
+    pub database: String,
+    /// InfluxQL through /query, rather than SQL through /api/v3/query_sql.
+    pub influxql: bool,
+    pub query: String,
+    /// The node's declared columns, to type a result with no rows.
+    pub declared_schema: Option<Vec<duckle_metadata::Column>>,
+}
+
+impl std::fmt::Debug for InfluxSourceSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InfluxSourceSpec")
+            .field("node_id", &self.node_id)
+            .field("base_url", &self.base_url)
+            .field("token", &self.token.as_ref().map(|_| "***"))
+            .field("database", &self.database)
+            .field("influxql", &self.influxql)
+            .field("query", &self.query)
+            .finish()
+    }
+}
+
+/// snk.influxdb: each upstream row as one line of line protocol.
+#[derive(Clone)]
+pub struct InfluxSinkSpec {
+    pub from_view: String,
+    pub base_url: String,
+    pub token: Option<String>,
+    /// The database, or the bucket of InfluxDB 2.
+    pub database: String,
+    /// InfluxDB 2's organization, when the token does not imply it.
+    pub org: Option<String>,
+    /// One of the two names the measurement.
+    pub measurement: Option<String>,
+    pub measurement_column: Option<String>,
+    pub tags: Vec<String>,
+    /// Empty: every column that is not a tag, the measurement or the time.
+    pub fields: Vec<String>,
+    pub time_column: Option<String>,
+    /// ns, us, ms or s.
+    pub precision: String,
+}
+
+impl std::fmt::Debug for InfluxSinkSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InfluxSinkSpec")
+            .field("from_view", &self.from_view)
+            .field("base_url", &self.base_url)
+            .field("token", &self.token.as_ref().map(|_| "***"))
+            .field("database", &self.database)
+            .field("org", &self.org)
+            .field("measurement", &self.measurement)
+            .field("measurement_column", &self.measurement_column)
+            .field("tags", &self.tags)
+            .field("fields", &self.fields)
+            .field("time_column", &self.time_column)
+            .field("precision", &self.precision)
+            .finish()
+    }
+}
+
+/// src.mongodb.cdc: the changes a MongoDB change stream reports for one
+/// collection, from where the last successful run stopped.
+#[derive(Clone)]
+pub struct MongoCdcSpec {
+    pub node_id: String,
+    pub uri: String,
+    pub database: String,
+    pub collection: String,
+    /// Changes a run reads at most.
+    pub max_events: u64,
+    /// How long each read waits for a change before the run calls it done.
+    pub wait_ms: u64,
+    /// Look up the whole document for an update (updateLookup), not only what changed.
+    pub full_document: bool,
+}
+
+impl std::fmt::Debug for MongoCdcSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut uri = self.uri.clone();
+        for password in crate::util::url_passwords(&self.uri) {
+            uri = uri.replace(password, "***");
+        }
+        f.debug_struct("MongoCdcSpec")
+            .field("node_id", &self.node_id)
+            .field("uri", &uri)
+            .field("database", &self.database)
+            .field("collection", &self.collection)
+            .field("max_events", &self.max_events)
+            .field("wait_ms", &self.wait_ms)
+            .field("full_document", &self.full_document)
+            .finish()
+    }
+}
+
+/// src.sqlserver.cdc: the inserts, updates and deletes SQL Server's change data
+/// capture recorded for one table, from where the last successful run stopped.
+#[derive(Clone)]
+pub struct SqlServerCdcSpec {
+    pub node_id: String,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub password: String,
+    pub database: String,
+    pub trust_cert: bool,
+    pub encrypt: bool,
+    pub schema: String,
+    pub table: String,
+    /// Changes a run reads, rounded up to the end of a transaction.
+    pub batch_size: u64,
+}
+
+impl std::fmt::Debug for SqlServerCdcSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqlServerCdcSpec")
+            .field("node_id", &self.node_id)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("password", &"***")
+            .field("database", &self.database)
+            .field("trust_cert", &self.trust_cert)
+            .field("encrypt", &self.encrypt)
+            .field("schema", &self.schema)
+            .field("table", &self.table)
+            .field("batch_size", &self.batch_size)
+            .finish()
+    }
+}
+
+/// src.trino: run a query on a Trino, Starburst or Presto coordinator through
+/// the client REST protocol, following each page to the end.
+#[derive(Debug, Clone)]
+pub struct TrinoSourceSpec {
+    pub node_id: String,
+    pub server: String,
+    pub user: String,
+    pub auth: TrinoAuth,
+    pub catalog: Option<String>,
+    pub schema: Option<String>,
+    pub query: String,
+    pub flavor: TrinoFlavor,
 }
 
 /// src.gizmosql: read from a GizmoSQL (Arrow Flight SQL) server via the
@@ -1021,17 +1616,51 @@ pub struct ClipboardSourceSpec {
 
 /// src.email: connect to an IMAP server, select a mailbox, fetch up
 /// to max_messages most recent. Emits {uid, from, to, subject, date,
-/// body_text}. TLS via rustls (default port 993). Basic auth -
-/// OAuth is on the roadmap for gmail / o365.
+/// body_text}. TLS via rustls (default port 993). Signed in with a password,
+/// or with OAuth2 (XOAUTH2), as Gmail and Microsoft 365 take it.
 #[derive(Debug, Clone)]
 pub struct EmailSourceSpec {
     pub node_id: String,
     pub host: String,
     pub port: u16,
     pub user: String,
-    pub password: String,
+    pub auth: EmailAuth,
     pub mailbox: String,
     pub max_messages: u64,
+}
+
+/// How src.email signs in.
+#[derive(Clone)]
+pub enum EmailAuth {
+    Password(String),
+    /// XOAUTH2, with an access token got for each run at `token_url`: by the
+    /// refresh token when there is one (a person's mailbox), else by the client
+    /// credentials grant (an app's access to Microsoft 365 mailboxes).
+    OAuth {
+        token_url: String,
+        client_id: String,
+        client_secret: Option<String>,
+        refresh_token: Option<String>,
+        scope: Option<String>,
+    },
+}
+
+/// By hand, so a log or an error that prints a plan never prints a password, a
+/// client secret or a refresh token.
+impl std::fmt::Debug for EmailAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EmailAuth::Password(_) => f.write_str("Password(***)"),
+            EmailAuth::OAuth { token_url, client_id, refresh_token, scope, .. } => f
+                .debug_struct("OAuth")
+                .field("token_url", token_url)
+                .field("client_id", client_id)
+                .field("client_secret", &"***")
+                .field("refresh_token", &refresh_token.as_ref().map(|_| "***"))
+                .field("scope", scope)
+                .finish(),
+        }
+    }
 }
 
 /// snk.email: per-row SMTP send via lettre. Per-row to/subject/body
@@ -1110,8 +1739,218 @@ pub struct KinesisSourceSpec {
     pub session_token: Option<String>,
     pub stream_name: String,
     pub shard_index: usize,
+    /// Read every shard of the stream, in turn, rather than `shard_index`
+    /// alone. `max_records` then covers them together.
+    pub all_shards: bool,
     pub iterator_type: String,
     pub max_records: u64,
+    /// Where the calls go: empty for the region's own endpoint, else a VPC
+    /// endpoint or a local Kinesis, as snk.kinesis takes.
+    pub endpoint: String,
+}
+
+/// src.excel-online: an Excel workbook in OneDrive or SharePoint Online, read
+/// through Microsoft Graph as an app registration (client credentials). Graph's
+/// workbook API takes no app-only token, so the file itself is downloaded and
+/// read as src.excel reads one on disk.
+#[derive(Clone)]
+pub struct ExcelOnlineSourceSpec {
+    pub node_id: String,
+    pub tenant_id: String,
+    pub client_id: String,
+    pub client_secret: String,
+    /// The workbook's link, as Share > Copy link gives it.
+    pub workbook: String,
+    /// The props src.excel reads a workbook by (sheet, allSheets, sheetColumn,
+    /// range, hasHeader), applied to the downloaded file.
+    pub read: serde_json::Value,
+    /// The node's declared columns, which src.excel types the read by.
+    pub declared: Option<Vec<duckle_metadata::Column>>,
+    /// Microsoft's sign-in host and Graph's: the public cloud's, unless the node
+    /// names a national cloud's.
+    pub login_endpoint: String,
+    pub graph_endpoint: String,
+}
+
+/// By hand, so a log or an error that prints a plan never prints the secret.
+impl std::fmt::Debug for ExcelOnlineSourceSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExcelOnlineSourceSpec")
+            .field("node_id", &self.node_id)
+            .field("tenant_id", &self.tenant_id)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"***")
+            .field("workbook", &self.workbook)
+            .field("read", &self.read)
+            .field("declared", &self.declared)
+            .field("login_endpoint", &self.login_endpoint)
+            .field("graph_endpoint", &self.graph_endpoint)
+            .finish()
+    }
+}
+
+/// Where a Chroma collection lives: a server of its own or Chroma Cloud, its
+/// tenant and database, the collection's name, and the API key Cloud takes.
+#[derive(Clone)]
+pub struct ChromaTarget {
+    pub endpoint: String,
+    pub tenant: String,
+    pub database: String,
+    pub collection: String,
+    pub api_key: Option<String>,
+}
+
+/// By hand, so a log or an error that prints a plan never prints the key.
+impl std::fmt::Debug for ChromaTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChromaTarget")
+            .field("endpoint", &self.endpoint)
+            .field("tenant", &self.tenant)
+            .field("database", &self.database)
+            .field("collection", &self.collection)
+            .field("api_key", &self.api_key.as_ref().map(|_| "***"))
+            .finish()
+    }
+}
+
+/// src.chroma: a collection's records, read page by page, each with its id,
+/// document and metadata, and its embedding when asked for.
+#[derive(Debug, Clone)]
+pub struct ChromaSourceSpec {
+    pub node_id: String,
+    pub target: ChromaTarget,
+    pub page_size: u64,
+    pub max_pages: u64,
+    pub with_vector: bool,
+    /// A `where` filter on the metadata, as Chroma takes it.
+    pub filter: Option<serde_json::Value>,
+}
+
+/// snk.chroma: the upstream rows upserted into a collection, made when it is
+/// not there yet. Chroma takes no record without its embedding.
+#[derive(Debug, Clone)]
+pub struct ChromaSinkSpec {
+    pub from_view: String,
+    pub target: ChromaTarget,
+    pub id_column: String,
+    pub vector_column: String,
+    pub document_column: Option<String>,
+    pub batch_size: usize,
+}
+
+/// Where a Pulsar topic lives, for Pulsar's WebSocket API, which the broker
+/// serves on its HTTP port: that address as ws:// or wss://, the topic as the
+/// API's paths name it, and a token when the cluster takes one.
+#[derive(Clone)]
+pub struct PulsarTarget {
+    pub ws_url: String,
+    /// persistent/tenant/namespace/topic (or non-persistent/...).
+    pub topic_path: String,
+    pub token: Option<String>,
+}
+
+/// By hand, so a log or an error that prints a plan never prints the token.
+impl std::fmt::Debug for PulsarTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PulsarTarget")
+            .field("ws_url", &self.ws_url)
+            .field("topic_path", &self.topic_path)
+            .field("token", &self.token.as_ref().map(|_| "***"))
+            .finish()
+    }
+}
+
+/// src.pulsar: a topic read through the WebSocket reader, from its oldest
+/// message or its newest, up to Max messages or until it goes quiet. With
+/// Resume on, the next run starts after the last message this one read.
+#[derive(Debug, Clone)]
+pub struct PulsarSourceSpec {
+    pub node_id: String,
+    pub target: PulsarTarget,
+    pub earliest: bool,
+    pub max_messages: u64,
+    pub idle_ms: u64,
+    pub track_position: bool,
+}
+
+/// snk.pulsar: each upstream row produced as one message, the row as JSON,
+/// keyed by a column when one is named.
+#[derive(Debug, Clone)]
+pub struct PulsarSinkSpec {
+    pub from_view: String,
+    pub target: PulsarTarget,
+    pub key_column: Option<String>,
+}
+
+/// src.pinecone: every record of a serverless index's namespace, read by listing
+/// its ids a page at a time and fetching each page's records. Pinecone has no
+/// call that reads an index whole.
+#[derive(Clone)]
+pub struct PineconeSourceSpec {
+    pub node_id: String,
+    /// The index's own address (https://idx-abc.svc....pinecone.io), or a local
+    /// one's (http://localhost:5081).
+    pub index_url: String,
+    pub api_key: String,
+    pub namespace: String,
+    pub prefix: Option<String>,
+    pub page_size: u64,
+    pub max_pages: u64,
+    pub with_vector: bool,
+}
+
+/// By hand, so a log or an error that prints a plan never prints the key.
+impl std::fmt::Debug for PineconeSourceSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PineconeSourceSpec")
+            .field("node_id", &self.node_id)
+            .field("index_url", &self.index_url)
+            .field("api_key", &"***")
+            .field("namespace", &self.namespace)
+            .field("prefix", &self.prefix)
+            .field("page_size", &self.page_size)
+            .field("max_pages", &self.max_pages)
+            .field("with_vector", &self.with_vector)
+            .finish()
+    }
+}
+
+/// src.grpc: one call to a gRPC method, found through the server's reflection,
+/// so no .proto file is needed: the request as JSON, each response a row.
+#[derive(Clone)]
+pub struct GrpcSourceSpec {
+    pub node_id: String,
+    /// http:// or https://, then host and port.
+    pub endpoint: String,
+    /// The service's full name (package.Service), and the method's.
+    pub service: String,
+    pub method: String,
+    /// The request message, as JSON.
+    pub request: serde_json::Value,
+    /// Metadata sent with the call, an authorization token say.
+    pub metadata: Vec<(String, String)>,
+    /// For a server-streaming method: at most this many responses.
+    pub max_messages: u64,
+    /// How long to wait for an answer: to connect, from the reflection, for a
+    /// unary response, and for each next message of a stream.
+    pub timeout_ms: u64,
+}
+
+/// By hand, so a log or an error that prints a plan never prints a metadata
+/// value, which can be a token.
+impl std::fmt::Debug for GrpcSourceSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GrpcSourceSpec")
+            .field("node_id", &self.node_id)
+            .field("endpoint", &self.endpoint)
+            .field("service", &self.service)
+            .field("method", &self.method)
+            .field("request", &self.request)
+            .field("metadata", &self.metadata.iter().map(|(k, _)| (k.as_str(), "***")).collect::<Vec<_>>())
+            .field("max_messages", &self.max_messages)
+            .field("timeout_ms", &self.timeout_ms)
+            .finish()
+    }
 }
 
 /// src.webhook: bind 127.0.0.1:port, accept up to `max_requests`
@@ -1161,6 +2000,20 @@ pub struct WebSocketSinkSpec {
     /// row serialized as JSON.
     pub message_column: Option<String>,
     pub headers: Vec<(String, String)>,
+}
+
+/// snk.wsserver (#292): broadcast each upstream row, as one JSON message, to every
+/// WebSocket consumer attached to the listener at `host:port` on `path`. The
+/// listener belongs to the follow loop (`broadcast::Hub`), so it outlives a pass;
+/// a run outside `duckle-runner follow` has none and refuses the step.
+#[derive(Debug, Clone)]
+pub struct WsServerSinkSpec {
+    pub from_view: String,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+    /// The most rows queued for one consumer before its oldest are dropped.
+    pub queue: usize,
 }
 
 /// xf.ai.embed: per-row embedding transform. Reads `input_column`
@@ -1455,7 +2308,9 @@ pub struct AiClassifySpec {
     /// Which decision surface answers. `openai` sends a constrained prompt to
     /// chat completions and matches the reply back to the list; `jev` posts a
     /// typed `choice` question to an evaluation model, which cannot answer
-    /// outside the criteria and returns a probability for what it picked.
+    /// outside the criteria and returns a probability for what it picked;
+    /// `kev` asks the same question of a Kev server, a Jev-like model the
+    /// user runs, through TypeSafe's System One API.
     pub provider: String,
     /// #258: a hard ceiling on what this stage may spend.
     pub budget: AiBudgetSpec,
@@ -1822,6 +2677,42 @@ pub struct ManticoreSinkSpec {
     pub password: Option<String>,
 }
 
+/// Apache Druid SQL source (#23): `POST /druid/v2/sql`, read as arrayLines.
+#[derive(Debug, Clone)]
+pub struct DruidSourceSpec {
+    pub node_id: String,
+    /// Router or Broker, e.g. "http://localhost:8888".
+    pub endpoint: String,
+    /// Druid SQL.
+    pub query: String,
+    /// Optional query context object (sqlTimeZone, timeout, ...).
+    pub context: Option<serde_json::Value>,
+    /// Optional HTTP Basic credentials (druid-basic-security).
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
+
+/// Apache Druid ingestion sink (#23): a native batch (`index_parallel`) task
+/// carrying the rows inline, followed until it succeeds or fails.
+#[derive(Debug, Clone)]
+pub struct DruidSinkSpec {
+    pub from_view: String,
+    /// Overlord, or a Router with its management proxy on.
+    pub endpoint: String,
+    pub data_source: String,
+    /// The column every row's primary timestamp comes from. None = no time
+    /// in the data: every row is stamped 1970-01-01T00:00:00Z.
+    pub timestamp_column: Option<String>,
+    /// "append" adds the rows; "replace" overwrites the time chunks they cover.
+    pub mode: String,
+    /// Druid segmentGranularity ("day" unless set).
+    pub segment_granularity: String,
+    /// Rows per task when appending. Replace sends every row in one task.
+    pub rows_per_task: usize,
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
+
 /// Pagination style for src.rest.
 #[derive(Debug, Clone)]
 pub enum RestPagination {
@@ -1836,10 +2727,15 @@ pub enum RestPagination {
     /// `/total_count`), also stop once `offset + page_size >= total`, since
     /// such APIs return HTTP 200 with an empty array past the end and the
     /// status code cannot signal the end (issue #41).
-    Offset { offset_param: String, page_size: u64, total_path: Option<String> },
+    ///
+    /// #399: with `has_more_path`, the API's own true/false at that JSON
+    /// pointer decides instead, and the next offset counts the rows returned,
+    /// so an API that caps its page below `page_size` is read to the end.
+    Offset { offset_param: String, page_size: u64, total_path: Option<String>, has_more_path: Option<String> },
     /// Increment `?<page_param>=N` starting at `start_page` (default 1)
-    /// until a page returns 0 rows.
-    Page { page_param: String, start_page: u64 },
+    /// until a page returns 0 rows, or, with `has_more_path` (#399), until
+    /// the true/false at that JSON pointer says there is no other page.
+    Page { page_param: String, start_page: u64, has_more_path: Option<String> },
     /// Follow RFC 5988 `Link` response header with rel="next".
     Link,
     /// Take the value at `next_path` from the response body and use it
@@ -1847,6 +2743,11 @@ pub enum RestPagination {
     /// OData / Microsoft Graph style: `@odata.nextLink` is already a
     /// complete URL including all query params for the next page.
     NextUrl { next_path: String },
+    /// GraphQL: the cursor at `cursor_path` goes into the request's
+    /// `variables` as `variable` for the next page, the URL unchanged. With
+    /// `has_next_path` (pageInfo.hasNextPage), the true or false there decides;
+    /// without it, a missing, null or empty cursor ends the walk.
+    GraphqlCursor { cursor_path: String, has_next_path: Option<String>, variable: String },
 }
 
 /// Response body parser for src.rest.
@@ -1878,6 +2779,8 @@ pub struct RestSourceSpec {
     /// #256: per-node transport (proxy, timeouts, User-Agent), usually filled
     /// from a saved `http` connection. None uses the shared default agent.
     pub transport: Option<crate::tls::HttpTransport>,
+    /// #256: requests per second, and whether to keep the server's cookies.
+    pub pacing: crate::tls::HttpPacing,
     pub node_id: String,
     /// #257: the upstream relation whose rows each drive one request. None is
     /// exactly one endpoint, which is every pipeline that existed before.
@@ -1940,6 +2843,9 @@ pub struct RestSourceSpec {
     pub method: String,
     pub headers: Vec<(String, String)>,
     pub body: Option<String>,
+    /// Page size, for a body that carries `{page_size}`. Offset paging steps by
+    /// its own copy in [`RestPagination::Offset`]; this is the same setting.
+    pub page_size: u64,
     /// JSON pointer (RFC 6901) for JSON responses, or slash-separated
     /// element-name walk for XML responses. Empty string = the
     /// response root IS the row container.

@@ -1,6 +1,6 @@
 {
   "topbar": {
-    "workspaceTooltip": "Arbeidsområde: {{bane}}\nKlikk for å bytte",
+    "workspaceTooltip": "Arbeidsområde: {{path}}\nKlikk for å bytte",
     "activeContextHint": "Aktiv kontekst - felt kan binde seg til variablene",
     "noContext": "Ingen kontekst",
     "git": "Git (arbeidsområde)",
@@ -10,28 +10,31 @@
     "switchLight": "Bytt til lysmodus",
     "switchDark": "Bytt til mørk modus",
     "themeAriaToggle": "Bytt tema",
-    "runtime": "kjøretid: {{navn}}",
+    "runtime": "kjøretid: {{name}}",
     "languageAriaLabel": "Velg språk"
   },
   "sidebar": {
     "ariaLabel": "Sidefelt",
     "project": "Prosjekt",
-    "components": "Komponenter"
+    "components": "Komponenter",
+    "importJob": "Talend",
+    "importJobTitle": "Importer en Talend .item-jobb"
   },
   "editorTabs": {
     "ariaLabel": "Redaktørvisninger",
     "canvas": "Lerret",
     "plan": "Plan",
-    "run": "Løp"
+    "run": "Kjøring",
+    "history": "Historikk"
   },
   "header": {
     "unsavedChanges": "ulagrede endringer",
     "closeTab": "Lukk {{name}}",
-    "newPipeline": "Ny rørledning",
+    "newPipeline": "Ny pipeline",
     "stop": "Stoppe",
-    "stopTooltip": "Stopp rørledning (F6)",
-    "run": "Løp",
-    "runTooltip": "Kjør rørledning (F5)",
+    "stopTooltip": "Stopp pipeline (F6)",
+    "run": "Kjør",
+    "runTooltip": "Kjør pipeline (F5)",
     "save": "Spare",
     "saveTooltip": "Lagre (Ctrl+S)",
     "validate": "Bekreft",
@@ -46,7 +49,14 @@
     "exportJson": "Eksporter som .etl.json",
     "exportJsonDesc": "Last ned noder + edges som bærbar JSON",
     "importJson": "Importer .etl.json...",
-    "importJsonDesc": "Åpne en bærbar JSON som en ny pipeline"
+    "importJsonDesc": "Åpne en bærbar JSON som en ny pipeline",
+    "live": "Live",
+    "liveTooltip": "Live-forhåndsvisning: kjør fram til en node når du velger eller redigerer den",
+    "liveOnTooltip": "Live-forhåndsvisning på - å velge eller redigere en node kjører pipelinen fram til den",
+    "generateDocs": "Generer dokumentasjon",
+    "generateDocsDesc": "En HTML-side med hvert trinn, hver innstilling og hver kolonne",
+    "importJob": "Importer Talend-jobb...",
+    "importJobDesc": "Oversett en Talend .item-jobb til en pipeline"
   },
   "palette": {
     "sources": "Kilder",
@@ -93,7 +103,7 @@
       "debug": "Feilsøk",
       "routing": "Ruting",
       "timing": "Timing",
-      "pipelines": "Rørledninger",
+      "pipelines": "Pipelines",
       "errorHandling": "Feilhåndtering",
       "validation": "Validering",
       "profiling": "Profilering",
@@ -117,8 +127,8 @@
     "installCta": "Installer (~1,1 GB)",
     "installFailedTitle": "Installasjonen mislyktes",
     "retry": "Prøv på nytt",
-    "emptyTitle": "Beskriv en rørledning",
-    "emptyHint": "Assistenten sender ut en Otter ETL agent-rørledning som du kan klikke for å sette inn i lerretet.",
+    "emptyTitle": "Beskriv en pipeline",
+    "emptyHint": "Assistenten sender ut en Otter ETL agent-pipeline som du kan klikke for å sette inn i lerretet.",
     "insertIntoCanvas": "Sett inn i lerretet",
     "thinking": "Tenker...",
     "placeholder": "Beskriv hva du trenger...",
@@ -147,7 +157,7 @@
     "noSchema": "Ingen skjema ennå",
     "noSchemaDesc": "Kjør skjema autodetect (Schema-fanen) eller koble til en oppstrømsnode for å se eksempeldata her.",
     "noSample": "Ingen prøverader",
-    "noSampleDescHtml": "Klikk <b>Autodetect</b> på Schema-fanen for å ta en prøve, eller kjør rørledningen for å fylle ut denne."
+    "noSampleDescHtml": "Klikk <b>Autodetect</b> på Schema-fanen for å ta en prøve, eller kjør pipelinen for å fylle ut denne."
   },
   "bottom": {
     "problems": "Problemer",
@@ -158,22 +168,23 @@
     "noProblems": "Ingen problemer oppdaget",
     "noProblemsDesc": "Nødvendige egenskaper, hengende kanter, sykluser og utførelsesfeil dukker opp her. Validering kjører live mens du redigerer pipelinen.",
     "running": "Kjører...",
-    "runningDesc": "Utføre rørledningen gjennom DuckDB-motoren.",
+    "runningDesc": "Utfører pipelinen gjennom DuckDB-motoren.",
     "noRunYet": "Ingen kjøreutgang ennå",
-    "noRunYetDesc": "Trykk F5 eller klikk Kjør for å utføre rørledningen. Logger, radtellinger per node og utførelsestidspunkter strømmer her.",
+    "noRunYetDesc": "Trykk F5 eller klikk Kjør for å utføre pipelinen. Logger, radtellinger per node og utførelsestidspunkter strømmer her.",
     "runSucceeded": "Run lyktes",
-    "runFailed": "Kjør mislyktes",
+    "runFailed": "Kjøringen mislyktes",
     "nodesLabel": "noder",
     "rowsWritten": "rader skrevet",
     "total": "total",
     "preview": "Forhåndsvisning",
     "ready": "[ferdig]",
     "consoleDesc": "Utførelsesloggen. Kjør en pipeline, og hver trinns status, radantall og timing – pluss eventuelle feil – vises her.",
-    "pipelineFinished": "Rørledningen ferdig",
-    "pipelineLabel": "Rørledning"
+    "pipelineFinished": "Pipelinen er ferdig",
+    "pipelineLabel": "Pipeline",
+    "dismissError": "Lukk feilen"
   },
   "status": {
-    "pipelineLabel": "Rørledning:",
+    "pipelineLabel": "Pipeline:",
     "untitled": "uten tittel-1",
     "error": "feil",
     "errors": "feil",
@@ -197,11 +208,14 @@
     "custom": "Skikk",
     "needsConfig": "Nødvendige felt mangler - åpne fanen Grunnleggende for å konfigurere",
     "disabled": "funksjonshemmet",
-    "running": "Løper",
+    "running": "Kjører",
     "failed": "Mislyktes",
     "ok": "OK",
     "colsSingular": "kol",
-    "colsPlural": "cols"
+    "colsPlural": "cols",
+    "rowsSingular": "rad",
+    "rowsPlural": "rader",
+    "rowsIn": "{{rows}} {{unit}} på {{ms}} ms"
   },
   "common": {
     "save": "Spare",
@@ -214,5 +228,29 @@
     "loading": "Laster inn...",
     "error": "Feil",
     "success": "Suksess"
+  },
+  "import": {
+    "reportTitle": "Jobb importert",
+    "reportCounts": "{{translated}} av {{total}} komponenter oversatt",
+    "reportNotReady": "Denne pipelinen er ikke klar til å kjøre ennå. Gå gjennom listen nedenfor først.",
+    "reportClean": "Alle komponenter er oversatt, og ingenting er uløst.",
+    "reportNeedsAttention": "Trenger oppmerksomhet ({{n}})",
+    "reportComponentsSeen": "Komponenter i jobbfilen",
+    "failed": "Ingenting ble importert"
+  },
+  "launcher": {
+    "title": "Hjem",
+    "goHome": "Hjem",
+    "subtitle": "Velg hva du vil gjøre",
+    "subtitleWs": "Arbeidsområde: {{name}}",
+    "planned": "Planlagt",
+    "showOnStartup": "Vis dette når Duckle åpnes",
+    "readyCount": "{{n}} tilgjengelige nå",
+    "groupCount": "{{ready}} av {{total}} klare",
+    "group": {
+      "build": "Bygg",
+      "operate": "Drift",
+      "govern": "Styring"
+    }
   }
 }

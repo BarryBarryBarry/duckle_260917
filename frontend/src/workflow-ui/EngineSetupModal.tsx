@@ -27,6 +27,9 @@ export default function EngineSetupModal({ onReady }: Props) {
     const [dbtInstalled, setDbtInstalled] = useState(false);
     const [dbtBusy, setDbtBusy] = useState(false);
     const [dbtError, setDbtError] = useState<string | null>(null);
+    // The DuckDB version this opened over when it opened for an outdated engine
+    // (#410), which the app no longer runs on; null on a first run.
+    const [upgradeFrom, setUpgradeFrom] = useState<string | null>(null);
 
     const refresh = useCallback(async () => {
         const list = await engineStatus();
@@ -36,7 +39,10 @@ export default function EngineSetupModal({ onReady }: Props) {
     }, []);
 
     useEffect(() => {
-        void refresh();
+        void refresh().then(list => {
+            const duck = list.find(e => e.id === 'duckdb');
+            if (duck?.outdated) setUpgradeFrom(duck.version ?? '');
+        });
         void dbtStatus().then(setDbtInstalled);
     }, [refresh]);
 
@@ -69,7 +75,8 @@ export default function EngineSetupModal({ onReady }: Props) {
             await refresh();
             // Provision dbt Fusion alongside DuckDB on the same first-run pass,
             // so the user sees it install as part of initialising the workspace.
-            if (id === 'duckdb' && !dbtInstalled && !dbtBusy) {
+            // Not on an upgrade, which asked for DuckDB alone.
+            if (id === 'duckdb' && upgradeFrom === null && !dbtInstalled && !dbtBusy) {
                 void installDbt();
             }
         } catch (err) {
@@ -88,8 +95,19 @@ export default function EngineSetupModal({ onReady }: Props) {
                         <Workflow size={28} />
                     </div>
                     <div className="modal-workspace-titles">
-                        <div className="modal-title">{t('firstRun.engine.title')}</div>
-                        <div className="modal-subtitle">{t('firstRun.engine.subtitle')}</div>
+                        <div className="modal-title">
+                            {upgradeFrom !== null ? t('firstRun.engine.upgradeTitle') : t('firstRun.engine.title')}
+                        </div>
+                        <div className="modal-subtitle">
+                            {upgradeFrom === null
+                                ? t('firstRun.engine.subtitle')
+                                : upgradeFrom
+                                  ? t('firstRun.engine.upgradeSubtitleFrom', {
+                                        target: duckdb?.target_version ?? '',
+                                        from: upgradeFrom,
+                                    })
+                                  : t('firstRun.engine.upgradeSubtitle', { target: duckdb?.target_version ?? '' })}
+                        </div>
                     </div>
                 </div>
 
@@ -124,7 +142,11 @@ export default function EngineSetupModal({ onReady }: Props) {
 
                 <div className="modal-footer modal-engine-footer">
                     <span className="modal-engine-hint">
-                        {canContinue ? t('firstRun.engine.ready') : t('firstRun.engine.required')}
+                        {canContinue
+                            ? t('firstRun.engine.ready')
+                            : upgradeFrom !== null
+                              ? t('firstRun.engine.upgradeRequired')
+                              : t('firstRun.engine.required')}
                     </span>
                     <button
                         type="button"

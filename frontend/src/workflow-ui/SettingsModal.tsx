@@ -20,8 +20,14 @@ import {
     settingsGetAgentAttachmentMaxMb,
     settingsSetAgentAttachmentMaxMb,
     DEFAULT_AGENT_ATTACHMENT_MAX_MB,
+    gpuStatus,
+    type GpuMode,
+    type GpuStatus,
 } from '../tauri-bridge';
+import { isWebBackend } from '../web-fs';
 import { loadPersisted, savePersisted } from '../persistence';
+import { readMapTiles, saveMapTiles, type MapTiles } from '../geo/map-tiles';
+import { usableTileUrl } from '../geo/map-view';
 import {
     DEFAULT_FONT_SIZE,
     MAX_FONT_SIZE,
@@ -110,6 +116,19 @@ export function SettingsModal({
     const [maxRuns, setMaxRuns] = useState('');
     const [spillDir, setSpillDir] = useState('');
     const [cpuCount, setCpuCount] = useState(1);
+    // GPU acceleration through NVIDIA Sirius. Not offered by the web editor:
+    // the server's GPU is its operator's to set, with --gpu or DUCKLE_GPU.
+    const [gpu, setGpu] = useState<GpuMode>('auto');
+    const [gpuState, setGpuState] = useState<GpuStatus | null>(null);
+    const [gpuChecking, setGpuChecking] = useState(false);
+    const checkGpu = (recheck: boolean) => {
+        if (isWebBackend()) return;
+        setGpuChecking(true);
+        gpuStatus(recheck)
+            .then(setGpuState)
+            .catch(e => setGpuState({ mode: gpu, state: 'unavailable', reason: String(e), backend: null, cudaVersion: null }))
+            .finally(() => setGpuChecking(false));
+    };
     // Global context file: a key/value file auto-merged into the global context.
     const [contextFile, setContextFile] = useState('');
     // Largest file, in MB, the Agent input may attach (empty = default).
@@ -169,7 +188,9 @@ export function SettingsModal({
                 setSpillDir(power.spillDir ?? '');
                 setCpuCount(power.cpuCount || 1);
                 setAttachMaxMb(attachMb !== DEFAULT_AGENT_ATTACHMENT_MAX_MB ? String(attachMb) : '');
+                setGpu(power.gpu ?? 'auto');
                 setLoaded(true);
+                checkGpu(false);
             })
             .catch(e => {
                 if (alive) {
@@ -206,11 +227,13 @@ export function SettingsModal({
                 maxConcurrentRuns: Number.isFinite(runs) && runs > 0 ? runs : null,
                 memoryLimitMb: memMb,
                 spillDir: spillDir.trim() || null,
+                gpu: gpu === 'auto' ? null : gpu,
             });
             await settingsSetAllowUnsigned(workspace, allowUnsigned);
             await settingsSetContextFile(workspace, contextFile.trim() || null);
             const attachMb = parseInt(attachMaxMb.trim(), 10);
             await settingsSetAgentAttachmentMaxMb(workspace, Number.isFinite(attachMb) && attachMb > 0 ? attachMb : null);
+            checkGpu(false);
             setSaved(true);
             setTimeout(() => setSaved(false), 1500);
         } catch (e) {
@@ -225,6 +248,13 @@ export function SettingsModal({
         setShowDives(next);
         savePersisted('hideDivesButton', !next);
         window.dispatchEvent(new Event('duckle:dives-visibility'));
+    };
+
+    // #372: local UI pref, applied immediately like the toolbar's; a map reads it as it opens.
+    const [mapTiles, setMapTiles] = useState(readMapTiles);
+    const changeMapTiles = (next: MapTiles) => {
+        setMapTiles(next);
+        saveMapTiles(next);
     };
 
     const toggleMinimap = (next: boolean) => {
@@ -423,6 +453,49 @@ export function SettingsModal({
                             style={aiInput}
                         />
                         <p style={help}>{t('settings.power.spillHelp')}</p>
+                        {!isWebBackend() ? (
+                            <>
+                                <label htmlFor="settings-gpu" style={{ fontSize: '0.9231rem', opacity: 0.8 }}>
+                                    {t('settings.power.gpuLabel')}
+                                </label>
+                                <select
+                                    id="settings-gpu"
+                                    value={gpu}
+                                    onChange={e => setGpu(e.target.value as GpuMode)}
+                                    disabled={!loaded || !workspace}
+                                    style={aiInput}
+                                >
+                                    <option value="auto">{t('settings.power.gpuAuto')}</option>
+                                    <option value="on">{t('settings.power.gpuOn')}</option>
+                                    <option value="off">{t('settings.power.gpuOff')}</option>
+                                </select>
+                                <p style={help}>{t('settings.power.gpuHelp')}</p>
+                                <p style={help}>
+                                    {gpuChecking
+                                        ? t('settings.power.gpuChecking')
+                                        : gpuState == null
+                                          ? ''
+                                          : gpuState.state === 'ready'
+                                            ? t('settings.power.gpuReady', {
+                                                  backend: gpuState.backend ?? '',
+                                                  cuda: gpuState.cudaVersion ?? '?',
+                                              }) + (gpuState.reason ? ` ${t('settings.power.gpuReadyBut', { reason: gpuState.reason })}` : '')
+                                            : gpuState.state === 'off'
+                                              ? t('settings.power.gpuStateOff')
+                                              : t('settings.power.gpuNotInUse', {
+                                                    reason: gpuState.reason ?? t('settings.power.gpuNoReason'),
+                                                })}{' '}
+                                    <button
+                                        type="button"
+                                        className="btn btn-secondary"
+                                        onClick={() => checkGpu(true)}
+                                        disabled={gpuChecking}
+                                    >
+                                        {t('settings.power.gpuCheckAgain')}
+                                    </button>
+                                </p>
+                            </>
+                        ) : null}
                     </SettingsSection>
 
                     <SettingsSection {...sectionState('unsigned')} title={t('settings.sections.unsigned')}>
@@ -690,6 +763,40 @@ export function SettingsModal({
                             <input type="checkbox" checked={showMinimap} onChange={e => toggleMinimap(e.target.checked)} />
                             {t('settings.toolbar.showMinimap')}
                         </label>
+                    </SettingsSection>
+
+                    <SettingsSection {...sectionState('maptiles')} title={t('settings.sections.maptiles')}>
+                        <p style={help}>
+                            {t('settings.maptiles.help', {
+                                example: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                                interpolation: { escapeValue: false },
+                            })}
+                        </p>
+                        <input
+                            id="settings-map-tiles"
+                            type="text"
+                            value={mapTiles.url}
+                            onChange={e => changeMapTiles({ ...mapTiles, url: e.target.value })}
+                            placeholder="https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+                            spellCheck={false}
+                            autoComplete="off"
+                            style={aiInput}
+                        />
+                        {mapTiles.url.trim() && !usableTileUrl(mapTiles.url) ? (
+                            <p style={{ ...help, marginTop: 6, color: 'var(--danger, #ff4d6d)', opacity: 1 }}>
+                                {t('settings.maptiles.invalid')}
+                            </p>
+                        ) : null}
+                        <input
+                            id="settings-map-attribution"
+                            type="text"
+                            value={mapTiles.attribution}
+                            onChange={e => changeMapTiles({ ...mapTiles, attribution: e.target.value })}
+                            placeholder={t('settings.maptiles.attributionPlaceholder')}
+                            spellCheck={false}
+                            autoComplete="off"
+                            style={{ ...aiInput, marginTop: 8 }}
+                        />
                     </SettingsSection>
 
                     <SettingsSection {...sectionState('security')} title={t('settings.sections.security')}>

@@ -12,18 +12,17 @@ import {
     type OnSelectionChangeParams,
 } from '@xyflow/react';
 import type { ConnectionType } from './canvas/connection-types';
-import { BarChart3, BookOpen, Bot, Braces, FolderOpen, GitBranch, LayoutDashboard, Loader2, Moon, PanelLeftClose, PanelLeftOpen, RotateCw, ShieldCheck, SlidersHorizontal, Sparkles, Sun, Waypoints } from 'lucide-react';
+import { BarChart3, BookOpen, Bot, Braces, FolderOpen, GitBranch, LayoutDashboard, Loader2, Moon, Orbit, PanelLeftClose, PanelLeftOpen, RotateCw, ShieldCheck, SlidersHorizontal, Sparkles, Sun, Waypoints } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import LanguageSelector from './i18n/LanguageSelector';
 import { UpdateBanner } from './UpdateBanner';
-import { EngineUpgradeBanner } from './EngineUpgradeBanner';
 import { ReviewPrompt } from './ReviewPrompt';
 import EditorTabs from './workflow-ui/EditorTabs';
 import EditorHeader, { type Job } from './workflow-ui/EditorHeader';
 import EngineSelector, { normalizeEngineId, type EngineId } from './workflow-ui/EngineSelector';
 import { useTheme } from './theme';
 import { loadPersisted, savePersisted } from './persistence';
-import { resolveOutputSchema } from './schema-resolve';
+import { resolveOutputSchema, schemaAfterRun } from './schema-resolve';
 import {
     cancelPipeline,
     compilePipelineSql,
@@ -47,12 +46,14 @@ import { Settings as SettingsIcon } from 'lucide-react';
 import { ClaudeIcon } from './workflow-ui/ClaudeIcon';
 import { DuckleLogo } from './workflow-ui/DuckleLogo';
 import EngineSetupModal from './workflow-ui/EngineSetupModal';
+import { engineGateFor } from './engine-gate';
 import SetupWizard from './workflow-ui/SetupWizard';
 import ChatPanel from './workflow-ui/ChatPanel';
 import AgentChatPanel from './workflow-ui/AgentChatPanel';
 import { RIGHT_TOOL_WIDTH, RightToolStrip, SideToolWindow, type RightTool } from './workflow-ui/RightToolStrip';
 import GuidePanel, { GUIDE_WIDTH } from './workflow-ui/GuidePanel';
 import type { GuideDoc } from './guide';
+import SwarmPanel, { type SwarmRunNodes } from './swarm/SwarmPanel';
 import GitPanel from './workflow-ui/GitPanel';
 import WindowControls from './workflow-ui/WindowControls';
 import WindowResizeHandles from './workflow-ui/WindowResizeHandles';
@@ -81,8 +82,7 @@ import { AccountChip } from './workflow-ui/AccountMenu';
 import { useAuth } from './auth/AuthGate';
 import { rememberedWorkspace, rememberWorkspace } from './auth/user-workspace';
 import {
-    deleteItemPayload,
-    deletePipelineFile,
+    moveToTrash,
     getWorkspacePath,
     hasBackend,
     isInTauri,
@@ -106,6 +106,11 @@ import StatusBar from './workflow-ui/StatusBar';
 import NewPipelineModal, { type PipelineTemplate } from './workflow-ui/NewPipelineModal';
 import ConfirmModal from './workflow-ui/ConfirmModal';
 import EdgeEditorModal from './canvas/EdgeEditorModal';
+import BreakpointModal from './canvas/BreakpointModal';
+import RecycleBinModal from './workflow-ui/RecycleBinModal';
+import { SubflowPortsContext, subflowPorts, subflowStepLabels } from './canvas/subflow-ports';
+import { extractSubflow } from './canvas/subflow-extract';
+import { linkPort, linkRows, withBreakpoint } from './link-rows';
 import VisualMapperModal, {
     type MapperState,
     type MappingRow,
@@ -125,7 +130,10 @@ import type {
     RoutinePayload,
 } from './repo-types';
 import { getDefaults, getManifest } from './workflow-ui/fields/component-manifests';
-import type { DuckleNodeData } from './pipeline-types';
+import type { DuckleNodeData, NoteData } from './pipeline-types';
+import { pruneGroups, type PipelineGroup } from './canvas/groups';
+import { pipelinesUsingConnections } from './connection-usage';
+import { pipelineDocument } from './pipeline-doc';
 import { flowTypeForComponent, normalizePipelineForCanvas } from './canvas/normalize-pipeline';
 import {
     DUCKIE_ENABLED,
@@ -133,6 +141,7 @@ import {
     TOPBAR_DIVES,
     TOPBAR_ENGINE_SELECTOR,
     TOPBAR_GIT,
+    TOPBAR_SWARM,
     TOPBAR_LINEAGE,
     TOPBAR_TRUST,
     TOPBAR_WEB_DASHBOARD,
@@ -157,7 +166,14 @@ type PipelineState = {
     edges: Edge[];
     /** Canvas flow direction, saved with the pipeline; absent means left-to-right. */
     layoutDirection?: LayoutDirection;
+    /** Canvas notes, kept apart from the nodes so a run never sees one. */
+    notes?: Node<NoteData>[];
+    /** Canvas groups: named frames around steps, kept apart from the nodes too. */
+    groups?: PipelineGroup[];
 };
+
+const NO_NOTES: Node<NoteData>[] = [];
+const NO_GROUPS: PipelineGroup[] = [];
 
 const SAMPLE_NODES: Node<DuckleNodeData>[] = [
     {
@@ -401,6 +417,7 @@ export default function App() {
         [],
     );
     const [renameRequest, setRenameRequest] = useState<number>(0);
+    const [openPropertiesRequest, setOpenPropertiesRequest] = useState<number>(0);
     const [repo, setRepo] = useState<RepoItem[]>(() => loadPersisted('repo', INITIAL_REPO));
     const [activeContextId, setActiveContextId] = useState<string | null>(() =>
         loadPersisted<string | null>('active-context', null),
@@ -477,6 +494,7 @@ export default function App() {
         window.addEventListener('duckle:open-guide', onOpenGuide);
         return () => window.removeEventListener('duckle:open-guide', onOpenGuide);
     }, []);
+    const [showSwarm, setShowSwarm] = useState(false);
     const [showGitPanel, setShowGitPanel] = useState(false);
 
     useEffect(() => {
@@ -484,11 +502,7 @@ export default function App() {
         let cancelled = false;
         void engineStatus().then(list => {
             if (cancelled) return;
-            const duck = list.find(e => e.id === 'duckdb');
-            // A missing engine blocks (pipelines can't run). An OUTDATED engine
-            // still runs, so don't force the install modal - let the app proceed
-            // and let EngineUpgradeBanner offer a non-blocking upgrade instead.
-            setEngineGate(duck?.installed || duck?.outdated ? 'ready' : 'engine-setup');
+            setEngineGate(engineGateFor(list.find(e => e.id === 'duckdb')));
         });
         return () => {
             cancelled = true;
@@ -533,6 +547,9 @@ export default function App() {
     // Bumped by "Reload from disk" to re-trigger the load effect for the same path (#92).
     const [reloadNonce, setReloadNonce] = useState(0);
     const [layoutFitRequest, setLayoutFitRequest] = useState(0);
+    const [binOpen, setBinOpen] = useState(false);
+    // Bumped once a load's files are on screen; undo starts over from them.
+    const [loadedNonce, setLoadedNonce] = useState(0);
     // True while a brand-new workspace is being seeded with sample pipelines +
     // generated data (Tauri only), so we can show a blocking init overlay.
     const [seeding, setSeeding] = useState(false);
@@ -630,6 +647,8 @@ export default function App() {
     const nodes = activePipeline.nodes;
     const edges = activePipeline.edges;
     const layoutDirection = normalizeLayoutDirection(activePipeline.layoutDirection);
+    const notes = activePipeline.notes ?? NO_NOTES;
+    const groups = activePipeline.groups ?? NO_GROUPS;
 
     // Web edition: no folder picker - the server tells us which workspace it
     // serves, so we adopt and load it.
@@ -725,6 +744,9 @@ export default function App() {
                     if (state.corruptFiles?.length) setCorruptFiles(state.corruptFiles);
                 }
                 setPendingReloadPipelineId(null);
+                // In the same render as the files, so the undo history starts from
+                // them rather than taking their arrival for an edit.
+                setLoadedNonce(n => n + 1);
                 setWorkspaceReady(true);
                 // #307: the palette learns what this workspace installs. Not
                 // awaited and never fatal - an editor that would not open
@@ -804,17 +826,13 @@ export default function App() {
                         }
                     }
                 }
-                // Delete payloads for items that were removed.
-                for (const before of prev) {
-                    if (currById.has(before.id)) continue;
-                    if (before.type === 'pipeline') {
-                        await deletePipelineFile(ws, before.id);
-                    } else if (
-                        before.type !== 'folder' &&
-                        before.type !== 'project'
-                    ) {
-                        await deleteItemPayload(ws, before.type, before.id);
-                    }
+                // Items removed since the last save go to the recycle bin with
+                // their files. One save's removals are one batch, so a deleted
+                // folder comes back with what was in it.
+                const removed = prev.filter(before => !currById.has(before.id));
+                if (removed.length > 0) {
+                    const now = new Date();
+                    await moveToTrash(ws, removed, String(now.getTime()), now.toISOString());
                 }
                 // Only advance the baseline if every payload persisted; a
                 // failed item stays "changed" so the next debounce retries it.
@@ -900,28 +918,6 @@ export default function App() {
         engine,
     ]);
 
-    // Ctrl/Cmd+S: flush the active pipeline + repo + metadata to disk now.
-    // Saves are normally debounced; this makes the familiar gesture work
-    // (and stops the webview's "save page" dialog from hijacking it).
-    useEffect(() => {
-        if (!isInTauri()) return;
-        const onKey = (e: KeyboardEvent) => {
-            if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 's') return;
-            e.preventDefault();
-            if (!workspacePathState) return;
-            const ws = workspacePathState;
-            void (async () => {
-                const active = pipelineData[activeJobId];
-                if (active) await savePipelineFile(ws, activeJobId, active);
-                await saveRepository(ws, repo as unknown as Array<Record<string, unknown>>);
-                await saveMetadata(ws, { engine, jobs, activeJobId });
-                setJobs(js => js.map(j => (j.id === activeJobId ? { ...j, dirty: false } : j)));
-            })();
-        };
-        window.addEventListener('keydown', onKey);
-        return () => window.removeEventListener('keydown', onKey);
-    }, [workspacePathState, pipelineData, activeJobId, repo, engine, jobs]);
-
     // Suppress the native webview right-click menu (Back / Reload / Print ...)
     // in the desktop app - it looks out of place on the header, footer and
     // chrome. Editable fields keep their native copy/paste menu, and the
@@ -974,6 +970,8 @@ export default function App() {
         // value a context already gives one of them.
         declared: Record<string, ParamSpec>;
         prefill: Record<string, string>;
+        // #372: preview rows the map asked the target to keep, held across the prompt.
+        previewRows?: number;
     } | null>(null);
 
     const [buildModalPipelineId, setBuildModalPipelineId] = useState<string | null>(null);
@@ -1092,19 +1090,54 @@ export default function App() {
         [activeJobId, markDirty],
     );
     const { undo, redo, noteEdit } = useUndoRedo(
-        // A reload re-reads the files (after a git pull, say), so undo must not
-        // reach back to what was on the canvas before it.
-        `${workspacePathState ?? ''}#${reloadNonce}`,
+        // Undo starts over when a load's files reach the screen, not when the load
+        // begins. Started at the in-memory starter, the history took the files'
+        // arrival for an edit, so Ctrl+Z right after opening put the starter back,
+        // and autosave wrote it over the pipeline. A reload (after a git pull,
+        // say) starts it over the same way, so undo cannot reach back before it.
+        `${workspacePathState ?? ''}#${loadedNonce}`,
         activeJobId,
         activePipeline as unknown as CanvasSnapshot,
         applyPipelineSnapshot,
     );
 
+    // Save as a sub-flow: the steps move into a new pipeline beside this one,
+    // and a Sub-flow node running it takes their place, wired to its ports.
+    const handleSaveAsSubflow = useCallback(
+        (nodeIds: string[]) => {
+            const id = freshId('p');
+            const extracted = extractSubflow(activePipeline as unknown as Parameters<typeof extractSubflow>[0], nodeIds, id);
+            if (!extracted) return;
+            const here = repo.find(i => i.id === activeJobId);
+            const taken = new Set(repo.filter(i => i.type === 'pipeline').map(i => i.name));
+            const base = `${here?.name ?? 'Pipeline'} sub-flow`;
+            let name = base;
+            for (let n = 2; taken.has(name); n++) name = `${base} ${n}`;
+            setRepo(r => [...r, { id, name, type: 'pipeline', parentId: here?.parentId ?? 'pipelines' }]);
+            setPipelineData(d => ({ ...d, [id]: extracted.subflow as unknown as PipelineState }));
+            updateActive(s => {
+                const caller = extracted.caller as unknown as PipelineState;
+                const groups = s.groups ? pruneGroups(s.groups, new Set(caller.nodes.map(n => n.id))) : s.groups;
+                return { ...caller, groups };
+            });
+            markDirty();
+        },
+        [activePipeline, activeJobId, repo, updateActive, markDirty],
+    );
+
     const handleNodesChange = useCallback(
         (changes: NodeChange[]) => {
             setNodes(ns => applyNodeChanges(changes, ns) as Node<DuckleNodeData>[]);
+            // A deleted step leaves its group, and a group left with none goes.
+            if (changes.some(c => c.type === 'remove')) {
+                updateActive(s => {
+                    if (!s.groups) return s;
+                    const kept = pruneGroups(s.groups, new Set(s.nodes.map(n => n.id)));
+                    return kept === s.groups ? s : { ...s, groups: kept };
+                });
+            }
         },
-        [setNodes],
+        [setNodes, updateActive],
     );
 
     const handleEdgesChange = useCallback(
@@ -1112,6 +1145,25 @@ export default function App() {
             setEdges(es => applyEdgeChanges(changes, es));
         },
         [setEdges],
+    );
+
+    const handleNotesChange = useCallback(
+        (changes: NodeChange[]) => {
+            updateActive(s => ({ ...s, notes: applyNodeChanges(changes, s.notes ?? []) as Node<NoteData>[] }));
+            if (changes.some(c => c.type === 'add' || c.type === 'replace' || c.type === 'remove')) markDirty();
+        },
+        [updateActive, markDirty],
+    );
+
+    const handleGroupsChange = useCallback(
+        (update: (groups: PipelineGroup[]) => PipelineGroup[]) => {
+            updateActive(s => {
+                const next = update(s.groups ?? NO_GROUPS);
+                return next === s.groups ? s : { ...s, groups: next };
+            });
+            markDirty();
+        },
+        [updateActive, markDirty],
     );
 
     const handleConnectWithType = useCallback(
@@ -1245,6 +1297,11 @@ export default function App() {
     );
 
     const [editingEdgeId, setEditingEdgeId] = useState<string | null>(null);
+    // A breakpoint being set on a link, and the one link selected on its own,
+    // whose rows from the last run the Output panel shows.
+    const [breakpointEdgeId, setBreakpointEdgeId] = useState<string | null>(null);
+    const [inspectedEdgeId, setInspectedEdgeId] = useState<string | null>(null);
+    const [openOutputRequest, setOpenOutputRequest] = useState(0);
     const editingEdge = useMemo(
         () => (editingEdgeId ? edges.find(e => e.id === editingEdgeId) ?? null : null),
         [editingEdgeId, edges],
@@ -1280,8 +1337,10 @@ export default function App() {
     );
 
     const handleSelectionChange = useCallback((params: OnSelectionChangeParams) => {
-        const sel = params.nodes[0] ?? null;
+        const sel = params.nodes.find(n => n.type !== 'note' && n.type !== 'frame') ?? null;
         setSelectedId(sel?.id ?? null);
+        // One link on its own: the Output panel shows what it carried.
+        setInspectedEdgeId(params.nodes.length === 0 && params.edges.length === 1 ? params.edges[0].id : null);
         // Live mode: previewing whatever node you click makes the toggle feel
         // alive (run up to it + animate). Skip sinks (a run to a sink writes and
         // has no preview rows). Debounced so click-dragging a marquee selection
@@ -1500,21 +1559,11 @@ export default function App() {
                         ns.map(n => {
                             const p = byId.get(n.id);
                             if (!p) return n;
-                            // A source node's schema is the user's declared input
-                            // schema (set via Autodetect / the Schema panel) and the
-                            // engine consumes it (e.g. CSV `types=`). A run must NOT
-                            // overwrite it, or re-running keeps replacing a curated
-                            // schema (issue #18). Keep an existing source schema and
-                            // only refresh the preview rows; everything else (and a
-                            // source with no schema yet) still takes the run columns.
-                            const isSource = (n.data.componentId ?? '').startsWith('src.');
-                            const keepSchema =
-                                isSource && Array.isArray(n.data.schema) && n.data.schema.length > 0;
                             return {
                                 ...n,
                                 data: {
                                     ...n.data,
-                                    schema: keepSchema ? n.data.schema : p.columns,
+                                    schema: schemaAfterRun(n.data.componentId, n.data.schema, p.columns),
                                     sampleRows: p.rows,
                                 },
                             };
@@ -1556,6 +1605,8 @@ export default function App() {
             target: string | null,
             runtimeParams?: Record<string, string>,
             declaredValues?: Record<string, string>,
+            // #372: preview rows to keep for the target of a run-to-here (the map's Load).
+            previewRows?: number,
         ) => {
             // Don't launch a run that's guaranteed to fail (e.g. a sink with no
             // output path) - that only yields a cryptic engine error. Surface
@@ -1588,7 +1639,7 @@ export default function App() {
                     for (const name of declaredNames) {
                         if (Object.prototype.hasOwnProperty.call(known, name)) prefill[name] = known[name];
                     }
-                    setRunParamPrompt({ names: unbound, target, declared, prefill });
+                    setRunParamPrompt({ names: unbound, target, declared, prefill, previewRows });
                     return;
                 }
             }
@@ -1601,7 +1652,7 @@ export default function App() {
                 // supplied run params) before running; the canvas keeps the
                 // editable, un-substituted values.
                 const runNodes = resolveForRun(nodes, repo, workspacePathState, extra, runtimeParams, declaredNames);
-                const input = { fields: runFields, params: declaredValues ?? {} };
+                const input = { fields: runFields, params: declaredValues ?? {}, previewRows };
                 const result = target
                     ? await runPipelinePartial(
                           runNodes,
@@ -1637,6 +1688,14 @@ export default function App() {
     const handleRunFromHere = useCallback(
         (nodeId: string) => {
             void launchRun(nodeId);
+        },
+        [launchRun],
+    );
+
+    // #372: the map's Load - run to the node again, keeping more of its rows.
+    const handleLoadPreviewRows = useCallback(
+        (nodeId: string, rows: number) => {
+            void launchRun(nodeId, undefined, undefined, rows);
         },
         [launchRun],
     );
@@ -1716,10 +1775,42 @@ export default function App() {
     }, []);
 
     const nodeLabels = useMemo(() => {
-        const m: Record<string, string> = {};
+        // A Sub-flow node's steps run under ids the canvas does not show.
+        const m: Record<string, string> = subflowStepLabels(nodes, id => pipelineData[id] as Parameters<typeof subflowPorts>[0]);
         for (const n of nodes) m[n.id] = n.data.label;
         return m;
-    }, [nodes]);
+    }, [nodes, pipelineData]);
+
+    // A link as people read it: "Read orders -> Keep paid", with its port when not main.
+    const linkLabel = useCallback(
+        (e: Edge) => {
+            const port = linkPort(e);
+            return `${nodeLabels[e.source] ?? e.source} → ${nodeLabels[e.target] ?? e.target}${port === 'main' ? '' : ` (${port})`}`;
+        },
+        [nodeLabels],
+    );
+    const inspectedLink = useMemo(() => {
+        const edge = inspectedEdgeId ? edges.find(e => e.id === inspectedEdgeId) : undefined;
+        const preview = edge ? linkRows(shownRunResult, edge) : null;
+        return edge && preview ? { label: linkLabel(edge), preview } : null;
+    }, [inspectedEdgeId, edges, shownRunResult, linkLabel]);
+    // Clicking a link after a run opens the Output panel on its rows.
+    useEffect(() => {
+        if (inspectedLink) setOpenOutputRequest(n => n + 1);
+    }, [inspectedLink?.preview]);
+
+    const breakpointEdge = breakpointEdgeId ? edges.find(e => e.id === breakpointEdgeId) ?? null : null;
+    const handleEdgeBreakpoint = useCallback(
+        (edgeId: string, remove?: boolean) => {
+            if (!remove) {
+                setBreakpointEdgeId(edgeId);
+                return;
+            }
+            setEdges(es => withBreakpoint(es, edgeId, ''));
+            markDirty();
+        },
+        [setEdges, markDirty],
+    );
 
     // Which nodes' previews show in the Output panel: terminal nodes (the
     // pipeline's actual results) plus any Log Rows node, which prints its
@@ -1750,6 +1841,19 @@ export default function App() {
     }, [activeJobId, workspacePathState, pipelineData, repo, engine, jobs]);
 
     const handleSave = useCallback(() => void saveActive(), [saveActive]);
+
+    // Ctrl/Cmd+S: the Save button. Saves are normally debounced; this makes the
+    // familiar gesture work, in the web editor too, where the browser's "Save page
+    // as" dialog opened instead.
+    useEffect(() => {
+        const onKey = (e: KeyboardEvent) => {
+            if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 's') return;
+            e.preventDefault();
+            void saveActive();
+        };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+    }, [saveActive]);
 
     const activeJobName = useMemo(
         () => jobs.find(j => j.id === activeJobId)?.name ?? 'pipeline',
@@ -1802,6 +1906,8 @@ export default function App() {
             name: activeJobName,
             nodes,
             edges,
+            ...(notes.length > 0 ? { notes } : {}),
+            ...(groups.length > 0 ? { groups } : {}),
             exportedAt: new Date().toISOString(),
         };
         await saveTextFile(
@@ -1809,7 +1915,26 @@ export default function App() {
             JSON.stringify(payload, null, 2),
             [{ name: 'Otter ETL agent pipeline', extensions: ['json'] }],
         );
-    }, [nodes, edges, activeJobName]);
+    }, [nodes, edges, notes, groups, activeJobName]);
+
+    // Talend's "Generate Doc as HTML": one page describing a pipeline, saved
+    // where the user picks, or downloaded in the web editor.
+    const handleDocumentPipeline = useCallback(
+        async (id: string) => {
+            const item = repo.find(i => i.id === id && i.type === 'pipeline');
+            const pipeline = pipelineData[id];
+            if (!item || !pipeline) return;
+            const html = pipelineDocument({
+                name: item.name,
+                pipeline,
+                repo,
+                contextId: activeContextId,
+                generatedAt: new Date(),
+            });
+            await saveTextFile(`${item.name}-documentation.html`, html, [{ name: 'Web page', extensions: ['html'] }]);
+        },
+        [repo, pipelineData, activeContextId],
+    );
 
     const uniquePipelineName = useCallback(
         (base: string): string => {
@@ -1826,7 +1951,7 @@ export default function App() {
 
     const importFromText = useCallback(
         (text: string, suggestedName: string) => {
-            let parsed: { name?: string; nodes?: unknown; edges?: unknown };
+            let parsed: { name?: string; nodes?: unknown; edges?: unknown; notes?: unknown; groups?: unknown };
             try {
                 parsed = JSON.parse(text);
             } catch (err) {
@@ -1854,6 +1979,8 @@ export default function App() {
                 [id]: {
                     nodes: importedNodes as PipelineState['nodes'],
                     edges: importedEdges as PipelineState['edges'],
+                    ...(Array.isArray(parsed.notes) ? { notes: parsed.notes as PipelineState['notes'] } : {}),
+                    ...(Array.isArray(parsed.groups) ? { groups: parsed.groups as PipelineState['groups'] } : {}),
                 },
             }));
             setJobs(js =>
@@ -2037,6 +2164,18 @@ export default function App() {
             if (!node) return;
 
             switch (action) {
+                case 'open':
+                    // What a double-click opens in Talend, Hop and NiFi: the editor
+                    // for the node. A Map node is edited in its visual mapper.
+                    if (node.data.componentId === 'xf.map') {
+                        handleOpenMapper(nodeId);
+                    } else {
+                        setSelectedId(nodeId);
+                        setRightTool('properties');
+                        setOpenPropertiesRequest(n => n + 1);
+                    }
+                    break;
+
                 case 'rename':
                     setSelectedId(nodeId);
                     setRightTool('properties');
@@ -2131,7 +2270,7 @@ export default function App() {
                     break;
             }
         },
-        [nodes, edges, selectedId, setNodes, setEdges, markDirty, handleRunFromHere],
+        [nodes, edges, selectedId, setNodes, setEdges, markDirty, handleRunFromHere, handleOpenMapper],
     );
 
     // Copy the selected component(s) - falling back to the single active
@@ -2340,8 +2479,23 @@ export default function App() {
         addKids(item.id);
         const n = ids.size - 1;
         const nested = n > 0 ? ` and its ${n} nested item${n === 1 ? '' : 's'}` : '';
-        return `Delete ${item.type} "${item.name}"${nested}?\n\nThis cannot be undone.`;
+        // A connection pipelines still read through: say which, before they stop running.
+        const users = pipelinesUsingConnections(ids, repo, pipelineData);
+        const shown = users.slice(0, 5).join(', ') + (users.length > 5 ? ` and ${users.length - 5} more` : '');
+        const used =
+            users.length === 0
+                ? ''
+                : users.length === 1
+                  ? `\n\nUsed by 1 pipeline: ${shown}. It will fail until it points at another connection.`
+                  : `\n\nUsed by ${users.length} pipelines: ${shown}. They will fail until they point at another connection.`;
+        return `Delete ${item.type} "${item.name}"${nested}?${used}\n\nIt goes to the recycle bin, where you can restore it.`;
     };
+
+    // What a Sub-flow node shows as its ports: the pipeline it runs, looked up by id.
+    const subflowLookup = useCallback(
+        (pipelineId: string) => subflowPorts(pipelineData[pipelineId] as Parameters<typeof subflowPorts>[0]), 
+        [pipelineData],
+    );
 
     const handleCreatePipeline = useCallback(
         (rawName: string, parentId: string, template: PipelineTemplate, built?: PipelineState) => {
@@ -2367,6 +2521,35 @@ export default function App() {
     // content. Auto-lays nodes out left-to-right since the model
     // doesn't ship coordinates. Falls back to a no-op if the JSON
     // doesn't validate.
+    // Swarm mode: the pipeline the Builder writes opens in its own tab and
+    // follows every change; the Tester's runs badge its steps like a run of
+    // your own. The file is already on disk, so the tab is not dirty.
+    const handleSwarmPipeline = useCallback((id: string, name: string, doc: Record<string, unknown>) => {
+        setRepo(r => (r.some(i => i.id === id) ? r : [...r, { id, name, type: 'pipeline', parentId: 'pipelines' }]));
+        setPipelineData(d => ({ ...d, [id]: doc as unknown as PipelineState }));
+        setJobs(js =>
+            js.some(j => j.id === id) ? js.map(j => (j.id === id ? { ...j, name } : j)) : [...js, { id, name, dirty: false }],
+        );
+        setActiveJobId(id);
+        window.setTimeout(() => window.dispatchEvent(new Event('duckle:swarm-fit')), 180);
+    }, []);
+
+    const handleSwarmRun = useCallback((id: string, status: string, durationMs: number, nodes: SwarmRunNodes) => {
+        setRunResult({
+            status: status === 'ok' ? 'ok' : 'error',
+            duration_ms: durationMs,
+            nodes: nodes as RunResult['nodes'],
+            preview: [],
+        });
+        setRunResultFor(id);
+        // A run opens the Output panel, which takes height from the canvas.
+        window.setTimeout(() => window.dispatchEvent(new Event('duckle:swarm-fit')), 260);
+    }, []);
+
+    const handleSwarmLive = useCallback((live: boolean) => {
+        document.body.classList.toggle('swarm-live', live);
+    }, []);
+
     const handleInsertAiPipeline = useCallback(
         (raw: unknown) => {
             if (!raw || typeof raw !== 'object') return;
@@ -2818,12 +3001,31 @@ export default function App() {
                         <GitBranch size={14} />
                     </button>
                 ) : null}
+                {TOPBAR_SWARM ? (
+                    <button
+                        type="button"
+                        className={`topbar-theme-toggle topbar-swarm${showSwarm ? ' is-on' : ''}`}
+                        data-tour="swarm"
+                        onClick={() => {
+                            setShowSwarm(s => !s);
+                            setShowChatPanel(false);
+                        }}
+                        title={t('topbar.swarm')}
+                        aria-label={t('topbar.swarmAriaToggle')}
+                        aria-pressed={showSwarm}
+                    >
+                        <Orbit size={14} />
+                    </button>
+                ) : null}
                 {DUCKIE_ENABLED ? (
                     <button
                         type="button"
                         className="topbar-theme-toggle"
                         data-tour="duckie"
-                        onClick={() => setShowChatPanel(s => !s)}
+                        onClick={() => {
+                            setShowChatPanel(s => !s);
+                            setShowSwarm(false);
+                        }}
                         title={t('topbar.duckieAssistant')}
                         aria-label={t('topbar.duckieAssistantAriaToggle')}
                         aria-pressed={showChatPanel}
@@ -2846,7 +3048,6 @@ export default function App() {
             </header>
 
             {UPDATE_BANNER ? <UpdateBanner /> : null}
-            <EngineUpgradeBanner />
             <ReviewPrompt />
 
             {workspaceLoadError ? (
@@ -2946,6 +3147,7 @@ export default function App() {
                     onNewPipeline={openNewPipelineModal}
                     onNewFolder={handleNewFolderInRepo}
                     onImportJob={isInTauri() ? handleImportJob : undefined}
+                    onOpenRecycleBin={workspacePathState ? () => setBinOpen(true) : undefined}
                     onNewContext={handleNewContext}
                     onNewDocument={handleNewDocument}
                     onNewRoutine={handleNewRoutine}
@@ -2958,6 +3160,7 @@ export default function App() {
                     onSchedulePipeline={handleSchedulePipeline}
                     onBackfillPipeline={handleBackfillPipeline}
                     onBuildPipeline={handleBuildPipeline}
+                    onDocumentPipeline={id => void handleDocumentPipeline(id)}
                     onDeployPipeline={isInTauri() ? setDeployModalPipelineId : undefined}
                     hidden={sidebarHidden}
                 />
@@ -2982,15 +3185,20 @@ export default function App() {
                             isInTauri() ? () => setDeployModalPipelineId(activeJobId) : undefined
                         }
                         onExportSqlFile={handleExportSql}
+                        onGenerateDocs={() => void handleDocumentPipeline(activeJobId)}
                         onImportJson={handleImportJson}
                         onImportJob={isInTauri() ? handleImportJob : undefined}
                         onGoHome={() => setShowHome(true)}
                         onOpenRunMetrics={() => setShowRunMetrics(true)}
                     />
+                    <SubflowPortsContext.Provider value={subflowLookup}>
                     <EditorTabs
                         engine={engine}
                         nodes={nodes}
                         planNodes={planNodes}
+                        notes={notes}
+                        groups={groups}
+                        onGroupsChange={handleGroupsChange}
                         edges={edges}
                         runResult={shownRunResult}
                         isRunning={isRunning}
@@ -2998,21 +3206,25 @@ export default function App() {
                         workspacePath={workspacePathState}
                         pipelineId={activeJobId}
                         onNodesChange={handleNodesChange}
+                        onNotesChange={handleNotesChange}
                         onEdgesChange={handleEdgesChange}
                         onConnectWithType={handleConnectWithType}
                         onSelectionChange={handleSelectionChange}
                         onDropComponent={handleDropComponent}
                         onSetActiveContext={setActiveContextId}
+                        onSaveAsSubflow={handleSaveAsSubflow}
                         onNodeAction={handleNodeAction}
                         onPaneAction={handlePaneAction}
                         onEdgeChangeType={handleEdgeChangeType}
                         onEdgeDelete={handleEdgeDelete}
                         onEdgeEdit={handleEdgeEdit}
+                        onEdgeBreakpoint={handleEdgeBreakpoint}
                         nodeAutodetectAvailable={nodeAutodetectAvailable}
                         fitRequest={layoutFitRequest}
                         layoutDirection={layoutDirection}
                         onSaveBeforeTests={saveActive}
                     />
+                    </SubflowPortsContext.Provider>
                 </section>
                 {rightTool === 'properties' ? (
                     <PropertiesPanel
@@ -3025,6 +3237,14 @@ export default function App() {
                         onUpdate={handleUpdateNode}
                         onOpenMapper={handleOpenMapper}
                         focusNameRequest={renameRequest}
+                        openRequest={openPropertiesRequest}
+                        runPreview={
+                            selectedNode
+                                ? shownRunResult?.preview.find(p => p.node_id === selectedNode.id)
+                                : undefined
+                        }
+                        onLoadPreviewRows={handleLoadPreviewRows}
+                        isRunning={isRunning}
                         onHide={() => setRightTool(null)}
                     />
                 ) : null}
@@ -3097,6 +3317,8 @@ export default function App() {
                 isRunning={isRunning}
                 nodeLabels={nodeLabels}
                 terminalNodeIds={terminalNodeIds}
+                link={inspectedLink}
+                openOutputRequest={openOutputRequest}
                 validation={validation}
                 openProblemsRequest={validateRequest}
                 onAskAgent={isInTauri() && workspacePathState ? handleAskAgent : undefined}
@@ -3165,6 +3387,16 @@ export default function App() {
                 />
             ) : null}
 
+            {showSwarm ? (
+                <SwarmPanel
+                    workspacePath={workspacePathState}
+                    onClose={() => setShowSwarm(false)}
+                    onPipeline={handleSwarmPipeline}
+                    onRun={handleSwarmRun}
+                    onLive={handleSwarmLive}
+                />
+            ) : null}
+
             {showGitPanel && workspacePathState ? (
                 <GitPanel
                     workspacePath={workspacePathState}
@@ -3188,6 +3420,31 @@ export default function App() {
                         }
                         setSetupChoice(choice);
                     }}
+                />
+            ) : null}
+
+            {binOpen && workspacePathState ? (
+                <RecycleBinModal
+                    workspace={workspacePathState}
+                    repo={repo}
+                    onClose={() => setBinOpen(false)}
+                    onRestored={() => {
+                        setBinOpen(false);
+                        setReloadNonce(n => n + 1);
+                    }}
+                />
+            ) : null}
+
+            {breakpointEdge ? (
+                <BreakpointModal
+                    linkLabel={linkLabel(breakpointEdge)}
+                    condition={(breakpointEdge.data as { breakpoint?: string } | undefined)?.breakpoint ?? ''}
+                    onSave={condition => {
+                        setEdges(es => withBreakpoint(es, breakpointEdge.id, condition));
+                        setBreakpointEdgeId(null);
+                        markDirty();
+                    }}
+                    onCancel={() => setBreakpointEdgeId(null)}
                 />
             ) : null}
 
@@ -3232,9 +3489,9 @@ export default function App() {
                     pipelineName={repo.find(r => r.id === activeJobId)?.name ?? activeJobId}
                     onCancel={() => setRunParamPrompt(null)}
                     onSubmit={({ undeclared, declared }) => {
-                        const target = runParamPrompt.target;
+                        const { target, previewRows } = runParamPrompt;
                         setRunParamPrompt(null);
-                        void launchRun(target, undeclared, declared);
+                        void launchRun(target, undeclared, declared, previewRows);
                     }}
                 />
             ) : null}

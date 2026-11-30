@@ -254,9 +254,10 @@ pub fn load(workspace: Option<&Path>) -> Result<Policy, EngineError> {
 /// How many places in the engine write durable state.
 ///
 /// Recorded so `no_component_writes_state_without_the_policy_knowing` can tell
-/// when a ninth appears. The number is a fact about connectors.rs, not a limit.
+/// when another appears. The number is a fact about the engine's source files,
+/// not a limit.
 #[cfg(test)]
-const STATE_WRITE_SITES: usize = 9;
+const STATE_WRITE_SITES: usize = 13;
 
 /// Every component that advances saved state when it runs.
 ///
@@ -268,7 +269,7 @@ const STATE_WRITE_SITES: usize = 9;
 /// what its name describes is worse than an absent one, because an operator
 /// reads it as covered.
 ///
-/// Each entry corresponds to a `PendingWrite::state(` call in connectors.rs;
+/// Each entry corresponds to a `PendingWrite::state(` call in the engine's source;
 /// a test compares the counts so a ninth cannot be added silently.
 pub fn advances_saved_state(component_id: &str) -> bool {
     matches!(
@@ -283,11 +284,20 @@ pub fn advances_saved_state(component_id: &str) -> bool {
             | "xf.ducklake.cdc"
             // replication slot position (LSN) delivered by a successful run
             | "src.postgres.cdc"
+            // the LSN a capture instance's change table was read through
+            | "src.sqlserver.cdc"
+            // the resume token a change stream was read through
+            | "src.mongodb.cdc"
+            // the binary log file and position a run read through
+            | "src.mysql.cdc"
             // uri -> fingerprint map of what has been seen
             | "src.changed"
             // topic/partition resume offsets
             | "src.kafka"
             | "src.redpanda"
+            | "src.eventhubs"
+            // the message a topic's next read starts after
+            | "src.pulsar"
             // position in the spooled directory
             | "src.spool"
             // open window carried between runs
@@ -323,7 +333,7 @@ fn state_write_is_armed(component_id: &str, props: &serde_json::Value) -> bool {
     match component_id {
         // plan/mod.rs: `trackOffset`, OFF by default - turning it on changes
         // where a run starts reading, which is not decided on anyone's behalf.
-        "src.kafka" | "src.redpanda" => flag("trackOffset", false),
+        "src.kafka" | "src.redpanda" | "src.eventhubs" | "src.pulsar" => flag("trackOffset", false),
         // plan/mod.rs: `trackOffset`, ON by default.
         "src.spool" => flag("trackOffset", true),
         // plan/mod.rs: `trackState`, ON by default. The only component that
@@ -754,12 +764,13 @@ pub fn outbound_host_allowed(netloc: &str) -> Result<(), String> {
 
 /// The host out of a bare host, a `host:port`, or a URL.
 ///
-/// Separate from `host_of` because that one is fed node PROPERTIES, which are
-/// always URLs, and returns None without a scheme. The resolver is handed a
-/// bare `host:port`, and a None there would mean "allowed".
+/// Separate from `host_of` because that one reads a host out of a URL-valued
+/// property and returns None without a scheme. The resolver is handed a bare
+/// `host:port`, as a node's `host` property is, and a None there would mean
+/// "allowed".
 ///
 /// IPv6 literals are unbracketed rather than cut at their first colon.
-fn netloc_host(netloc: &str) -> String {
+pub(crate) fn netloc_host(netloc: &str) -> String {
     let s = match netloc.split_once("://") {
         Some((_, rest)) => rest,
         None => netloc,
@@ -794,11 +805,16 @@ impl Policy {
 }
 
 /// Does a component id match a deny entry? `code.*` denies the family.
+///
+/// The SQL source and the SQL sink run the SQL they are given, as Inline SQL
+/// does, so whatever denies Inline SQL (`code.sql`, `code.*`, `*`) denies them
+/// too: a policy written before they existed does not gain a way around itself.
 fn denied(entry: &str, component: &str) -> bool {
-    match entry.strip_suffix('*') {
-        Some(prefix) => component.starts_with(prefix),
-        None => entry == component,
-    }
+    let hit = |id: &str| match entry.strip_suffix('*') {
+        Some(prefix) => id.starts_with(prefix),
+        None => entry == id,
+    };
+    hit(component) || (matches!(component, "src.sql" | "snk.sql") && hit("code.sql"))
 }
 
 /// The host part of a URL-ish property, for the domain allowlist.
@@ -863,7 +879,15 @@ pub fn check(policy: &Policy, doc: &PipelineDoc) -> Vec<Violation> {
         if let Some(allowed) = &policy.allowed_domains {
             for key in ["url", "uri", "endpoint", "host", "baseUrl", "webhookUrl", "path"] {
                 let Some(value) = str_prop(key) else { continue };
-                let Some(host) = host_of(&value) else { continue };
+                // A `host` (a database's, say) is a bare host, read the way the
+                // run-time check reads a netloc. Every other key names a host
+                // only inside a URL: a `path` without a scheme is a local file.
+                let host = if key == "host" {
+                    Some(netloc_host(&value)).filter(|h| !h.is_empty())
+                } else {
+                    host_of(&value)
+                };
+                let Some(host) = host else { continue };
                 if !host_allowed(allowed, &host) {
                     out.push(Violation {
                         node: node.id.clone(),
@@ -1264,6 +1288,24 @@ mod tests {
         assert!(enforce(&p, &other).is_ok());
     }
 
+    /// The SQL source and sink run the SQL they are given, as Inline SQL does,
+    /// so whatever denies Inline SQL denies them: a policy written before they
+    /// existed does not gain a way around itself.
+    #[test]
+    fn denying_inline_sql_denies_the_sql_source_and_sink() {
+        for deny in ["code.*", "code.sql"] {
+            let p = policy_from(&format!("components:\n  deny:\n    - {deny}\n"));
+            for id in ["code.sql", "src.sql", "snk.sql"] {
+                assert!(!p.allows_component(id), "denying {deny} let {id} through");
+            }
+            assert!(p.allows_component("src.csv"), "{deny}");
+        }
+        let p = policy_from("components:\n  deny:\n    - code.shell\n");
+        assert!(p.allows_component("src.sql") && p.allows_component("snk.sql"), "only Inline SQL brings them");
+        let p = policy_from("components:\n  deny:\n    - snk.sql\n");
+        assert!(!p.allows_component("snk.sql") && p.allows_component("code.sql"), "and each is its own id");
+    }
+
     /// A subdomain of an allowed domain is allowed; a name that merely ENDS
     /// with it is not, which is the classic allowlist bypass.
     #[test]
@@ -1338,6 +1380,18 @@ mod tests {
             (
                 "src.redpanda",
                 serde_json::json!({ "brokers": "b:9092", "topic": "t", "trackOffset": true }),
+            ),
+            // The same Kafka read and the same offset write, signed in another way.
+            (
+                "src.eventhubs",
+                serde_json::json!({
+                    "connectionString": "Endpoint=sb://n.servicebus.windows.net/;SharedAccessKeyName=l;SharedAccessKey=k;EntityPath=h",
+                    "trackOffset": true,
+                }),
+            ),
+            (
+                "src.pulsar",
+                serde_json::json!({ "serviceUrl": "http://p:8080", "topic": "t", "trackOffset": true }),
             ),
             ("src.spool", serde_json::json!({ "uri": "sftp://h/d" })),
             (
@@ -1419,6 +1473,20 @@ mod tests {
             ),
             "trackOffset is what arms the write, and it was armed"
         );
+        // src.eventhubs is the same read behind the same switch.
+        assert!(
+            !refused(
+                "src.eventhubs",
+                serde_json::json!({
+                    "connectionString": "Endpoint=sb://n.servicebus.windows.net/;SharedAccessKeyName=l;SharedAccessKey=k;EntityPath=h"
+                })
+            ),
+            "an Event Hubs source that does not track offsets advances nothing"
+        );
+        assert!(
+            !refused("src.pulsar", serde_json::json!({ "serviceUrl": "http://p:8080", "topic": "t" })),
+            "a Pulsar source that does not resume advances nothing"
+        );
 
         // The REST family writes a mark only when there is a cursor to advance.
         assert!(
@@ -1489,21 +1557,44 @@ mod tests {
         );
     }
 
+    /// A change feed's saved position is state like any other: a workspace that
+    /// forbids state mutation must refuse every CDC source, which saves its
+    /// position on every successful run.
+    #[test]
+    fn every_change_feed_advances_saved_state() {
+        for id in ["src.postgres.cdc", "src.sqlserver.cdc", "src.mongodb.cdc", "src.mysql.cdc"] {
+            assert!(advances_saved_state(id), "{id} saves its position and the policy does not know");
+            assert!(state_write_is_armed(id, &serde_json::json!({})), "{id} saves it unconditionally");
+        }
+    }
+
     /// And the drift guard, because the list above is a list.
     ///
     /// Every component that advances state does it through one
-    /// `PendingWrite::state(` call in connectors.rs. If a ninth appears while
-    /// the policy still knows eight, the new one is uncovered and silent -
-    /// which is exactly how six of the eight came to be uncovered. The needle
-    /// is built from pieces so it cannot match itself.
+    /// `PendingWrite::state(` call in the engine's source. If another appears
+    /// while the policy does not know it, the new one is uncovered and silent -
+    /// which is exactly how six of the eight came to be uncovered. Every source
+    /// file is read, not only connectors.rs: Pulsar's write and SQL Server CDC's
+    /// live in modules of their own, which a guard over one file never saw. The
+    /// needle is built from pieces so it cannot match itself.
     #[test]
     fn no_component_writes_state_without_the_policy_knowing() {
-        let src = include_str!("connectors.rs");
         let needle = format!("PendingWrite::{}(", "state");
-        let sites = src.matches(needle.as_str()).count();
+        let mut sites = 0;
+        let mut dirs = vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("policy.rs") {
+                    sites += std::fs::read_to_string(&path).unwrap().matches(needle.as_str()).count();
+                }
+            }
+        }
         assert_eq!(
             sites, STATE_WRITE_SITES,
-            "connectors.rs now has {sites} durable-state writes and the policy was written \
+            "the engine now has {sites} durable-state writes and the policy was written \
              against {STATE_WRITE_SITES}. Map the new one to its component id and add it to \
              `advances_saved_state`, or `allow_state_mutation: false` silently stops covering it."
         );
@@ -1553,6 +1644,23 @@ mod tests {
         assert_eq!(check(&p, &d).len(), 2);
         let err = enforce(&p, &d).unwrap_err().to_string();
         assert!(err.contains("code.shell") && err.contains("production"), "{err}");
+    }
+
+    /// A database's `host` is a bare host, never a URL, and the domain rule is
+    /// about every host a pipeline reaches. Read as a URL it yielded nothing, so
+    /// a sink writing to any database host passed the allowlist.
+    #[test]
+    fn a_bare_database_host_is_held_to_the_allowed_domains() {
+        let p = policy_from("network:\n  allowedDomains:\n    - example.com\n");
+        let to = |host: &str| {
+            doc_of(serde_json::json!([node("w", "snk.postgres", serde_json::json!({ "host": host }))]))
+        };
+        assert_eq!(check(&p, &to("db.evil.example.org")).len(), 1, "a host outside the list");
+        assert!(check(&p, &to("db.example.com:5432")).is_empty(), "a port is not part of the host");
+        assert!(check(&p, &to("[::1]:5432")).len() == 1, "an IPv6 literal is a host too");
+        // Only `host` is read bare: a `path` without a scheme is a local file.
+        let file = doc_of(serde_json::json!([node("w", "snk.csv", serde_json::json!({ "path": "out.csv" }))]));
+        assert!(check(&p, &file).is_empty());
     }
 
     /// A string prefix is not a containment test. `/var/lake/development` is

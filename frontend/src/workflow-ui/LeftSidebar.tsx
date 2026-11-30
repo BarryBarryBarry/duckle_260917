@@ -39,6 +39,7 @@ type Props = {
     onNewFolder: (parentId: string) => void;
     /** Undefined in the web editor, where the engine-side translator is unreachable. */
     onImportJob?: () => void;
+    onOpenRecycleBin?: () => void;
     onNewContext: (parentId: string) => void;
     onNewDocument: (parentId: string) => void;
     onNewRoutine: (parentId: string) => void;
@@ -51,6 +52,7 @@ type Props = {
     onSchedulePipeline: (id: string) => void;
     onBackfillPipeline: (id: string) => void;
     onBuildPipeline: (id: string) => void;
+    onDocumentPipeline: (id: string) => void;
     onDeployPipeline?: (id: string) => void;
     /** Plan 003: open the workspace's run metrics page. */
     onOpenRunMetrics?: () => void;
@@ -67,6 +69,7 @@ export default function LeftSidebar({
     onNewPipeline,
     onNewFolder,
     onImportJob,
+    onOpenRecycleBin,
     onNewContext,
     onNewDocument,
     onNewRoutine,
@@ -79,6 +82,7 @@ export default function LeftSidebar({
     onSchedulePipeline,
     onBackfillPipeline,
     onBuildPipeline,
+    onDocumentPipeline,
     onDeployPipeline,
     onOpenRunMetrics,
     hidden = false,
@@ -181,6 +185,7 @@ export default function LeftSidebar({
                         onNewPipeline={onNewPipeline}
                         onNewFolder={onNewFolder}
                         onImportJob={onImportJob}
+                        onOpenRecycleBin={onOpenRecycleBin}
                         onNewContext={onNewContext}
                         onNewDocument={onNewDocument}
                         onNewRoutine={onNewRoutine}
@@ -193,6 +198,7 @@ export default function LeftSidebar({
                         onSchedulePipeline={onSchedulePipeline}
                         onBackfillPipeline={onBackfillPipeline}
                         onBuildPipeline={onBuildPipeline}
+                        onDocumentPipeline={onDocumentPipeline}
                         onDeployPipeline={onDeployPipeline}
                     />
                 )}

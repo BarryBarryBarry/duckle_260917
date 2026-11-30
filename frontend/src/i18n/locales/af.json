@@ -1,6 +1,6 @@
 {
   "topbar": {
-    "workspaceTooltip": "Werkspasie: {{pad}}\nKlik om oor te skakel",
+    "workspaceTooltip": "Werkspasie: {{path}}\nKlik om oor te skakel",
     "activeContextHint": "Aktiewe konteks - velde kan aan sy veranderlikes bind",
     "noContext": "Geen konteks nie",
     "git": "Git (werkspasie)",
@@ -16,13 +16,16 @@
   "sidebar": {
     "ariaLabel": "Sybalk",
     "project": "Projek",
-    "components": "Komponente"
+    "components": "Komponente",
+    "importJob": "Talend",
+    "importJobTitle": "Voer 'n Talend .item-taak in"
   },
   "editorTabs": {
     "ariaLabel": "Redakteur-aansigte",
     "canvas": "Canvas",
     "plan": "Beplan",
-    "run": "Hardloop"
+    "run": "Uitvoering",
+    "history": "Geskiedenis"
   },
   "header": {
     "unsavedChanges": "ongestoorde veranderinge",
@@ -30,7 +33,7 @@
     "newPipeline": "Nuwe pyplyn",
     "stop": "Stop",
     "stopTooltip": "Stop pyplyn (F6)",
-    "run": "Hardloop",
+    "run": "Voer uit",
     "runTooltip": "Loop pyplyn (F5)",
     "save": "Stoor",
     "saveTooltip": "Stoor (Ctrl+S)",
@@ -46,7 +49,14 @@
     "exportJson": "Voer uit as .etl.json",
     "exportJsonDesc": "Laai nodusse + rande af as draagbare JSON",
     "importJson": "Voer .etl.json in...",
-    "importJsonDesc": "Maak 'n draagbare JSON oop as 'n nuwe pyplyn"
+    "importJsonDesc": "Maak 'n draagbare JSON oop as 'n nuwe pyplyn",
+    "live": "Regstreeks",
+    "liveTooltip": "Regstreekse voorskou: voer uit tot by 'n nodus wanneer jy dit kies of wysig",
+    "liveOnTooltip": "Regstreekse voorskou aan - om 'n nodus te kies of te wysig, voer die pyplyn tot daar uit",
+    "generateDocs": "Genereer dokumentasie",
+    "generateDocsDesc": "'n HTML-bladsy met elke stap, instelling en kolom",
+    "importJob": "Voer Talend-taak in...",
+    "importJobDesc": "Vertaal 'n Talend .item-taak na 'n pyplyn"
   },
   "palette": {
     "sources": "Bronne",
@@ -147,7 +157,7 @@
     "noSchema": "Nog geen skema nie",
     "noSchemaDesc": "Begin skema outodetectie (Skema-oortjie) of koppel 'n stroomop-nodus om voorbeelddata hier te sien.",
     "noSample": "Geen voorbeeldrye nie",
-    "noSampleDescHtml": "Klik <b>Outoopsporing</b> op die Skema-oortjie om 'n monster te trek, of hardloop die pyplyn om dit in te vul."
+    "noSampleDescHtml": "Klik <b>Outoopsporing</b> op die Skema-oortjie om 'n monster te trek, of voer die pyplyn uit om dit in te vul."
   },
   "bottom": {
     "problems": "Probleme",
@@ -162,7 +172,7 @@
     "noRunYet": "Nog geen lopende uitset nie",
     "noRunYetDesc": "Druk F5 of klik Run om die pyplyn uit te voer. Logs, per-nodus rytellings en uitvoeringstye stroom hier.",
     "runSucceeded": "Run het geslaag",
-    "runFailed": "Hardloop het misluk",
+    "runFailed": "Uitvoering het misluk",
     "nodesLabel": "nodusse",
     "rowsWritten": "rye geskryf",
     "total": "totaal",
@@ -170,7 +180,8 @@
     "ready": "[gereed]",
     "consoleDesc": "Die uitvoering log. Begin 'n pyplyn en elke stadium se status, rytelling en tydsberekening - plus enige foute - verskyn hier.",
     "pipelineFinished": "Pyplyn klaar",
-    "pipelineLabel": "Pyplyn"
+    "pipelineLabel": "Pyplyn",
+    "dismissError": "Maak fout toe"
   },
   "status": {
     "pipelineLabel": "Pyplyn:",
@@ -197,11 +208,14 @@
     "custom": "Pasgemaak",
     "needsConfig": "Vereiste velde ontbreek - maak die Basiese-oortjie oop om op te stel",
     "disabled": "gestremd",
-    "running": "Hardloop",
+    "running": "Word uitgevoer",
     "failed": "Misluk",
     "ok": "OK",
     "colsSingular": "kol",
-    "colsPlural": "kole"
+    "colsPlural": "kole",
+    "rowsSingular": "ry",
+    "rowsPlural": "rye",
+    "rowsIn": "{{rows}} {{unit}} in {{ms}} ms"
   },
   "common": {
     "save": "Stoor",
@@ -214,5 +228,29 @@
     "loading": "Laai tans...",
     "error": "Fout",
     "success": "Sukses"
+  },
+  "import": {
+    "reportTitle": "Taak ingevoer",
+    "reportCounts": "{{translated}} van {{total}} komponente vertaal",
+    "reportNotReady": "Hierdie pyplyn is nog nie gereed om uit te voer nie. Werk eers deur die lys hieronder.",
+    "reportClean": "Elke komponent is vertaal en niks is onopgelos nie.",
+    "reportNeedsAttention": "Vereis aandag ({{n}})",
+    "reportComponentsSeen": "Komponente in die taaklêer",
+    "failed": "Niks is ingevoer nie"
+  },
+  "launcher": {
+    "title": "Tuis",
+    "goHome": "Tuis",
+    "subtitle": "Kies wat jy wil doen",
+    "subtitleWs": "Werkspasie: {{name}}",
+    "planned": "Beplan",
+    "showOnStartup": "Wys dit wanneer Duckle oopmaak",
+    "readyCount": "{{n}} nou beskikbaar",
+    "groupCount": "{{ready}} van {{total}} gereed",
+    "group": {
+      "build": "Bou",
+      "operate": "Bedryf",
+      "govern": "Beheer"
+    }
   }
 }

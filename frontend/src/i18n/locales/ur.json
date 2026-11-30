@@ -78,12 +78,12 @@
     "localTag": "مقامی ",
     "checking": "AI انجن چیک کیا جا رہا ہے...",
     "installTitle": "Duckie AI اسسٹنٹ انسٹال کریں",
-    "installBody": "بتھ ایک چھوٹا مقامی ماڈل (~ 1.1 GB) ڈاؤن لوڈ کرتا ہے لہذا اسسٹنٹ مکمل طور پر آپ کی مشین پر چلتا ہے - کوئی API کیز نہیں، کوئی کلاؤڈ کال نہیں ۔",
+    "installBody": "Duckle ایک چھوٹا مقامی ماڈل (~ 1.1 GB) ڈاؤن لوڈ کرتا ہے لہذا اسسٹنٹ مکمل طور پر آپ کی مشین پر چلتا ہے - کوئی API کیز نہیں، کوئی کلاؤڈ کال نہیں ۔",
     "installCta": "انسٹال کریں (~ 1.1 GB)",
     "installFailedTitle": "تنصیب ناکام ہو گئی",
     "retry": "دوبارہ کوشش کریں",
     "emptyTitle": "پائپ لائن کی وضاحت کریں",
-    "emptyHint": "اسسٹنٹ ایک بطخ پائپ لائن آؤٹ پٹ کرتا ہے جسے آپ کینوس میں داخل کرنے کے لیے کلک کر سکتے ہیں ۔",
+    "emptyHint": "اسسٹنٹ ایک Duckle پائپ لائن آؤٹ پٹ کرتا ہے جسے آپ کینوس میں داخل کرنے کے لیے کلک کر سکتے ہیں ۔",
     "insertIntoCanvas": "کینوس میں داخل کریں",
     "thinking": "خیال",
     "placeholder": "وضاحت کریں کہ آپ کو کیا ضرورت ہے...",
@@ -105,13 +105,16 @@
   "sidebar": {
     "ariaLabel": "سائڈبار",
     "project": "پروجیکٹ",
-    "components": "اجزاء"
+    "components": "اجزاء",
+    "importJob": "Talend",
+    "importJobTitle": "Talend کی .item جاب درآمد کریں"
   },
   "editorTabs": {
     "ariaLabel": "ایڈیٹر کے خیالات",
     "canvas": "کینوس",
     "plan": "منصوبہ",
-    "run": "دوڑو"
+    "run": "رن",
+    "history": "تاریخچہ"
   },
   "header": {
     "unsavedChanges": "غیر محفوظ شدہ تبدیلیاں",
@@ -119,7 +122,7 @@
     "newPipeline": "نئی پائپ لائن",
     "stop": "رک جاؤ",
     "stopTooltip": "سٹاپ پائپ لائن (F6)",
-    "run": "دوڑو",
+    "run": "چلائیں",
     "runTooltip": "پائپ لائن چلائیں (F5)",
     "save": "محفوظ کریں۔",
     "saveTooltip": "محفوظ کریں (Ctrl+S)",
@@ -135,7 +138,14 @@
     "exportJson": ".etl.json کے بطور برآمد کریں۔",
     "exportJsonDesc": "نوڈس + کناروں کو پورٹیبل JSON کے بطور ڈاؤن لوڈ کریں۔",
     "importJson": ".etl.json درآمد کریں...",
-    "importJsonDesc": "پورٹیبل JSON کو ایک نئی پائپ لائن کے طور پر کھولیں۔"
+    "importJsonDesc": "پورٹیبل JSON کو ایک نئی پائپ لائن کے طور پر کھولیں۔",
+    "live": "لائیو",
+    "liveTooltip": "لائیو پیش نظارہ: کسی نوڈ کو منتخب یا ترمیم کرنے پر اس تک چلائیں",
+    "liveOnTooltip": "لائیو پیش نظارہ آن ہے - کسی نوڈ کو منتخب یا ترمیم کرنا پائپ لائن کو اس تک چلاتا ہے",
+    "generateDocs": "دستاویزات بنائیں",
+    "generateDocsDesc": "ہر مرحلے، ترتیب اور کالم کے ساتھ ایک HTML صفحہ",
+    "importJob": "Talend جاب درآمد کریں...",
+    "importJobDesc": "Talend کی .item جاب کو پائپ لائن میں تبدیل کریں"
   },
   "properties": {
     "nothingSelected": "کچھ بھی منتخب نہیں کیا گیا۔",
@@ -182,7 +192,8 @@
     "ready": "[تیار]",
     "consoleDesc": "عمل درآمد لاگ۔ ایک پائپ لائن چلائیں اور ہر مرحلے کی حیثیت، قطار کی گنتی، اور وقت - نیز کوئی خرابی - یہاں ظاہر ہوتی ہے۔",
     "pipelineFinished": "پائپ لائن ختم",
-    "pipelineLabel": "پائپ لائن"
+    "pipelineLabel": "پائپ لائن",
+    "dismissError": "خرابی بند کریں"
   },
   "status": {
     "pipelineLabel": "پائپ لائن:",
@@ -213,6 +224,33 @@
     "failed": "ناکام",
     "ok": "ٹھیک ہے",
     "colsSingular": "کرنل",
-    "colsPlural": "کالز"
+    "colsPlural": "کالز",
+    "rowsSingular": "قطار",
+    "rowsPlural": "قطاریں",
+    "rowsIn": "{{rows}} {{unit}} {{ms}} ms میں"
+  },
+  "import": {
+    "reportTitle": "جاب درآمد ہو گئی",
+    "reportCounts": "{{total}} میں سے {{translated}} اجزاء تبدیل ہوئے",
+    "reportNotReady": "یہ پائپ لائن ابھی چلنے کے لیے تیار نہیں۔ پہلے نیچے دی گئی فہرست دیکھیں۔",
+    "reportClean": "تمام اجزاء تبدیل ہو گئے اور کچھ بھی حل طلب نہیں رہا۔",
+    "reportNeedsAttention": "توجہ درکار ہے ({{n}})",
+    "reportComponentsSeen": "جاب فائل میں اجزاء",
+    "failed": "کچھ بھی درآمد نہیں ہوا"
+  },
+  "launcher": {
+    "title": "ہوم",
+    "goHome": "ہوم",
+    "subtitle": "منتخب کریں کہ آپ کیا کرنا چاہتے ہیں",
+    "subtitleWs": "کام کی جگہ: {{name}}",
+    "planned": "منصوبہ بند",
+    "showOnStartup": "Duckle کھلنے پر یہ دکھائیں",
+    "readyCount": "{{n}} ابھی دستیاب",
+    "groupCount": "{{total}} میں سے {{ready}} تیار",
+    "group": {
+      "build": "تعمیر",
+      "operate": "چلانا",
+      "govern": "نگرانی"
+    }
   }
 }

@@ -5,6 +5,8 @@
     "noContext": "No context",
     "git": "Git (workspace)",
     "gitAriaToggle": "Toggle Git panel",
+    "swarm": "Agent swarm - six agents turn a goal into a tested pipeline",
+    "swarmAriaToggle": "Toggle the agent swarm",
     "duckieAssistant": "Duckie AI Assistant",
     "showSidebar": "Show sidebar",
     "hideSidebar": "Hide sidebar",
@@ -73,7 +75,9 @@
     "importJsonDesc": "Open a portable JSON as a new pipeline",
     "importJob": "Import Talend job...",
     "importJobDesc": "Translate a Talend .item job into a pipeline",
-    "runMetricsDesc": "Every pipeline's runs, by time, pipeline and status"
+    "runMetricsDesc": "Every pipeline's runs, by time, pipeline and status",
+    "generateDocs": "Generate documentation",
+    "generateDocsDesc": "An HTML page with every step, setting and column"
   },
   "palette": {
     "sources": "Sources",
@@ -307,7 +311,10 @@
     "colsSingular": "col",
     "colsPlural": "cols",
     "runStep": "Step {{n}} of {{total}} in the last run",
-    "runStepStale": "Step {{n}} of {{total}} in the last run - changed since; the next run updates it"
+    "runStepStale": "Step {{n}} of {{total}} in the last run - changed since; the next run updates it",
+    "rowsSingular": "row",
+    "rowsPlural": "rows",
+    "rowsIn": "{{rows}} {{unit}} in {{ms}} ms"
   },
   "common": {
     "save": "Save",
@@ -524,9 +531,13 @@
     "engine": {
       "title": "Workspace initialisation",
       "subtitle": "First-run setup - Otter ETL agent stays a tiny download and fetches the DuckDB engine and dbt Fusion now. Sample pipelines and data are added to a new workspace so you have something to run right away.",
+      "upgradeTitle": "DuckDB upgrade",
+      "upgradeSubtitle": "This version of Otter ETL agent runs on DuckDB {{target}}. Upgrade it to continue: the new engine replaces the old one and fetches its extensions, and your workspaces and pipelines stay as they are.",
+      "upgradeSubtitleFrom": "This version of Otter ETL agent runs on DuckDB {{target}}, and this machine has {{from}}. Upgrade it to continue: the new engine replaces the old one and fetches its extensions, and your workspaces and pipelines stay as they are.",
       "checking": "Checking installed engines…",
       "ready": "DuckDB ready.",
       "required": "DuckDB is required to run pipelines.",
+      "upgradeRequired": "Upgrade DuckDB to continue.",
       "continue": "Continue",
       "tagRequired": "required",
       "tagOptional": "optional",
@@ -840,6 +851,7 @@
     "sections": {
       "appearance": "Appearance",
       "proxy": "HTTP / HTTPS proxy",
+      "maptiles": "Map tiles",
       "memory": "Memory limit",
       "power": "Power mode",
       "unsigned": "Unsigned extensions",
@@ -861,6 +873,11 @@
     "proxy": {
       "help": "Routes REST and cloud-API connectors and the in-app updater through a proxy, so Otter ETL agent works behind a corporate proxy without setting a system environment variable. Leave empty for a direct connection."
     },
+    "maptiles": {
+      "help": "Off by default: a map of a GEOMETRY column draws its shapes on a plain background and reaches no server. Give an XYZ tile URL to draw longitude/latitude shapes over a basemap, for example {{example}}. The tiles come from that server, which then sees the area you look at, so use one whose terms allow it. Applies to the next map you open.",
+      "invalid": "Not used: a tile URL starts with http:// or https:// and names {z}, {x} and {y}.",
+      "attributionPlaceholder": "Credit shown on the map, e.g. © OpenStreetMap contributors"
+    },
     "memory": {
       "help": "Caps total RAM for every run in this workspace (sets DuckDB's memory_limit for both batched and per-stage execution). Leave empty for the engine default (about 80% of system RAM).",
       "placeholder": "e.g. 4096 (MB)"
@@ -872,7 +889,19 @@
       "maxRunsHelp": "Caps how many scheduled pipelines execute together. Each one gets its own memory limit and its own DuckDB process, so N at once needs roughly N times the memory above. Raise it only with the RAM to match.",
       "spill": "Spill folder",
       "spillPlaceholder": "empty = beside the run's own database",
-      "spillHelp": "Where DuckDB writes when a query outgrows memory. Point it at a bigger or faster disk. Every run gets a private subfolder, so concurrent runs cannot collide here."
+      "spillHelp": "Where DuckDB writes when a query outgrows memory. Point it at a bigger or faster disk. Every run gets a private subfolder, so concurrent runs cannot collide here.",
+      "gpuLabel": "GPU acceleration (NVIDIA Sirius)",
+      "gpuAuto": "Auto: use the GPU wherever Sirius loads",
+      "gpuOn": "On: a run that cannot use the GPU fails",
+      "gpuOff": "Off",
+      "gpuHelp": "Runs queries on an NVIDIA GPU through DuckDB's Sirius extension. It needs Linux (x86-64 or arm64) with a Turing or newer GPU and a driver for CUDA 12.8 or newer; on Windows and macOS runs use the CPU. The first use downloads Sirius's GPU backend once (about 0.7 GB, or 1.2 GB for a CUDA 12 driver). Loading it adds about a second to each DuckDB process a run starts, and a query Sirius cannot run on the GPU runs on the CPU.",
+      "gpuChecking": "Checking the GPU...",
+      "gpuReady": "Ready: Sirius {{backend}} on CUDA {{cuda}}.",
+      "gpuReadyBut": "But {{reason}}",
+      "gpuStateOff": "Off: runs use the CPU.",
+      "gpuNotInUse": "Not in use: {{reason}}",
+      "gpuNoReason": "no reason given",
+      "gpuCheckAgain": "Check again"
     },
     "unsigned": {
       "help": "Allow loading unsigned or community DuckDB extensions (for example a custom <code>quack</code> build). When on, the engine starts DuckDB with <code>-unsigned</code>. Leave off unless you trust the extension: it turns off signature verification for every run in this workspace.",

@@ -57,6 +57,8 @@ pub mod plugin;
 pub mod pools;
 pub mod release;
 pub mod follow_session;
+pub mod broadcast;
+pub mod subflow;
 pub mod sqlcomplete;
 pub mod sqldiag;
 pub mod openlineage;
@@ -67,6 +69,7 @@ pub mod format;
 pub mod fromsql;
 pub mod connection_test;
 pub mod catalog;
+pub mod gpu;
 pub mod runlock;
 pub mod testsuite;
 pub mod workspace_guide;
@@ -96,17 +99,38 @@ pub mod launch_env;
 pub mod ndjson;
 pub mod recovery;
 pub mod tls;
+mod http_walk;
 pub mod watermark;
 pub mod xsd;
 pub mod xsd_contract;
 mod connectors;
 mod hana;
 mod sharepoint;
+mod excel_online;
+mod chroma;
+mod pulsar;
+mod pinecone;
+mod grpc;
+mod orc;
+mod sqs;
+mod trino;
+mod sqlserver_cdc;
+mod mongo_cdc;
+mod mysql_cdc;
+mod arrow_file;
+mod edi;
+mod influxdb;
+mod servicebus;
+mod mqtt;
+mod ldap;
 pub use connectors::remote_fingerprint;
 mod run_log;
 mod util;
 pub(crate) use util::*;
-pub use util::{is_secret_prop_key, literal_secrets, SECRET_NEEDLES};
+pub use util::{
+    is_secret_prop_key, is_typed_pair_secret, literal_secrets, url_passwords, NAMED_PAIR_PROPS,
+    SECRET_NEEDLES,
+};
 pub use history::{append_run_record, load_run_history, record_run, RunRecord};
 pub use plan::{CompiledPipeline, PipelineDoc, Stage, StageKind};
 
@@ -120,12 +144,13 @@ use plan::{
     AvroSinkSpec, AvroSourceSpec, CassandraSinkSpec, CassandraSourceSpec, ClickHouseSinkSpec,
     ClickHouseSourceSpec, ClipboardSourceSpec, DatabricksSinkSpec, DatabricksSourceSpec,
     DbtSpec, DynamoDbSourceSpec, ElasticSourceSpec, EmailSinkSpec, EmailSourceSpec,
-    ManticoreSinkSpec, ManticoreSourceSpec,
+    ManticoreSinkSpec, ManticoreSourceSpec, DruidSinkSpec, DruidSourceSpec,
     FormatFileSinkSpec,
     FormatFileSourceSpec, FormatKind, FtpSinkSpec, FtpSourceSpec, GitSourceSpec,
     GizmoSqlSinkSpec, GizmoSqlSourceSpec, HtmlSourceSpec, ModelCardSpec, PdfSourceSpec, HuggingFaceSinkSpec,
     JavaScriptSpec, JqSpec, PythonSpec,
-    KafkaSinkSpec, KafkaSourceSpec, KinesisSourceSpec, LanceSinkSpec, LanceSourceSpec,
+    GSheetsAuth, GSheetsSinkSpec, GSheetsSourceSpec, GSheetsWriteMode, KafkaSinkSpec, KafkaSourceSpec, KinesisSinkSpec, KinesisSourceSpec,
+    LanceSinkSpec, LanceSourceSpec,
     PixeltableSinkSpec, PixeltableSourceSpec,
     VortexSinkSpec, VortexSourceSpec,
     MilvusSourceSpec, MongoSinkSpec,
@@ -139,7 +164,7 @@ use plan::{
     SnowflakeSinkSpec,
     SnowflakeSourceSpec,
     SqlServerSinkSpec,
-    SqlServerSourceSpec, WasmSpec, WeaviateSourceSpec, WebSocketSinkSpec, WebSocketSourceSpec,
+    SqlServerSourceSpec, WasmSpec, WeaviateSourceSpec, WebSocketSinkSpec, WebSocketSourceSpec, WsServerSinkSpec,
     WebhookSourceSpec, WebhookSpec, XmlSinkSpec, XmlSourceSpec,
 };
 
@@ -171,6 +196,10 @@ impl From<EngineError> for InspectError {
 const PREVIEW_LIMIT: usize = 8;
 /// Rows captured per stage during a run (shown in the node Preview tab).
 const PREVIEW_ROW_LIMIT: usize = 100;
+/// Most preview rows a run-to-here may keep for its target node (#372): enough
+/// for a map to draw more than a sample, not so many that one request pulls a
+/// whole table across the wire.
+const TARGET_PREVIEW_MAX_ROWS: usize = 10_000;
 
 /// Upper bound on input rows for xf.ai.dedupe. The stage compares every row
 /// against all previously-kept rows (O(N^2) cosine), so an unbounded input can
@@ -186,6 +215,14 @@ pub struct DuckdbEngine {
     cancel: Arc<AtomicBool>,
     /// Whether per-node preview rows are wanted. See [`DuckdbEngine::without_previews`].
     previews: bool,
+    /// #372: preview rows kept for the target of a partial run when more than
+    /// [`PREVIEW_ROW_LIMIT`] were asked for. See [`DuckdbEngine::with_target_preview_rows`].
+    target_preview_rows: Option<usize>,
+    /// Whether this run stops at breakpoints on links. See [`DuckdbEngine::with_breakpoints`].
+    breakpoints: bool,
+    /// #292: the listeners snk.wsserver broadcasts through. Only the follow loop
+    /// has them; see [`DuckdbEngine::with_broadcast_hub`].
+    pub(crate) broadcast: Option<Arc<broadcast::Hub>>,
     /// Substitutions a job passes to everything it runs, however deep.
     ///
     /// A job's return file is named by whoever called it, but the rows may be written from
@@ -433,6 +470,9 @@ impl DuckdbEngine {
     pub fn new(bin: PathBuf) -> Self {
         Self {
             previews: true,
+            target_preview_rows: None,
+            breakpoints: false,
+            broadcast: None,
             bin,
             inherited_subs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             cancel: Arc::new(AtomicBool::new(false)),
@@ -565,6 +605,40 @@ impl DuckdbEngine {
         self
     }
 
+    /// #372: keep up to `rows` preview rows for the target of a partial run, so a
+    /// map of that node's geometry can draw more than the 100 every step keeps.
+    /// Every other step keeps [`PREVIEW_ROW_LIMIT`], and a full run has no target,
+    /// so this changes nothing there. Held between 100 and [`TARGET_PREVIEW_MAX_ROWS`].
+    pub fn with_target_preview_rows(mut self, rows: usize) -> Self {
+        self.target_preview_rows = Some(rows.clamp(PREVIEW_ROW_LIMIT, TARGET_PREVIEW_MAX_ROWS));
+        self
+    }
+
+    /// Stop at breakpoints on links (see `EdgeData::breakpoint`). Only the editors
+    /// ask for this: a scheduled, headless or deployed run of the same file must
+    /// run straight through, so the default is to ignore them.
+    pub fn with_breakpoints(mut self) -> Self {
+        self.breakpoints = true;
+        self
+    }
+
+    /// #292: broadcast through `hub`'s listeners. The follow loop passes the hub
+    /// it owns, so a listener stays open across passes and a consumer stays
+    /// attached between them. Any other run has none and refuses snk.wsserver.
+    pub fn with_broadcast_hub(mut self, hub: Arc<broadcast::Hub>) -> Self {
+        self.broadcast = Some(hub);
+        self
+    }
+
+    /// Preview rows to keep for one step: the usual [`PREVIEW_ROW_LIMIT`], or what
+    /// a run-to-here asked for when this step is its target (#372).
+    fn preview_limit(&self, node_id: &str, target: Option<&str>) -> usize {
+        match self.target_preview_rows {
+            Some(rows) if target == Some(node_id) => rows,
+            _ => PREVIEW_ROW_LIMIT,
+        }
+    }
+
     /// A clone of this engine carrying a FRESH, independent cancel flag, for a
     /// new top-level run. Each run owns its own cancellation scope: cancelling
     /// (or a stale cancel from) one run must not stop another concurrent run,
@@ -576,6 +650,12 @@ impl DuckdbEngine {
             bin: self.bin.clone(),
             cancel: Arc::new(AtomicBool::new(false)),
             previews: self.previews,
+            // Asked for by one run-to-here, for one node: never carried into the next run.
+            target_preview_rows: None,
+            // An editor asks for breakpoints run by run; a new run starts without.
+            breakpoints: false,
+            // A broadcast listener belongs to a follow loop, never to a fresh run.
+            broadcast: None,
             // A new run is a new identity; carrying the previous one forward
             // would file this run's log lines under that run.
             run_id: None,
@@ -604,6 +684,9 @@ impl DuckdbEngine {
             bin: self.bin.clone(),
             cancel: Arc::clone(&self.cancel),
             previews: false,
+            target_preview_rows: None,
+            breakpoints: false,
+            broadcast: None,
             run_id: None,
             artifacts: Arc::new(std::sync::Mutex::new(Vec::new())),
             outputs: Arc::new(std::sync::Mutex::new(Default::default())),
@@ -702,6 +785,11 @@ impl DuckdbEngine {
         // behind a banner, and the banner was all a run reported. The variable
         // rather than `-no-agent`, which a 1.5 CLI refuses as an unknown option.
         cmd.env("DUCKDB_AGENT_MODE", "0");
+        // A run with the GPU loads Sirius, which reads the config Duckle wrote
+        // for it, if it wrote one (`gpu.rs`).
+        if let Some(cfg) = crate::gpu::config_for_children() {
+            cmd.env("SIRIUS_CONFIG_FILE", cfg);
+        }
         if json {
             cmd.arg("-json");
         }
@@ -1698,6 +1786,15 @@ impl DuckdbEngine {
         if let Err(e) = crate::format::refuse_if_too_new(doc.format_version) {
             return RunResult::failed(total_start, e.to_string());
         }
+        // Sub-flows run as their own nodes inside this pipeline. Expanded before
+        // anything reads the graph, so the plan, masking (tags by node id),
+        // previews and lineage all see the same nodes.
+        let subs = self.inherited_subs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let expanded = match crate::subflow::expand(doc, &subs) {
+            Ok(expanded) => expanded,
+            Err(e) => return RunResult::failed(total_start, e.to_string()),
+        };
+        let doc = expanded.as_ref().unwrap_or(doc);
 
         if !cli_present(&self.bin) {
             return RunResult::failed(total_start, duckdb_missing_message(&self.bin));
@@ -1790,7 +1887,55 @@ impl DuckdbEngine {
         // about retries.
         plan::apply_output_bindings(&mut compiled.stages, &self.output_bindings);
         plan::drop_stages(&mut compiled.stages, &self.skip_nodes);
+        if let Err(e) = crate::subflow::refuse_unfed_inputs(doc, &compiled.stages) {
+            return RunResult::failed(total_start, e.to_string());
+        }
         let compiled = compiled;
+
+        // #406: a position an earlier run reached but could not record goes in
+        // place before any node reads state. That run's sinks had written, so
+        // starting from the position before it would read those rows again, and
+        // a sink that appends would hold them twice. Full runs only: a probe or
+        // a "Run from here" records no state, so it has nothing to put right and
+        // must not fail over something it cannot fix.
+        if target.is_none() && !self.probing {
+            if let Some(dir) = crate::connectors::state_folder(pipeline_name) {
+                match settle_unrecorded(&dir) {
+                    Ok(notes) => {
+                        for message in notes {
+                            user_on_event(PipelineEvent::Log {
+                                node_id: String::new(),
+                                level: "warn".into(),
+                                message,
+                            });
+                        }
+                    }
+                    Err(e) => return RunResult::failed(total_start, e),
+                }
+            }
+        }
+
+        // GPU acceleration (NVIDIA Sirius): decided once for the whole run, and
+        // held until it ends, so every DuckDB process the run starts agrees and a
+        // second run waits its turn on the CPU. Never for an autodetect probe:
+        // a sample read would pay Sirius's start-up for nothing.
+        let gpu_run = if self.probing {
+            None
+        } else {
+            match crate::gpu::for_run(&self.bin) {
+                Ok(crate::gpu::RunGpu::Gpu(run, note)) => {
+                    user_on_event(PipelineEvent::Log { node_id: String::new(), level: "info".into(), message: note });
+                    Some(run)
+                }
+                Ok(crate::gpu::RunGpu::Cpu(note)) => {
+                    if let Some(message) = note {
+                        user_on_event(PipelineEvent::Log { node_id: String::new(), level: "info".into(), message });
+                    }
+                    None
+                }
+                Err(e) => return RunResult::failed(total_start, e),
+            }
+        };
 
         // Component-level run log (Splunk / Dynatrace), gated on
         // DUCKLE_LOG_DIR. We tee every event through it so BOTH the fast
@@ -1935,6 +2080,12 @@ impl DuckdbEngine {
         // run succeeds, so a later-stage failure never advances the mark past
         // rows that were never actually delivered. (state file path, json).
         let mut pending_writes: Vec<PendingWrite> = Vec::new();
+        // Messages a queue source (SQS, Service Bus) received, deleted or
+        // completed only if the whole run succeeds. A preview or a probe only
+        // looks: it deletes and completes nothing.
+        let mut sqs_received: Vec<crate::sqs::SqsReceived> = Vec::new();
+        let mut servicebus_received: Vec<crate::servicebus::ServiceBusReceived> = Vec::new();
+        let queue_peek = target.is_some() || self.probing;
         // Remote objects this run reads or writes, for the signed manifest. A
         // local file source is already pinned by path; an s3:// or https:// one
         // has no path, so without this the most important boundary in a raw-zone
@@ -1984,7 +2135,11 @@ impl DuckdbEngine {
                             .map(|p| std::path::Path::new(p).exists())
                             .unwrap_or(false))
         };
+        // A run with breakpoints goes a stage at a time: the batched path is one
+        // DuckDB script, with nowhere between stages to stop.
+        let armed = self.armed_breakpoints(doc);
         let batchable = target.is_none()
+            && armed.is_empty()
             && compiled.stages.len() >= 2
             && compiled.stages.iter().all(&stage_batchable);
 
@@ -2031,7 +2186,10 @@ impl DuckdbEngine {
                 counts_need_every_column,
                 &EndOfRun::from_doc(doc),
                 &mut on_event,
+                gpu_run.as_ref(),
             );
+            let mut r = r;
+            r.link_previews = self.link_previews(&db_path, doc, &r.nodes);
             return r;
         }
 
@@ -2146,6 +2304,7 @@ impl DuckdbEngine {
             direct_sink_for.keys().map(|k| k.as_str()).collect();
         let counted_by_sink = views_counted_by_sink(&compiled.stages, &direct_sink_sources);
 
+        let mut stopped_at: Option<BreakpointHit> = None;
         for stage in &compiled.stages {
             if self.cancel.load(Ordering::Relaxed) {
                 was_cancelled = true;
@@ -2256,7 +2415,7 @@ impl DuckdbEngine {
             // settings once, and tests can set them ad-hoc.
             // Same builder the batched path uses, so a setting added to one
             // cannot go missing from the other.
-            let memory_pragma = resource_pragmas(Some(&db_path), stage.memory_limit_mb);
+            let memory_pragma = resource_pragmas(Some(&db_path), stage.memory_limit_mb, gpu_run.as_ref());
             // Enforce "error if exists" before writing a local file sink.
             // A legacy job routinely branches on how many rows or files an earlier
             // component saw. Those figures are already recorded per node, so expose them
@@ -2719,6 +2878,10 @@ impl DuckdbEngine {
                     Some(RuntimeSpec::ManticoreSource(spec)) => {
                         self.run_manticore_source(&db_path, spec)
                     }
+                    Some(RuntimeSpec::DruidSource(spec)) => self.run_druid_source(&db_path, spec),
+                    Some(RuntimeSpec::DruidSink(spec)) => {
+                        self.run_druid_sink(&db_path, &secret_prefix, spec)
+                    }
                     Some(RuntimeSpec::ManticoreSink(spec)) => {
                         self.run_manticore_sink(&db_path, &secret_prefix, spec)
                     }
@@ -2780,6 +2943,15 @@ impl DuckdbEngine {
                     Some(RuntimeSpec::AccessSink(spec)) => self.run_access_sink(&db_path, spec),
                     Some(RuntimeSpec::SharePointSource(spec)) => self.run_sharepoint_source(&db_path, spec),
                     Some(RuntimeSpec::SharePointSink(spec)) => self.run_sharepoint_sink(&db_path, spec),
+                    Some(RuntimeSpec::ExcelOnlineSource(spec)) => self.run_excel_online_source(&db_path, spec),
+                    Some(RuntimeSpec::ChromaSource(spec)) => self.run_chroma_source(&db_path, spec),
+                    Some(RuntimeSpec::ChromaSink(spec)) => self.run_chroma_sink(&db_path, spec),
+                    Some(RuntimeSpec::PulsarSource(spec)) => {
+                        self.run_pulsar_source(&db_path, spec, pipeline_name, &mut pending_writes)
+                    }
+                    Some(RuntimeSpec::PulsarSink(spec)) => self.run_pulsar_sink(&db_path, spec),
+                    Some(RuntimeSpec::PineconeSource(spec)) => self.run_pinecone_source(&db_path, spec),
+                    Some(RuntimeSpec::GrpcSource(spec)) => self.run_grpc_source(&db_path, spec),
                     Some(RuntimeSpec::ClickhouseSink(spec)) => {
                         self.run_clickhouse_sink(&db_path, spec)
                     }
@@ -2839,6 +3011,9 @@ impl DuckdbEngine {
                     Some(RuntimeSpec::FormatSource(spec)) => self.run_format_source(&db_path, spec),
                     Some(RuntimeSpec::FormatSink(spec)) => self.run_format_sink(&db_path, spec),
                     Some(RuntimeSpec::KafkaSink(spec)) => self.run_kafka_sink(&db_path, spec),
+                    Some(RuntimeSpec::KinesisSink(spec)) => self.run_kinesis_sink(&db_path, spec),
+                    Some(RuntimeSpec::GSheetsSource(spec)) => self.run_gsheets_source(&db_path, spec),
+                    Some(RuntimeSpec::GSheetsSink(spec)) => self.run_gsheets_sink(&db_path, spec),
                     Some(RuntimeSpec::KafkaSource(spec)) => {
                         self.run_kafka_source(&db_path, spec, pipeline_name, &mut pending_writes)
                     }
@@ -2860,6 +3035,34 @@ impl DuckdbEngine {
                     Some(RuntimeSpec::XmlSink(spec)) => self.run_xml_sink(&db_path, spec),
                     Some(RuntimeSpec::AvroSink(spec)) => self.run_avro_sink(&db_path, spec),
                     Some(RuntimeSpec::QvdSink(spec)) => self.run_qvd_sink(&db_path, spec),
+                    Some(RuntimeSpec::OrcSource(spec)) => self.run_orc_source(&db_path, spec),
+                    Some(RuntimeSpec::OrcSink(spec)) => self.run_orc_sink(&db_path, spec),
+                    Some(RuntimeSpec::SqsSource(spec)) => {
+                        self.run_sqs_source(&db_path, spec, queue_peek, &mut sqs_received)
+                    }
+                    Some(RuntimeSpec::SqsSink(spec)) => self.run_sqs_sink(&db_path, spec),
+                    Some(RuntimeSpec::ServiceBusSource(spec)) => {
+                        self.run_servicebus_source(&db_path, spec, queue_peek, &mut servicebus_received)
+                    }
+                    Some(RuntimeSpec::ServiceBusSink(spec)) => self.run_servicebus_sink(&db_path, spec),
+                    Some(RuntimeSpec::MqttSource(spec)) => self.run_mqtt_source(&db_path, spec, queue_peek),
+                    Some(RuntimeSpec::MqttSink(spec)) => self.run_mqtt_sink(&db_path, spec),
+                    Some(RuntimeSpec::LdapSource(spec)) => self.run_ldap_source(&db_path, spec),
+                    Some(RuntimeSpec::TrinoSource(spec)) => self.run_trino_source(&db_path, spec),
+                    Some(RuntimeSpec::SqlServerCdc(spec)) => {
+                        self.run_sqlserver_cdc(&db_path, spec, pipeline_name, &mut pending_writes)
+                    }
+                    Some(RuntimeSpec::MongoCdc(spec)) => {
+                        self.run_mongo_cdc(&db_path, spec, pipeline_name, &mut pending_writes)
+                    }
+                    Some(RuntimeSpec::MysqlCdc(spec)) => {
+                        self.run_mysql_cdc(&db_path, spec, pipeline_name, &mut pending_writes)
+                    }
+                    Some(RuntimeSpec::ArrowSource(spec)) => self.run_arrow_source(&db_path, spec),
+                    Some(RuntimeSpec::ArrowSink(spec)) => self.run_arrow_sink(&db_path, spec),
+                    Some(RuntimeSpec::EdiSource(spec)) => self.run_edi_source(&db_path, spec),
+                    Some(RuntimeSpec::InfluxSource(spec)) => self.run_influxdb_source(&db_path, spec),
+                    Some(RuntimeSpec::InfluxSink(spec)) => self.run_influxdb_sink(&db_path, spec),
                     Some(RuntimeSpec::GizmoSqlSource(spec)) => {
                         self.run_gizmosql_source(&db_path, spec)
                     }
@@ -2960,6 +3163,7 @@ impl DuckdbEngine {
                     Some(RuntimeSpec::WebSocketSink(spec)) => {
                         self.run_websocket_sink(&db_path, spec)
                     }
+                    Some(RuntimeSpec::WsServerSink(spec)) => self.run_wsserver_sink(&db_path, spec),
                     Some(RuntimeSpec::EmailSink(spec)) => self.run_email_sink(&db_path, spec),
                     Some(RuntimeSpec::DynamodbSource(spec)) => {
                         self.run_dynamodb_source(&db_path, spec)
@@ -3159,11 +3363,14 @@ impl DuckdbEngine {
                         // A view whose rows a self-counting sink is about to
                         // write skips its own COUNT(*) and keeps its preview;
                         // the figure arrives when that sink reports.
+                        // A run with breakpoints can stop before the sink that
+                        // would have counted this view, so it counts itself.
                         StageKind::View => self.count_and_preview(
                             &db_path,
                             &stage.node_id,
-                            !counted_by_sink.contains(stage.node_id.as_str()),
+                            !counted_by_sink.contains(stage.node_id.as_str()) || !armed.is_empty(),
                             counts_need_every_column,
+                            self.preview_limit(&stage.node_id, target),
                         ),
                     };
                     nodes.insert(
@@ -3310,10 +3517,35 @@ impl DuckdbEngine {
             if incomplete_reason.is_some() {
                 break;
             }
+            // A breakpoint on a link leaving this step stops the run here when a
+            // row that went down the link matches, before any step downstream
+            // reads one. A condition that cannot be checked fails the run: a
+            // breakpoint that could never fire looks just like one that found nothing.
+            let finished = nodes
+                .get(&stage.node_id)
+                .is_some_and(|s| s.status == "ok" || s.status == "unchanged");
+            if finished && !armed.is_empty() {
+                match self.breakpoint_hit(&db_path, &armed, &stage.node_id) {
+                    Ok(Some(hit)) => {
+                        stopped_at = Some(hit);
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        overall_error = Some(redact_secret_values(&e, &redact_secrets));
+                        break;
+                    }
+                }
+            }
         }
         // Every stage after the stop is recorded as skipped, so the run report
         // says which work did not happen rather than simply omitting it.
-        if incomplete_reason.is_some() {
+        if incomplete_reason.is_some() || stopped_at.is_some() {
+            let why = if stopped_at.is_some() {
+                "not run: the run stopped at a breakpoint"
+            } else {
+                "not run: an earlier stage stopped at its budget"
+            };
             for stage in &compiled.stages {
                 if nodes.contains_key(&stage.node_id) {
                     continue;
@@ -3324,7 +3556,7 @@ impl DuckdbEngine {
                         status: "skipped".into(),
                         kind: None,
                         component: Some(stage.component_id.clone()),
-                        note: Some("not run: an earlier stage stopped at its budget".into()),
+                        note: Some(why.into()),
                         rows: None,
                         duration_ms: None,
                         error: None,
@@ -3350,6 +3582,8 @@ impl DuckdbEngine {
             "cancelled"
         } else if overall_error.is_some() {
             "error"
+        } else if stopped_at.is_some() {
+            "stopped"
         } else {
             "ok"
         };
@@ -3375,14 +3609,14 @@ impl DuckdbEngine {
             // A failure here is NOT ignorable, which is what it used to be.
             // "ok" from a pipeline that registered a model means the card is on
             // disk; if the write failed, saying ok is a lie a later run acts on -
-            // src.model would read a stale `latest`, or nothing at all. A
-            // watermark or Kafka offset that did not land is milder, since the
-            // next run simply redoes that window, but it still has to be visible
-            // rather than silent.
+            // src.model would read a stale `latest`, or nothing at all.
             //
             // The rows are already written by this point, so this reports a run
-            // whose OUTPUT succeeded and whose recorded STATE did not. That is
-            // precisely what happened, and re-running is safe.
+            // whose OUTPUT succeeded and whose recorded STATE did not. A position
+            // left where it was is NOT harmless (#406): the next run would read
+            // these rows again and an appending sink would hold them twice. So a
+            // position that cannot be put in place is kept beside its file, and
+            // the next run puts it in place before it reads anything.
             let mut failures: Vec<String> = Vec::new();
             for PendingWrite { path, value, prior } in &pending_writes {
                 // Somebody changed this while the run was in flight. Their
@@ -3398,38 +3632,39 @@ impl DuckdbEngine {
                         continue;
                     }
                 }
-                if let Some(parent) = path.parent() {
-                    if let Err(e) = std::fs::create_dir_all(parent) {
-                        failures.push(format!("{}: create {}: {}", path.display(), parent.display(), e));
-                        continue;
-                    }
-                }
-                let text = match serde_json::to_string_pretty(value) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        failures.push(format!("{}: serialize: {}", path.display(), e));
-                        continue;
-                    }
-                };
-                // Write to a temp file and rename over the target, so a reader
-                // never sees a half-written file. A model pointer is read by
-                // other pipelines while this one is running, and a torn read
-                // there is a wrong answer rather than an error. On Windows
-                // rename replaces the destination, so removing it first would
-                // only open a window where it does not exist.
-                let tmp = path.with_extension("json.tmp");
-                if let Err(e) = std::fs::write(&tmp, text) {
-                    failures.push(format!("{}: write: {}", path.display(), e));
+                let Err(failure) = write_state_file(path, value) else {
                     continue;
-                }
-                if let Err(e) = std::fs::rename(&tmp, path) {
-                    let _ = std::fs::remove_file(&tmp);
-                    failures.push(format!("{}: rename into place: {}", path.display(), e));
-                }
+                };
+                failures.push(match prior {
+                    // A model card is not a position: the next run registers its own.
+                    PriorState::Unchecked => failure,
+                    PriorState::Was(read) => match keep_unrecorded(path, value, read) {
+                        Some(side) => format!(
+                            "{failure}. The position it reached is kept in {} and goes in place before the next run \
+                             reads anything, so these rows are not read again; delete that file first to read them again",
+                            side.display()
+                        ),
+                        None => format!(
+                            "{failure}. The next run starts from the earlier position and reads these rows again, \
+                             so a sink that appends holds them twice"
+                        ),
+                    },
+                });
+            }
+            // Received messages are deleted only now, the run known to have
+            // succeeded. One left undeleted comes back, which the run says.
+            let undeleted: Vec<String> = sqs_received
+                .iter()
+                .filter_map(|r| crate::sqs::delete_received(r).err())
+                .chain(servicebus_received.iter().filter_map(|r| crate::servicebus::complete_received(self, r).err()))
+                .collect();
+            if !undeleted.is_empty() {
+                overall_error.get_or_insert(format!("the pipeline ran, but {}", undeleted.join("; ")));
+                final_status = "error";
             }
             if !failures.is_empty() {
                 overall_error.get_or_insert(format!(
-                    "the pipeline ran, but {} could not be recorded: {}",
+                    "the pipeline ran and wrote its output, but {} could not be recorded: {}",
                     if failures.len() == 1 {
                         "its state".to_string()
                     } else {
@@ -3459,6 +3694,12 @@ impl DuckdbEngine {
         // a preview useful for debugging and none of them is the sensitive part.
         let mut preview = preview;
         mask::mask_previews(&mut preview, &mask::tags_from_doc(doc));
+        let link_previews = self.link_previews(&db_path, doc, &nodes);
+        // The rows a breakpoint stopped on are masked like any other preview.
+        let stopped_at = stopped_at.map(|mut hit| {
+            mask::mask_previews(std::slice::from_mut(&mut hit.preview), &mask::tags_from_doc(doc));
+            hit
+        });
         let unchanged = run_was_unchanged(&nodes);
         RunResult {
             cache_keys,
@@ -3466,6 +3707,8 @@ impl DuckdbEngine {
             duration_ms: total_start.elapsed().as_millis() as u64,
             nodes,
             preview,
+            link_previews,
+            stopped_at,
             error: overall_error,
             category,
             unchanged,
@@ -3515,6 +3758,8 @@ impl DuckdbEngine {
         // What the end of the run reports from the document. Same reason again.
         end: &EndOfRun,
         on_event: &mut dyn FnMut(PipelineEvent),
+        // The run's GPU, decided by the caller for every path alike.
+        gpu: Option<&crate::gpu::GpuRun>,
     ) -> RunResult {
         use std::io::Write;
         use std::process::Stdio;
@@ -3587,7 +3832,7 @@ impl DuckdbEngine {
             batched_sql.push_str(secret_prefix);
             batched_sql.push('\n');
         }
-        batched_sql.push_str(&resource_pragmas(Some(&db_path), None));
+        batched_sql.push_str(&resource_pragmas(Some(&db_path), None, gpu));
 
         // Relations this batch has already emitted a COUNT(*) for. A sink
         // counts its UPSTREAM relation, which is normally the view the
@@ -3808,6 +4053,11 @@ impl DuckdbEngine {
         cmd.arg("-no-init");
         // Agent mode off, as in run(): this path passes no output mode either.
         cmd.env("DUCKDB_AGENT_MODE", "0");
+        // A run with the GPU loads Sirius, which reads the config Duckle wrote
+        // for it, if it wrote one (`gpu.rs`).
+        if let Some(cfg) = crate::gpu::config_for_children() {
+            cmd.env("SIRIUS_CONFIG_FILE", cfg);
+        }
         if allow_unsigned_extensions() {
             cmd.arg("-unsigned");
         }
@@ -4113,6 +4363,8 @@ impl DuckdbEngine {
             duration_ms,
             nodes,
             preview,
+            link_previews: Vec::new(),
+            stopped_at: None,
             error: overall_error,
             category,
             unchanged,
@@ -4216,6 +4468,126 @@ fn count_projection(every_column: bool) -> &'static str {
         Ok(n)
     }
 
+    /// The breakpoints this run stops at: none unless it asked for them (see
+    /// [`DuckdbEngine::with_breakpoints`]), and only links whose condition is not blank.
+    fn armed_breakpoints(&self, doc: &PipelineDoc) -> Vec<ArmedBreakpoint> {
+        if !self.breakpoints {
+            return Vec::new();
+        }
+        doc.edges
+            .iter()
+            .filter_map(|e| {
+                let condition = e.data.as_ref()?.breakpoint.as_deref()?.trim();
+                if condition.is_empty() {
+                    return None;
+                }
+                Some(ArmedBreakpoint {
+                    edge_id: e.id.clone(),
+                    source: e.source.clone(),
+                    target: e.target.clone(),
+                    port: e.source_handle.as_deref().map(plan::canonical_port).unwrap_or("main").to_string(),
+                    condition: condition.to_string(),
+                })
+            })
+            .collect()
+    }
+
+    /// Whether a breakpoint on a link leaving `step` matches any of the rows that
+    /// went down that link: how many did, and the first of them. Err when its
+    /// condition cannot be checked, which the caller reports rather than skips.
+    fn breakpoint_hit(&self, db: &Path, armed: &[ArmedBreakpoint], step: &str) -> Result<Option<BreakpointHit>, String> {
+        for bp in armed.iter().filter(|b| b.source == step) {
+            let q = plan::quote_ident(&plan::output_table_ref(&bp.source, Some(&bp.port)));
+            let cond = &bp.condition;
+            let sql = format!(
+                "SELECT count(*) AS n FROM {q} WHERE ({cond}); SELECT * FROM (DESCRIBE {q}); \
+                 SELECT * FROM {q} WHERE ({cond}) LIMIT {PREVIEW_ROW_LIMIT};"
+            );
+            let text = self.run(Some(db), &sql, true).map_err(|e| {
+                format!(
+                    "The breakpoint on the link {} -> {} could not be checked ({}): {}",
+                    bp.source, bp.target, bp.condition, e
+                )
+            })?;
+            let arrays = parse_json_arrays(&text);
+            let matched = arrays
+                .first()
+                .and_then(|a| a.first())
+                .and_then(|r| r.get("n"))
+                .and_then(|v| v.as_u64().or_else(|| v.as_i64().map(|x| x.max(0) as u64)))
+                .unwrap_or(0);
+            if matched == 0 {
+                continue;
+            }
+            let schema_rows = arrays.get(1).cloned().unwrap_or_default();
+            return Ok(Some(BreakpointHit {
+                edge_id: bp.edge_id.clone(),
+                source: bp.source.clone(),
+                target: bp.target.clone(),
+                port: bp.port.clone(),
+                condition: bp.condition.clone(),
+                matched,
+                preview: NodePreview {
+                    node_id: bp.source.clone(),
+                    columns: schema_rows.iter().filter_map(parse_describe_row).collect(),
+                    rows: arrays.get(2).cloned().unwrap_or_default(),
+                    sql_types: schema_rows.iter().filter_map(describe_row_sql_type).collect(),
+                },
+            }));
+        }
+        Ok(None)
+    }
+
+    /// The rows that went down each link leaving a port other than `main`, read
+    /// from the run's database after its steps ran. A main-port link carries its
+    /// step's own preview, so it is not repeated.
+    ///
+    /// Read after the run rather than inside it: the batched path is one DuckDB
+    /// script under -bail, where a read that failed would fail the run, and the
+    /// rows of a link must never be able to do that. A port whose rows cannot be
+    /// read simply has none. Masked by the tags of the step the link leaves, the
+    /// same rule as that step's own preview (#301).
+    fn link_previews(
+        &self,
+        db: &Path,
+        doc: &PipelineDoc,
+        ran: &std::collections::BTreeMap<String, NodeRunStatus>,
+    ) -> Vec<LinkPreview> {
+        if !self.previews {
+            return Vec::new();
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        for edge in &doc.edges {
+            let port = edge.source_handle.as_deref().map(plan::canonical_port).unwrap_or("main");
+            let finished = ran
+                .get(&edge.source)
+                .is_some_and(|s| s.status == "ok" || s.status == "unchanged");
+            if port == "main" || !finished || !seen.insert((edge.source.clone(), port.to_string())) {
+                continue;
+            }
+            let q = plan::quote_ident(&plan::output_table_ref(&edge.source, Some(port)));
+            let sql = format!("SELECT * FROM (DESCRIBE {q}); SELECT * FROM {q} LIMIT {PREVIEW_ROW_LIMIT};");
+            let Ok(text) = self.run(Some(db), &sql, true) else { continue };
+            let arrays = parse_json_arrays(&text);
+            let Some(schema_rows) = arrays.first() else { continue };
+            out.push(LinkPreview {
+                port: port.to_string(),
+                preview: NodePreview {
+                    node_id: edge.source.clone(),
+                    columns: schema_rows.iter().filter_map(parse_describe_row).collect(),
+                    rows: arrays.get(1).cloned().unwrap_or_default(),
+                    sql_types: schema_rows.iter().filter_map(describe_row_sql_type).collect(),
+                },
+            });
+        }
+        let tags = mask::tags_from_doc(doc);
+        for link in &mut out {
+            mask::mask_previews(std::slice::from_mut(&mut link.preview), &tags);
+        }
+        out
+    }
+
     /// Count + schema + preview for a view stage's relation in ONE duckdb
     /// spawn instead of three (count_rows + a DESCRIBE + a SELECT). Runs the
     /// three statements together; -json mode prints one result array per
@@ -4233,6 +4605,7 @@ fn count_projection(every_column: bool) -> &'static str {
         name: &str,
         want_count: bool,
         every_column: bool,
+        preview_rows: usize,
     ) -> (Option<u64>, Option<NodePreview>) {
         if !want_count && !self.previews {
             return (None, None);
@@ -4252,7 +4625,7 @@ fn count_projection(every_column: bool) -> &'static str {
             sql.push_str(&format!(
                 " SELECT * FROM (DESCRIBE {q}); SELECT * FROM {q} LIMIT {lim};",
                 q = q,
-                lim = PREVIEW_ROW_LIMIT
+                lim = preview_rows
             ));
         }
         // -bail makes a missing relation fail the whole invocation; treat
@@ -7460,7 +7833,8 @@ fn build_native_upsert_sql(
                 // skips flagged rows; a prior DELETE removes flagged keys.
                 Some(dc) => {
                     let flag = format!("\"{}\"", dc.replace('"', "\"\""));
-                    let v = spec.delete_value.replace('\'', "''");
+                    let (deletes, stays) =
+                        plan::delete_flag_sql(&flag, &spec.delete_value, |v| v.replace('\'', "''"));
                     let col_list = data_cols
                         .iter()
                         .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
@@ -7468,19 +7842,17 @@ fn build_native_upsert_sql(
                         .join(", ");
                     vec![
                         format!(
-                            "DELETE FROM {target} WHERE ({keys}) IN (SELECT {keys} FROM {staging} WHERE {flag} = '{v}')",
+                            "DELETE FROM {target} WHERE ({keys}) IN (SELECT {keys} FROM {staging} WHERE {deletes})",
                             target = target_native,
                             staging = staging_native,
                             keys = key_list,
-                            flag = flag,
-                            v = v,
+                            deletes = deletes,
                         ),
                         format!(
-                            "INSERT INTO {target} ({cols}) SELECT {cols} FROM {staging} WHERE ({flag} IS NULL OR {flag} <> '{v}') {conflict}",
+                            "INSERT INTO {target} ({cols}) SELECT {cols} FROM {staging} WHERE {stays} {conflict}",
                             target = target_native,
                             staging = staging_native,
-                            flag = flag,
-                            v = v,
+                            stays = stays,
                             cols = col_list,
                             conflict = conflict
                         ),
@@ -7542,7 +7914,8 @@ fn build_native_upsert_sql(
                 }
                 Some(dc) => {
                     let flag = format!("`{}`", dc.replace('`', "``"));
-                    let v = spec.delete_value.replace('\'', "''");
+                    let (deletes, stays) =
+                        plan::delete_flag_sql(&flag, &spec.delete_value, |v| v.replace('\'', "''"));
                     let key_list = spec
                         .conflict_cols
                         .iter()
@@ -7564,18 +7937,16 @@ fn build_native_upsert_sql(
                     };
                     vec![
                         format!(
-                            "DELETE FROM {target} WHERE ({keys}) IN (SELECT {keys} FROM {staging} WHERE {flag} = '{v}')",
+                            "DELETE FROM {target} WHERE ({keys}) IN (SELECT {keys} FROM {staging} WHERE {deletes})",
                             target = target_native,
                             staging = staging_native,
                             keys = key_list,
-                            flag = flag,
-                            v = v
+                            deletes = deletes
                         ),
                         format!(
-                            "{head} ({cols}) SELECT {cols} FROM {staging} WHERE ({flag} IS NULL OR {flag} <> '{v}'){tail}",
+                            "{head} ({cols}) SELECT {cols} FROM {staging} WHERE {stays}{tail}",
                             staging = staging_native,
-                            flag = flag,
-                            v = v,
+                            stays = stays,
                             cols = col_list,
                             head = insert_head,
                             tail = on_dup_tail
@@ -7963,6 +8334,8 @@ pub fn effective_resource_limits() -> std::collections::BTreeMap<String, String>
         ("DUCKLE_MAX_TEMP_DIR_SIZE", "maxTempDirectorySize"),
         ("DUCKLE_ASYNC_THREADS", "asyncThreads"),
         ("DUCKLE_READ_AHEAD_DEPTH", "readAheadDepth"),
+        // GPU acceleration as asked for: a GPU sums floats in another order.
+        ("DUCKLE_GPU", "gpu"),
     ] {
         if let Some(v) = std::env::var(env).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
             out.insert(key.to_string(), v);
@@ -7974,6 +8347,8 @@ pub fn effective_resource_limits() -> std::collections::BTreeMap<String, String>
 pub(crate) fn resource_pragmas(
     run_db: Option<&std::path::Path>,
     stage_memory_mb: Option<u32>,
+    // The run has the GPU: every DuckDB process it starts loads Sirius.
+    gpu: Option<&crate::gpu::GpuRun>,
 ) -> String {
     // Always on. These flip DuckDB defaults that cost ETL throughput.
     //
@@ -8047,6 +8422,11 @@ pub(crate) fn resource_pragmas(
             target.replace('\'', "''").replace('\\', "/")
         ));
     }
+    // Last, after every setting above: Sirius reads its own config when it
+    // starts, and nothing it does depends on these being set first.
+    if let Some(run) = gpu {
+        p.push_str(&crate::gpu::session_sql(run));
+    }
     p
 }
 
@@ -8100,6 +8480,117 @@ impl PendingWrite {
 /// `None`, which is a real prior state: "there was nothing here when I looked".
 pub(crate) fn read_state_snapshot(path: &std::path::Path) -> Option<String> {
     std::fs::read_to_string(path).ok()
+}
+
+/// Where a position waits when the run that reached it could not put it in
+/// place (#406): beside the node's state file, as `<node>.json.unrecorded`.
+/// Not a `.json`, so nothing that lists state reads it as a node of its own.
+pub(crate) fn unrecorded_path(state: &std::path::Path) -> std::path::PathBuf {
+    let mut name = state.as_os_str().to_owned();
+    name.push(".unrecorded");
+    std::path::PathBuf::from(name)
+}
+
+/// Put `value` at `path` through a temp file renamed over it, so a reader never
+/// sees half a file: a model pointer is read by other pipelines while this one
+/// runs, and a torn read there is a wrong answer rather than an error. On
+/// Windows rename replaces the destination, so removing it first would only
+/// open a window where it does not exist. The error names the path and the step.
+fn write_state_file(path: &std::path::Path, value: &JsonValue) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("{}: create {}: {}", path.display(), parent.display(), e))?;
+    }
+    let text = serde_json::to_string_pretty(value).map_err(|e| format!("{}: serialize: {}", path.display(), e))?;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp);
+    std::fs::write(&tmp, text).map_err(|e| format!("{}: write: {}", path.display(), e))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: rename into place: {}", path.display(), e)
+    })
+}
+
+/// Keep the position a run reached beside its state file, for the next run to
+/// put in place (#406). `prior` is what the run read, so that run can tell
+/// whether anybody moved the position in between. `None` when not even this
+/// file can be written.
+fn keep_unrecorded(path: &std::path::Path, value: &JsonValue, prior: &Option<String>) -> Option<std::path::PathBuf> {
+    let side = unrecorded_path(path);
+    write_state_file(&side, &serde_json::json!({ "prior": prior, "value": value }))
+        .ok()
+        .map(|()| side)
+}
+
+/// Put in place every position an earlier run of this pipeline reached but
+/// could not record, before anything reads state (#406).
+///
+/// That run's sinks had written, so starting from the position before it reads
+/// those rows again, and an appending sink holds them twice. A position changed
+/// since then - through the backfill tools or by hand - wins, as a change made
+/// during a run wins over its flush, and the kept one is dropped with a note.
+/// One that still cannot be put in place, or whose state cannot be read to
+/// check, is an error: the run must not start.
+pub(crate) fn settle_unrecorded(dir: &std::path::Path) -> Result<Vec<String>, String> {
+    let mut notes = Vec::new();
+    // qa.baseline keeps its state a folder down, in `baselines/`.
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let side = entry.path();
+            if side.is_dir() {
+                folders.push(side);
+                continue;
+            }
+            let file_name = entry.file_name();
+            let Some(state_name) = file_name
+                .to_str()
+                .and_then(|n| n.strip_suffix(".unrecorded"))
+                .filter(|n| n.ends_with(".json"))
+            else {
+                continue;
+            };
+            let state = side.with_file_name(state_name);
+            let still = |why: String| {
+                format!(
+                    "the position the last run reached is still not recorded: {why}. This run did not start, \
+                     so nothing was read twice. The position is kept in {}; delete that file to read those rows again instead.",
+                    side.display()
+                )
+            };
+            let kept = std::fs::read_to_string(&side)
+                .ok()
+                .and_then(|t| serde_json::from_str::<JsonValue>(&t).ok())
+                .and_then(|v| {
+                    let prior = v.get("prior").and_then(JsonValue::as_str).map(String::from);
+                    v.get("value").cloned().map(|value| (prior, value))
+                });
+            let Some((prior, value)) = kept else {
+                return Err(still(format!("{} cannot be read", side.display())));
+            };
+            let current = match std::fs::read_to_string(&state) {
+                Ok(text) => Some(text),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(still(format!("{}: read: {}", state.display(), e))),
+            };
+            if current != prior {
+                let _ = std::fs::remove_file(&side);
+                notes.push(format!(
+                    "{} changed after the run that reached the position kept in {} failed to record it, so that position was dropped and the change stands",
+                    state.display(),
+                    side.display()
+                ));
+                continue;
+            }
+            write_state_file(&state, &value).map_err(still)?;
+            let _ = std::fs::remove_file(&side);
+        }
+    }
+    Ok(notes)
 }
 
 /// One artifact a run read or wrote, as the provenance manifest needs it.
@@ -8157,6 +8648,15 @@ pub struct RunResult {
     pub duration_ms: u64,
     pub nodes: std::collections::BTreeMap<String, NodeRunStatus>,
     pub preview: Vec<NodePreview>,
+    /// The rows a link carried when they are not its source step's own preview:
+    /// what a reject, filter or switch-case port sent on. A main-port link carries
+    /// the step's entry in `preview`, so it is not repeated here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub link_previews: Vec<LinkPreview>,
+    /// Where a run that asked for breakpoints stopped, and the rows that made it
+    /// stop. Present only when `status` is "stopped".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_at: Option<BreakpointHit>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// Coarse bucket of `error` (see error_category) - present only on failure.
@@ -8204,6 +8704,8 @@ impl RunResult {
             duration_ms: start.elapsed().as_millis() as u64,
             nodes: Default::default(),
             preview: Vec::new(),
+            link_previews: Vec::new(),
+            stopped_at: None,
             error: Some(error),
             category: Some(category.into()),
             // A failure is never "nothing to do".
@@ -8443,6 +8945,40 @@ pub struct NodePreview {
     /// not part of the declared-schema vocabulary.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sql_types: Vec<String>,
+}
+
+/// A breakpoint a run will stop at: a link and the condition on its rows.
+struct ArmedBreakpoint {
+    edge_id: String,
+    source: String,
+    target: String,
+    port: String,
+    condition: String,
+}
+
+/// A breakpoint that matched: the link it is on, its condition, how many of the
+/// link's rows matched, and the first of them. `preview.node_id` is the step the
+/// link leaves, so that step's masking rules apply to these rows too.
+#[derive(Debug, Serialize)]
+pub struct BreakpointHit {
+    pub edge_id: String,
+    pub source: String,
+    pub target: String,
+    pub port: String,
+    pub condition: String,
+    pub matched: u64,
+    pub preview: NodePreview,
+}
+
+/// The rows that went down one link from a port other than `main` (see
+/// [`RunResult::link_previews`]). `preview.node_id` is the step the link leaves,
+/// so the masking rules for that step apply to these rows as to its own.
+#[derive(Debug, Serialize)]
+pub struct LinkPreview {
+    /// The port as the link names it: `reject`, `filter`, `case_1`, `default`.
+    pub port: String,
+    #[serde(flatten)]
+    pub preview: NodePreview,
 }
 
 /// Schema + rows from a single read-only query ([`Engine::query`]). The
@@ -9063,6 +9599,36 @@ mod tests {
         assert!((pi - 3.14159).abs() < 1e-6);
     }
 
+    /// A Kinesis call is sent as JSON 1.1, and the signature must cover that
+    /// content type, or AWS refuses the call; kinesis-mock and the test stubs do
+    /// not check signatures, so nothing else would notice. The expected value was
+    /// worked out apart from this code, by SigV4 as AWS documents it, written
+    /// separately and first checked against AWS's own get-vanilla test vector.
+    #[test]
+    fn a_kinesis_call_is_signed_for_the_json_version_it_sends() {
+        let signed = aws_sigv4_sign(
+            "POST",
+            "/",
+            "",
+            "kinesis.us-east-1.amazonaws.com",
+            "20261117T120000Z",
+            "20261117",
+            "kinesis",
+            "us-east-1",
+            "Kinesis_20131202.ListShards",
+            r#"{"StreamName":"orders"}"#,
+            "AKIDEXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+            None,
+        );
+        assert_eq!(
+            signed.authorization,
+            "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261117/us-east-1/kinesis/aws4_request, \
+             SignedHeaders=content-type;host;x-amz-date;x-amz-target, \
+             Signature=16f20d48ca231dab3049baf1dd1377586d6d7108043e24170339a586eb850bf7"
+        );
+    }
+
     #[test]
     fn aws_sigv4_sign_matches_known_canonical_example() {
         // Use the AWS documentation's well-known SigV4 test vector to
@@ -9650,7 +10216,7 @@ network:
         // module's mutex does not help, because the other two thousand tests
         // are not holding it. One failing assertion here would turn into
         // unrelated failures elsewhere, which is a bad way to find out.
-        let pragmas = resource_pragmas(None, None);
+        let pragmas = resource_pragmas(None, None, None);
         let prelude = crate::policy::duckdb_extension_prelude("httpfs", false);
         let refusal = DuckdbEngine::new("missing-duckdb".into())
             .run(None, "INSTALL httpfs;", false)
@@ -9680,7 +10246,7 @@ network:
         let _g = guard();
         std::env::remove_var("DUCKLE_POLICY_FILE");
         std::env::remove_var("DUCKLE_WORKSPACE");
-        assert!(!resource_pragmas(None, None).contains("disabled_filesystems"));
+        assert!(!resource_pragmas(None, None, None).contains("disabled_filesystems"));
     }
 
     /// DuckDB 2.0 deprecates the `PRAGMA x=...` form of a setting and says so on
@@ -9708,7 +10274,7 @@ network:
             std::env::set_var(k, v);
         }
         std::env::set_var("DUCKLE_TEMP_DIR", tmp.path());
-        let preset = resource_pragmas(Some(&tmp.path().join("run.duckdb")), None);
+        let preset = resource_pragmas(Some(&tmp.path().join("run.duckdb")), None, None);
         for (k, _) in knobs {
             std::env::remove_var(k);
         }
@@ -9735,7 +10301,7 @@ network:
     #[test]
     fn async_io_is_bounded_only_when_asked() {
         let _g = guard();
-        let p = resource_pragmas(None, None);
+        let p = resource_pragmas(None, None, None);
         assert!(
             !p.contains("async_threads") && !p.contains("read_ahead_depth"),
             "sent unasked, which a 1.5 engine refuses: {p}"
@@ -9743,7 +10309,7 @@ network:
 
         std::env::set_var("DUCKLE_ASYNC_THREADS", "6");
         std::env::set_var("DUCKLE_READ_AHEAD_DEPTH", "0");
-        let p = resource_pragmas(None, None);
+        let p = resource_pragmas(None, None, None);
         let limits = super::effective_resource_limits();
         std::env::remove_var("DUCKLE_ASYNC_THREADS");
         std::env::remove_var("DUCKLE_READ_AHEAD_DEPTH");
@@ -9785,7 +10351,7 @@ network:
     #[test]
     fn the_performance_preset_is_always_present() {
         let _g = guard();
-        let p = resource_pragmas(None, None);
+        let p = resource_pragmas(None, None, None);
         assert!(p.contains("preserve_insertion_order=false"));
         assert!(p.contains("enable_progress_bar=false"));
         // Nothing configured means nothing capped - DuckDB's own defaults.
@@ -9800,7 +10366,7 @@ network:
     fn the_temp_size_cap_is_emitted_when_set() {
         let _g = guard();
         std::env::set_var("DUCKLE_MAX_TEMP_DIR_SIZE", "300GB");
-        let p = resource_pragmas(None, None);
+        let p = resource_pragmas(None, None, None);
         assert!(
             p.contains("SET max_temp_directory_size='300GB'"),
             "spill would be capped at 90% of the disk instead: {p}"
@@ -9812,9 +10378,9 @@ network:
     fn a_per_stage_memory_limit_beats_the_environment() {
         let _g = guard();
         std::env::set_var("DUCKLE_MEMORY_LIMIT", "16GB");
-        assert!(resource_pragmas(None, None).contains("memory_limit='16GB'"));
+        assert!(resource_pragmas(None, None, None).contains("memory_limit='16GB'"));
         assert!(
-            resource_pragmas(None, Some(512)).contains("memory_limit='512MB'"),
+            resource_pragmas(None, Some(512), None).contains("memory_limit='512MB'"),
             "a stage that asked for a limit must get the one it asked for"
         );
         std::env::remove_var("DUCKLE_MEMORY_LIMIT");
@@ -9829,8 +10395,8 @@ network:
         let _g = guard();
         let tmp = tempfile::tempdir().unwrap();
         std::env::set_var("DUCKLE_TEMP_DIR", tmp.path());
-        let a = resource_pragmas(Some(std::path::Path::new("/x/duckle_run_1.duckdb")), None);
-        let b = resource_pragmas(Some(std::path::Path::new("/x/duckle_run_2.duckdb")), None);
+        let a = resource_pragmas(Some(std::path::Path::new("/x/duckle_run_1.duckdb")), None, None);
+        let b = resource_pragmas(Some(std::path::Path::new("/x/duckle_run_2.duckdb")), None, None);
         assert!(a.contains("duckle_run_1.duckdb"), "{a}");
         assert!(b.contains("duckle_run_2.duckdb"), "{b}");
         assert_ne!(a, b, "two runs must not be pointed at the same spill directory");
@@ -9845,7 +10411,7 @@ network:
             std::env::var("DUCKLE_MEMORY_LIMIT").is_ok(),
             "the value did not survive set_var"
         );
-        let p = resource_pragmas(None, None);
+        let p = resource_pragmas(None, None, None);
         let line = p
             .lines()
             .find(|l| l.contains("memory_limit"))

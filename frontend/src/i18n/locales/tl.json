@@ -10,7 +10,7 @@
     "switchLight": "Lumipat sa light mode",
     "switchDark": "Lumipat sa dark mode",
     "themeAriaToggle": "I - toggle ang tema",
-    "runtime": "username: {{username}}",
+    "runtime": "runtime: {{name}}",
     "languageAriaLabel": "Pumili ng wika"
   },
   "palette": {
@@ -78,7 +78,7 @@
     "localTag": "Lokal",
     "checking": "Sinusuri ang AI engine...",
     "installTitle": "I - install ang Duckie AI Assistant",
-    "installBody": "Ang pato ay nagda - download ng isang maliit na lokal na modelo (~ 1.1 GB) kaya ang katulong ay ganap na tumatakbo sa iyong makina - walang mga key ng API, walang mga tawag sa ulap.",
+    "installBody": "Ang Duckle ay nagda-download ng isang maliit na lokal na modelo (~ 1.1 GB) kaya ang katulong ay ganap na tumatakbo sa iyong makina - walang mga key ng API, walang mga tawag sa ulap.",
     "installCta": "I - install (~ 1.1 GB)",
     "installFailedTitle": "Nabigo ang pag - install",
     "retry": "Subukang muli",
@@ -105,13 +105,16 @@
   "sidebar": {
     "ariaLabel": "Sidebar",
     "project": "Proyekto",
-    "components": "Mga bahagi"
+    "components": "Mga bahagi",
+    "importJob": "Talend",
+    "importJobTitle": "Mag-import ng Talend .item na job"
   },
   "editorTabs": {
     "ariaLabel": "Mga view ng editor",
     "canvas": "Canvas",
     "plan": "Plano",
-    "run": "Takbo"
+    "run": "Pagpapatakbo",
+    "history": "Kasaysayan"
   },
   "header": {
     "unsavedChanges": "hindi na-save na mga pagbabago",
@@ -119,7 +122,7 @@
     "newPipeline": "Bagong pipeline",
     "stop": "Tumigil ka",
     "stopTooltip": "Ihinto ang pipeline (F6)",
-    "run": "Takbo",
+    "run": "Patakbuhin",
     "runTooltip": "Patakbuhin ang pipeline (F5)",
     "save": "I-save",
     "saveTooltip": "I-save (Ctrl+S)",
@@ -135,7 +138,14 @@
     "exportJson": "I-export bilang .etl.json",
     "exportJsonDesc": "Mag-download ng mga node + edge bilang portable JSON",
     "importJson": "Mag-import ng .etl.json...",
-    "importJsonDesc": "Magbukas ng portable JSON bilang bagong pipeline"
+    "importJsonDesc": "Magbukas ng portable JSON bilang bagong pipeline",
+    "live": "Live",
+    "liveTooltip": "Live preview: patakbuhin hanggang sa isang node kapag pinili o in-edit mo ito",
+    "liveOnTooltip": "Naka-on ang live preview - ang pagpili o pag-edit ng node ay nagpapatakbo ng pipeline hanggang doon",
+    "generateDocs": "Gumawa ng dokumentasyon",
+    "generateDocsDesc": "Isang HTML na pahina na may bawat hakbang, setting at column",
+    "importJob": "Mag-import ng Talend job...",
+    "importJobDesc": "Isalin ang isang Talend .item na job sa isang pipeline"
   },
   "properties": {
     "nothingSelected": "Walang napili",
@@ -182,7 +192,8 @@
     "ready": "[handa na]",
     "consoleDesc": "Ang execution log. Magpatakbo ng pipeline at lalabas dito ang status, row count, at timing ng bawat yugto - kasama ang anumang mga error.",
     "pipelineFinished": "Tapos na ang pipeline",
-    "pipelineLabel": "Pipeline"
+    "pipelineLabel": "Pipeline",
+    "dismissError": "Isara ang error"
   },
   "status": {
     "pipelineLabel": "Pipeline:",
@@ -213,6 +224,33 @@
     "failed": "Nabigo",
     "ok": "OK",
     "colsSingular": "col",
-    "colsPlural": "cols"
+    "colsPlural": "cols",
+    "rowsSingular": "hanay",
+    "rowsPlural": "hanay",
+    "rowsIn": "{{rows}} {{unit}} sa {{ms}} ms"
+  },
+  "import": {
+    "reportTitle": "Na-import ang job",
+    "reportCounts": "{{translated}} sa {{total}} na component ang naisalin",
+    "reportNotReady": "Hindi pa handang patakbuhin ang pipeline na ito. Tapusin muna ang listahan sa ibaba.",
+    "reportClean": "Naisalin ang lahat ng component at walang natirang hindi nalutas.",
+    "reportNeedsAttention": "Kailangang tingnan ({{n}})",
+    "reportComponentsSeen": "Mga component sa job file",
+    "failed": "Walang na-import"
+  },
+  "launcher": {
+    "title": "Home",
+    "goHome": "Home",
+    "subtitle": "Piliin ang gusto mong gawin",
+    "subtitleWs": "Lugar ng trabaho: {{name}}",
+    "planned": "Nakaplano",
+    "showOnStartup": "Ipakita ito kapag binuksan ang Duckle",
+    "readyCount": "{{n}} magagamit na ngayon",
+    "groupCount": "{{ready}} sa {{total}} ang handa",
+    "group": {
+      "build": "Bumuo",
+      "operate": "Magpatakbo",
+      "govern": "Pamahalaan"
+    }
   }
 }

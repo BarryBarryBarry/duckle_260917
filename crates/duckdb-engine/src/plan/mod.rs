@@ -253,6 +253,494 @@ fn kafka_security(props: &JsonValue) -> (bool, Option<KafkaSasl>) {
     (tls, sasl)
 }
 
+/// src.eventhubs: an Event Hubs namespace speaks Kafka on port 9093, over TLS,
+/// signed in with SASL PLAIN as `$ConnectionString` and the connection string
+/// itself as the password. So the string the Azure portal hands out is all the
+/// node needs: the namespace from its Endpoint, the hub from its EntityPath or
+/// from the node. Returns the brokers, the topic, TLS and the credential.
+fn eventhubs_endpoint(
+    props: &JsonValue,
+) -> Result<(String, String, bool, Option<KafkaSasl>), EngineError> {
+    let conn = string_prop(props, "connectionString")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| EngineError::Config("src.eventhubs: a connection string is required".into()))?;
+    // `key=value` pairs, split on the first `=`, keys in any case.
+    let field = |name: &str| {
+        conn.split(';').find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            let v = v.trim();
+            (k.trim().eq_ignore_ascii_case(name) && !v.is_empty()).then(|| v.to_string())
+        })
+    };
+    let namespace = field("Endpoint")
+        .and_then(|e| {
+            let host = e.strip_prefix("sb://").unwrap_or(&e).split('/').next().unwrap_or_default().trim();
+            (!host.is_empty()).then(|| host.to_string())
+        })
+        .ok_or_else(|| {
+            EngineError::Config(
+                "src.eventhubs: the connection string has no Endpoint=sb://<namespace>.servicebus.windows.net/. \
+                 Copy it from Shared access policies in the Azure portal."
+                    .into(),
+            )
+        })?;
+    let named = string_prop(props, "eventHub").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    // A key issued for one hub is refused by every other, so naming another is
+    // a mistake to say now rather than an authentication failure at run time.
+    let topic = match (field("EntityPath"), named) {
+        (Some(entity), Some(named)) if !entity.eq_ignore_ascii_case(&named) => {
+            return Err(EngineError::Config(format!(
+                "src.eventhubs: the connection string was issued for the event hub '{entity}', and the \
+                 node names '{named}'. A key for one hub cannot read another: clear Event Hub, or use \
+                 a key for '{named}' or for the namespace."
+            )))
+        }
+        (Some(entity), _) => entity,
+        (None, Some(named)) => named,
+        (None, None) => {
+            return Err(EngineError::Config(
+                "src.eventhubs: name the Event Hub to read, or use a connection string that ends in \
+                 EntityPath=<event hub>."
+                    .into(),
+            ))
+        }
+    };
+    let sasl = KafkaSasl { mechanism: "PLAIN".into(), username: "$ConnectionString".into(), password: conn };
+    Ok((format!("{namespace}:9093"), topic, true, Some(sasl)))
+}
+
+/// src.gsheets: what a node needs to reach a sheet. The spreadsheet can be the
+/// link the browser shows; the sign-in is a service account's key file or an API
+/// key. Neither key is ever repeated in an error.
+fn gsheets_spec(props: &JsonValue, node_id: &str) -> Result<GSheetsSourceSpec, EngineError> {
+    let spreadsheet_id = spreadsheet_id(props, "src.gsheets")?;
+    let auth = match service_account_key(props, "src.gsheets")? {
+        Some(key) => GSheetsAuth::ServiceAccount(key),
+        None => match string_prop(props, "apiKey").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            Some(k) => GSheetsAuth::ApiKey(k),
+            None => {
+                return Err(EngineError::Config(
+                    "src.gsheets: sign in with a service account key, or with an API key for a sheet \
+                     anyone with the link can view"
+                        .into(),
+                ))
+            }
+        },
+    };
+    Ok(GSheetsSourceSpec {
+        node_id: node_id.to_string(),
+        spreadsheet_id,
+        range: string_prop(props, "range").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        has_header: props.get("hasHeader").and_then(JsonValue::as_bool).unwrap_or(true),
+        auth,
+        endpoint: sheets_endpoint(props),
+    })
+}
+
+/// snk.gsheets: what a node needs to write a sheet. Writing needs a service
+/// account; an API key only reads.
+fn gsheets_sink_spec(props: &JsonValue, from_view: &str) -> Result<GSheetsSinkSpec, EngineError> {
+    let spreadsheet_id = spreadsheet_id(props, "snk.gsheets")?;
+    let service_account_key = service_account_key(props, "snk.gsheets")?.ok_or_else(|| {
+        EngineError::Config(
+            "snk.gsheets: writing needs a service account key, the sheet shared with its email as an \
+             editor; an API key can only read"
+                .into(),
+        )
+    })?;
+    let mode = match string_prop(props, "mode").map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") | Some("replace") => GSheetsWriteMode::Replace,
+        Some("append") => GSheetsWriteMode::Append,
+        Some(other) => {
+            return Err(EngineError::Config(format!(
+                "snk.gsheets: write mode '{other}' is neither replace nor append"
+            )))
+        }
+    };
+    Ok(GSheetsSinkSpec {
+        from_view: from_view.to_string(),
+        spreadsheet_id,
+        range: string_prop(props, "range").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        mode,
+        write_header: props.get("writeHeader").and_then(JsonValue::as_bool).unwrap_or(true),
+        service_account_key,
+        endpoint: sheets_endpoint(props),
+    })
+}
+
+/// The spreadsheet a src/snk.gsheets node names: the link the browser shows
+/// (https://docs.google.com/spreadsheets/d/<id>/edit#gid=0), or the id in it.
+fn spreadsheet_id(props: &JsonValue, component: &str) -> Result<String, EngineError> {
+    let spreadsheet = string_prop(props, "spreadsheet")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| EngineError::Config(format!("{component}: name the spreadsheet, by its link or its id")))?;
+    Ok(match spreadsheet.split_once("/d/") {
+        Some((_, rest)) => rest.split(['/', '?', '#']).next().unwrap_or_default().to_string(),
+        None => spreadsheet,
+    })
+}
+
+/// The service account key a src/snk.gsheets node gives, as text: a key file
+/// pasted in, or written into the pipeline as an object. Checked now when it can
+/// be; a `${ENV:...}` is only filled in at run time.
+fn service_account_key(props: &JsonValue, component: &str) -> Result<Option<String>, EngineError> {
+    let key = match props.get("serviceAccountKey") {
+        Some(JsonValue::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Some(v @ JsonValue::Object(_)) => Some(v.to_string()),
+        _ => None,
+    };
+    if let Some(key) = key.as_deref().filter(|k| !k.contains("${")) {
+        google_service_account(key).map_err(|e| EngineError::Config(format!("{component}: {e}")))?;
+    }
+    Ok(key)
+}
+
+/// The attributes an LDAP search reads, as listed, one per line or separated
+/// by commas: names or OIDs, with any options after ';' (userCertificate;binary),
+/// each once. Each becomes a column, so its name is checked here.
+fn ldap_attributes(props: &JsonValue, component: &str) -> Result<Vec<String>, EngineError> {
+    let raw = string_prop(props, "attributes").unwrap_or_default();
+    let mut out: Vec<String> = Vec::new();
+    for a in raw.split([',', '\n']).map(str::trim).filter(|s| !s.is_empty()) {
+        let fits = a.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && a.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ';'));
+        if !fits {
+            return Err(EngineError::Config(format!(
+                "{component}: '{a}' is not an attribute name: letters, digits and '-', with any options after ';'. \
+                 Leave Attributes empty to read every attribute"
+            )));
+        }
+        if a.eq_ignore_ascii_case("dn") {
+            return Err(EngineError::Config(format!(
+                "{component}: the DN is always read, as the dn column, so leave it out of Attributes"
+            )));
+        }
+        if out.iter().any(|o| o.eq_ignore_ascii_case(a)) {
+            return Err(EngineError::Config(format!("{component}: {a} is listed twice in Attributes")));
+        }
+        out.push(a.to_string());
+    }
+    Ok(out)
+}
+
+/// Where an InfluxDB node goes: its URL, its token (kept as written) and the
+/// database (a bucket, on InfluxDB 2).
+fn influx_target(props: &JsonValue, component: &str) -> Result<(String, Option<String>, String), EngineError> {
+    let text = |key: &str| string_prop(props, key).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let url = text("url").ok_or_else(|| {
+        EngineError::Config(format!("{component}: a URL is required, such as http://localhost:8181 (InfluxDB 3) or :8086 (1.x, 2.x)"))
+    })?;
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(EngineError::Config(format!("{component}: '{url}' is not an http:// or https:// URL")));
+    }
+    let database = text("database").ok_or_else(|| EngineError::Config(format!("{component}: a database is required")))?;
+    Ok((url.trim_end_matches('/').to_string(), string_prop(props, "token").filter(|s| !s.is_empty()), database))
+}
+
+/// An MQTT broker from its URL: mqtt:// (or tcp://) in the clear, on 1883
+/// unless the URL names a port; mqtts:// (or ssl://, tls://) over TLS, on 8883.
+fn mqtt_conn(props: &JsonValue, component: &str) -> Result<MqttConn, EngineError> {
+    let text = |key: &str| string_prop(props, key).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let config = |why: String| EngineError::Config(format!("{component}: {why}"));
+    let raw = text("url").ok_or_else(|| config("a broker URL is required, such as mqtt://broker.example.com:1883".into()))?;
+    let url = url::Url::parse(&raw).map_err(|e| config(format!("'{raw}' is not a broker URL: {e}")))?;
+    let (tls, default_port) = match url.scheme() {
+        "mqtt" | "tcp" => (false, 1883),
+        "mqtts" | "ssl" | "tls" => (true, 8883),
+        other => {
+            return Err(config(format!(
+                "the URL starts with {other}:, and a broker is reached with mqtt:// or, over TLS, mqtts://"
+            )))
+        }
+    };
+    let host = match url.host() {
+        Some(url::Host::Domain(d)) if !d.is_empty() => d.to_string(),
+        Some(url::Host::Ipv4(a)) => a.to_string(),
+        Some(url::Host::Ipv6(a)) => a.to_string(),
+        _ => return Err(config(format!("'{raw}' names no host"))),
+    };
+    // A password is kept as written: spaces at its ends are part of it.
+    let (user, password) = (text("user"), string_prop(props, "password").filter(|s| !s.is_empty()));
+    if password.is_some() && user.is_none() {
+        return Err(config("a password needs a user name: MQTT 3.1.1 sends no password alone".into()));
+    }
+    Ok(MqttConn { host, port: url.port().unwrap_or(default_port), tls, client_id: text("clientId"), user, password })
+}
+
+/// The topic filters a subscription names, one per line or separated by
+/// commas. `+` stands for one whole level and `#` for every level after it.
+fn mqtt_filters(props: &JsonValue, component: &str) -> Result<Vec<String>, EngineError> {
+    let raw = string_prop(props, "topics").unwrap_or_default();
+    let filters: Vec<String> = raw.split([',', '\n']).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    if filters.is_empty() {
+        return Err(EngineError::Config(format!("{component}: name at least one topic to subscribe to")));
+    }
+    for f in &filters {
+        let levels: Vec<&str> = f.split('/').collect();
+        let fits = levels.iter().enumerate().all(|(i, level)| match *level {
+            "#" => i + 1 == levels.len(),
+            "+" => true,
+            other => !other.contains(['+', '#']),
+        });
+        if !fits || f.contains('\0') {
+            return Err(EngineError::Config(format!(
+                "{component}: '{f}' is not a topic filter MQTT allows: + stands for one whole level, \
+                 and # for every level after it, so it comes last"
+            )));
+        }
+    }
+    Ok(filters)
+}
+
+/// QoS 0 or 1. QoS 2 is not spoken here.
+fn mqtt_qos(props: &JsonValue, component: &str) -> Result<u8, EngineError> {
+    match whole_number(props, "qos", component)? {
+        None | Some(1) => Ok(1),
+        Some(0) => Ok(0),
+        Some(n) => Err(EngineError::Config(format!(
+            "{component}: QoS {n} is not 0 or 1. QoS 2 is not supported here; 1 delivers at least once"
+        ))),
+    }
+}
+
+/// Why a message cannot go to `topic`, if it cannot: a message goes to one
+/// topic, with no wildcards, of at most 65,535 bytes.
+pub(crate) fn mqtt_topic_problem(topic: &str) -> Option<String> {
+    if topic.is_empty() {
+        Some("a message needs a topic".into())
+    } else if topic.contains(['+', '#']) {
+        Some(format!("'{topic}' has a wildcard, and a message goes to one topic"))
+    } else if topic.contains('\0') || topic.len() > 65_535 {
+        Some(format!("'{topic}' is not a topic MQTT allows"))
+    } else {
+        None
+    }
+}
+
+/// A Service Bus queue or topic from the connection string the Azure portal
+/// hands out (Shared access policies): the namespace from its Endpoint, the key
+/// from SharedAccessKeyName and SharedAccessKey, the entity from its EntityPath
+/// or from the node. `subscription` is read only where one can be read from.
+fn servicebus_target(props: &JsonValue, component: &str, subscription: bool) -> Result<ServiceBusTarget, EngineError> {
+    let text = |key: &str| string_prop(props, key).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let conn = text("connectionString")
+        .ok_or_else(|| EngineError::Config(format!("{component}: a connection string is required")))?;
+    // `key=value` pairs, split on the first `=` (a key ends in `=`), keys in any case.
+    let field = |name: &str| {
+        conn.split(';').find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            let v = v.trim();
+            (k.trim().eq_ignore_ascii_case(name) && !v.is_empty()).then(|| v.to_string())
+        })
+    };
+    let host = field("Endpoint")
+        .and_then(|e| {
+            let host = e.strip_prefix("sb://").unwrap_or(&e).split('/').next().unwrap_or_default().trim();
+            (!host.is_empty()).then(|| host.to_string())
+        })
+        .ok_or_else(|| {
+            EngineError::Config(format!(
+                "{component}: the connection string has no Endpoint=sb://<namespace>.servicebus.windows.net/. \
+                 Copy it from Shared access policies in the Azure portal."
+            ))
+        })?;
+    let key_name = field("SharedAccessKeyName")
+        .ok_or_else(|| EngineError::Config(format!("{component}: the connection string has no SharedAccessKeyName")))?;
+    let key = field("SharedAccessKey")
+        .ok_or_else(|| EngineError::Config(format!("{component}: the connection string has no SharedAccessKey")))?;
+    let entity = match (field("EntityPath"), text("entity")) {
+        (Some(path), Some(named)) if !path.eq_ignore_ascii_case(&named) => {
+            return Err(EngineError::Config(format!(
+                "{component}: the connection string was issued for '{path}', and the node names '{named}'. \
+                 A key for one entity cannot reach another: clear Queue or topic, or use a key for '{named}' \
+                 or for the namespace."
+            )))
+        }
+        (Some(path), _) => path,
+        (None, Some(named)) => named,
+        (None, None) => {
+            return Err(EngineError::Config(format!(
+                "{component}: name the queue or topic, or use a connection string that ends in EntityPath=<queue or topic>"
+            )))
+        }
+    };
+    Ok(ServiceBusTarget {
+        base_url: text("endpoint").map(|e| e.trim_end_matches('/').to_string()).unwrap_or_else(|| format!("https://{host}")),
+        key_name,
+        key,
+        entity,
+        subscription: if subscription { text("subscription") } else { None },
+    })
+}
+
+/// Where an SQS queue is and how to sign for it. The region is read from an AWS
+/// queue URL (https://sqs.<region>.amazonaws.com/...) when the node names none.
+fn sqs_queue(props: &JsonValue, component: &str) -> Result<SqsQueue, EngineError> {
+    let text = |key: &str| string_prop(props, key).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let required = |key: &str| text(key).ok_or_else(|| EngineError::Config(format!("{component}: {key} required")));
+    let queue_url = required("queueUrl")?;
+    let parsed = url::Url::parse(&queue_url)
+        .map_err(|e| EngineError::Config(format!("{component}: queueUrl {queue_url} is not a URL: {e}")))?;
+    let from_url = parsed
+        .host_str()
+        .and_then(|h| h.strip_prefix("sqs."))
+        .and_then(|h| h.split('.').next())
+        .filter(|r| !r.is_empty())
+        .map(str::to_string);
+    let region = text("region").or(from_url).ok_or_else(|| {
+        EngineError::Config(format!("{component}: set Region; it cannot be read from the queue URL {queue_url}"))
+    })?;
+    Ok(SqsQueue {
+        queue_url,
+        region,
+        access_key_id: required("accessKeyId")?,
+        secret_access_key: required("secretAccessKey")?,
+        session_token: text("sessionToken"),
+    })
+}
+
+/// A whole-number property, written as a number or as text; None when blank.
+/// Anything else is refused by name rather than read as the default.
+fn whole_number(props: &JsonValue, key: &str, component: &str) -> Result<Option<u64>, EngineError> {
+    match props.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::String(s)) if s.trim().is_empty() => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+            .map(Some)
+            .ok_or_else(|| EngineError::Config(format!("{component}: {key} must be a whole number, not {v}"))),
+    }
+}
+
+/// How src.email signs in: a password, or OAuth2 (XOAUTH2), its token got at the
+/// provider's endpoint, Google's or Microsoft's, or one the node names.
+fn email_auth(props: &JsonValue, component: &str) -> Result<EmailAuth, EngineError> {
+    let text = |key: &str| string_prop(props, key).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let config = |why: String| EngineError::Config(format!("{component}: {why}"));
+    if text("authType").as_deref() != Some("oauth2") {
+        return string_prop(props, "password")
+            .filter(|s| !s.is_empty())
+            .map(EmailAuth::Password)
+            .ok_or_else(|| config("password required".into()));
+    }
+    let client_id = text("clientId").ok_or_else(|| config("clientId required for OAuth2".into()))?;
+    let client_secret = text("clientSecret");
+    let refresh_token = text("refreshToken");
+    let provider = text("oauthProvider").unwrap_or_else(|| "google".into());
+    // A refresh token signs a person in; without one, Microsoft's client
+    // credentials grant signs an app in. Google signs an app in by a service
+    // account, which this does not do.
+    let (endpoint, scope) = match (provider.as_str(), refresh_token.is_some()) {
+        ("google", true) => (Some("https://oauth2.googleapis.com/token".to_string()), None),
+        ("google", false) => {
+            return Err(config("Google signs in to a mailbox with a refresh token; set Refresh token".into()))
+        }
+        ("microsoft", true) => (
+            Some(format!(
+                "https://login.microsoftonline.com/{}/oauth2/v2.0/token",
+                text("tenantId").as_deref().unwrap_or("common")
+            )),
+            Some("https://outlook.office.com/IMAP.AccessAsUser.All offline_access".to_string()),
+        ),
+        ("microsoft", false) => {
+            let tenant = text("tenantId")
+                .ok_or_else(|| config("an app signs in to Microsoft 365 for its tenant; set Tenant".into()))?;
+            (
+                Some(format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token")),
+                Some("https://outlook.office365.com/.default".to_string()),
+            )
+        }
+        _ => (None, None),
+    };
+    let token_url = text("tokenUrl")
+        .or(endpoint)
+        .ok_or_else(|| config("tokenUrl required for another provider".into()))?;
+    if refresh_token.is_none() && client_secret.is_none() {
+        return Err(config("without a refresh token, the client credentials grant needs clientSecret".into()));
+    }
+    Ok(EmailAuth::OAuth { token_url, client_id, client_secret, refresh_token, scope: text("scope").or(scope) })
+}
+
+/// Where a Pulsar node's topic lives, for Pulsar's WebSocket API. The broker
+/// serves that API on its HTTP port, so its http(s) address is taken as ws(s).
+/// A topic named in full (persistent://tenant/namespace/topic) is taken as it
+/// is; a bare name is public/default's, as Pulsar's own clients take it.
+fn pulsar_target(props: &JsonValue, component: &str) -> Result<PulsarTarget, EngineError> {
+    let text = |key: &str| string_prop(props, key).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let service = text("serviceUrl").ok_or_else(|| EngineError::Config(format!("{component}: serviceUrl required")))?;
+    let service = service.trim_end_matches('/');
+    let ws_url = match service.split_once("://") {
+        Some(("http" | "ws", rest)) => format!("ws://{rest}"),
+        Some(("https" | "wss", rest)) => format!("wss://{rest}"),
+        _ => {
+            return Err(EngineError::Config(format!(
+                "{component}: serviceUrl {service} is not an http(s):// or ws(s):// address; \
+                 Pulsar serves its WebSocket API on the broker's HTTP port, 8080 by default"
+            )))
+        }
+    };
+    let topic = text("topic").ok_or_else(|| EngineError::Config(format!("{component}: topic required")))?;
+    let (domain, rest) = match topic.split_once("://") {
+        Some((d @ ("persistent" | "non-persistent"), rest)) => (d, rest),
+        Some(_) => {
+            return Err(EngineError::Config(format!(
+                "{component}: topic {topic} is neither persistent:// nor non-persistent://"
+            )))
+        }
+        None => ("persistent", topic.as_str()),
+    };
+    let topic_path = match rest.split('/').collect::<Vec<_>>().as_slice() {
+        [name] if !name.is_empty() => format!("{domain}/public/default/{name}"),
+        [tenant, namespace, name] if ![tenant, namespace, name].iter().any(|p| p.is_empty()) => {
+            format!("{domain}/{tenant}/{namespace}/{name}")
+        }
+        _ => {
+            return Err(EngineError::Config(format!(
+                "{component}: topic {topic} is neither a name nor tenant/namespace/topic"
+            )))
+        }
+    };
+    Ok(PulsarTarget { ws_url, topic_path, token: string_prop(props, "token").filter(|s| !s.is_empty()) })
+}
+
+/// Where a Chroma node's collection lives: a local server, and Chroma's own
+/// tenant and database, unless the node names others.
+fn chroma_target(props: &JsonValue, component: &str) -> Result<ChromaTarget, EngineError> {
+    let text = |key: &str| string_prop(props, key).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    Ok(ChromaTarget {
+        endpoint: text("endpoint").unwrap_or_else(|| "http://localhost:8000".into()).trim_end_matches('/').to_string(),
+        tenant: text("tenant").unwrap_or_else(|| "default_tenant".into()),
+        database: text("database").unwrap_or_else(|| "default_database".into()),
+        collection: text("collection").ok_or_else(|| EngineError::Config(format!("{component}: collection required")))?,
+        api_key: string_prop(props, "apiKey").filter(|s| !s.is_empty()),
+    })
+}
+
+/// The Sheets API's base URL a node names, or Google's.
+fn sheets_endpoint(props: &JsonValue) -> String {
+    string_prop(props, "endpoint")
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "https://sheets.googleapis.com".into())
+}
+
+/// A Google service account key file, as Google Cloud hands it out: its account
+/// email, its private key (PEM) and the endpoint that trades a signed JWT for a
+/// token, Google's own unless the file names another. The messages never quote
+/// the file, since it holds the private key.
+pub(crate) fn google_service_account(raw: &str) -> Result<(String, String, String), String> {
+    let key: JsonValue = serde_json::from_str(raw)
+        .map_err(|_| "the service account key is not the JSON key file Google Cloud gives a service account".to_string())?;
+    let field = |name: &str| key.get(name).and_then(JsonValue::as_str).map(str::to_string).filter(|s| !s.is_empty());
+    let email = field("client_email").ok_or("the service account key has no client_email")?;
+    let private_key = field("private_key").ok_or("the service account key has no private_key")?;
+    let token_uri = field("token_uri").unwrap_or_else(|| "https://oauth2.googleapis.com/token".into());
+    Ok((email, private_key, token_uri))
+}
+
 pub(crate) fn run_var_relation(name: &str) -> String {
     format!("duckle_var__{name}")
 }
@@ -429,6 +917,8 @@ pub enum RuntimeSpec {
     ElasticSource(ElasticSourceSpec),
     ManticoreSource(ManticoreSourceSpec),
     ManticoreSink(ManticoreSinkSpec),
+    DruidSource(DruidSourceSpec),
+    DruidSink(DruidSinkSpec),
     MongoSink(MongoSinkSpec),
     HuggingFaceSink(HuggingFaceSinkSpec),
     MongoSource(MongoSourceSpec),
@@ -469,6 +959,13 @@ pub enum RuntimeSpec {
     AccessSource(AccessSourceSpec),
     AccessSink(AccessSinkSpec),
     SharePointSource(SharePointSourceSpec),
+    ExcelOnlineSource(ExcelOnlineSourceSpec),
+    ChromaSource(ChromaSourceSpec),
+    ChromaSink(ChromaSinkSpec),
+    PulsarSource(PulsarSourceSpec),
+    PulsarSink(PulsarSinkSpec),
+    PineconeSource(PineconeSourceSpec),
+    GrpcSource(GrpcSourceSpec),
     SharePointSink(SharePointSinkSpec),
     AttachParquetSource(AttachParquetSourceSpec),
     /// materialize = "duckdb"/"duckdbfile": persist the stage into a DuckDB file.
@@ -481,6 +978,9 @@ pub enum RuntimeSpec {
     FormatSource(FormatFileSourceSpec),
     FormatSink(FormatFileSinkSpec),
     KafkaSink(KafkaSinkSpec),
+    KinesisSink(KinesisSinkSpec),
+    GSheetsSource(GSheetsSourceSpec),
+    GSheetsSink(GSheetsSinkSpec),
     KafkaSource(KafkaSourceSpec),
     AvroSource(AvroSourceSpec),
     QvdSource(QvdSourceSpec),
@@ -495,6 +995,24 @@ pub enum RuntimeSpec {
     XmlSink(XmlSinkSpec),
     AvroSink(AvroSinkSpec),
     QvdSink(QvdSinkSpec),
+    OrcSource(OrcSourceSpec),
+    OrcSink(OrcSinkSpec),
+    SqsSource(SqsSourceSpec),
+    SqsSink(SqsSinkSpec),
+    TrinoSource(TrinoSourceSpec),
+    SqlServerCdc(SqlServerCdcSpec),
+    MongoCdc(MongoCdcSpec),
+    MysqlCdc(MysqlCdcSpec),
+    ArrowSource(ArrowSourceSpec),
+    ArrowSink(ArrowSinkSpec),
+    EdiSource(EdiSourceSpec),
+    InfluxSource(InfluxSourceSpec),
+    InfluxSink(InfluxSinkSpec),
+    ServiceBusSource(ServiceBusSourceSpec),
+    ServiceBusSink(ServiceBusSinkSpec),
+    MqttSource(MqttSourceSpec),
+    MqttSink(MqttSinkSpec),
+    LdapSource(LdapSourceSpec),
     GizmoSqlSource(GizmoSqlSourceSpec),
     GizmoSqlSink(GizmoSqlSinkSpec),
     RabbitSink(RabbitSinkSpec),
@@ -521,6 +1039,9 @@ pub enum RuntimeSpec {
     /// src.websocket / snk.websocket (issue #192): WebSocket client connectors.
     WebSocketSource(WebSocketSourceSpec),
     WebSocketSink(WebSocketSinkSpec),
+    /// snk.wsserver (#292): WebSocket server sink, broadcast through the follow
+    /// loop's listener.
+    WsServerSink(WsServerSinkSpec),
     DynamodbSource(DynamoDbSourceSpec),
     KinesisSource(KinesisSourceSpec),
     AiEmbed(AiEmbedSpec),
@@ -922,6 +1443,11 @@ pub fn compile(pipeline: &PipelineDoc) -> Result<CompiledPipeline, EngineError> 
 /// in the source stage's process, would not exist when the next stage runs in
 /// its own process, giving `Catalog "duckle_src_..." does not exist` (#87).
 fn compile_impl(pipeline: &PipelineDoc, allow_view_upgrade: bool) -> Result<CompiledPipeline, EngineError> {
+    // Sub-flow calls become the sub-flow's own nodes before anything else looks
+    // at the graph, the policy check included: what a sub-flow does is checked
+    // as if it were written here. A run has expanded them already.
+    let expanded = crate::subflow::expand(pipeline, &Default::default())?;
+    let pipeline = expanded.as_ref().unwrap_or(pipeline);
     // #285: the environment's policy, enforced HERE rather than in a validation
     // step. An agent that can write the pipeline can also invoke a path that
     // skips validation, so the check belongs where a pipeline becomes something
@@ -1717,12 +2243,45 @@ fn delete_column_from(props: &JsonValue) -> Option<String> {
     }
 }
 
-/// The value in `deleteColumn` that marks a row for deletion (default
-/// "delete", matching xf.cdc.diff's change_type tag).
+/// The value in `deleteColumn` that marks a row for deletion: the node's own,
+/// or "delete", DuckLake CDC's change_type tag. `delete_flag_values` says what
+/// else that default matches.
 fn delete_value_from(props: &JsonValue) -> String {
     string_prop(props, "deleteValue")
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "delete".into())
+}
+
+/// The values in a sink's delete column that delete a row. "delete" (the
+/// default, DuckLake CDC's tag) also matches "deleted", the tag xf.cdc.diff
+/// gives a removed row, so a sink fed by either change feed deletes the row
+/// instead of upserting it as a row of NULLs. Any other value matches itself.
+pub(crate) fn delete_flag_values(value: &str) -> Vec<String> {
+    let mut values = vec![value.to_string()];
+    if value == "delete" {
+        values.push("deleted".to_string());
+    }
+    values
+}
+
+/// SQL tests for a delete-flag `column`: (deletes, stays). `deletes` is true
+/// when the column holds a value that deletes; `stays` is true otherwise, NULL
+/// included. Plain IN / NOT IN, which every dialect a sink speaks accepts.
+/// `quote` escapes a value for a single-quoted literal.
+pub(crate) fn delete_flag_sql(
+    column: &str,
+    value: &str,
+    quote: impl Fn(&str) -> String,
+) -> (String, String) {
+    let list = delete_flag_values(value)
+        .iter()
+        .map(|v| format!("'{}'", quote(v)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    (
+        format!("{column} IN ({list})"),
+        format!("({column} IS NULL OR {column} NOT IN ({list}))"),
+    )
 }
 
 /// Parse ADBC database options from a node's `options` array (key/value pairs)
@@ -2084,6 +2643,8 @@ fn build_stage(
     let mut elastic_source: Option<ElasticSourceSpec> = None;
     let mut manticore_source: Option<ManticoreSourceSpec> = None;
     let mut manticore_sink: Option<ManticoreSinkSpec> = None;
+    let mut druid_source: Option<DruidSourceSpec> = None;
+    let mut druid_sink: Option<DruidSinkSpec> = None;
     let mut mongo_sink: Option<MongoSinkSpec> = None;
     let mut huggingface_sink: Option<HuggingFaceSinkSpec> = None;
     let mut mongo_source: Option<MongoSourceSpec> = None;
@@ -2123,17 +2684,27 @@ fn build_stage(
     let mut access_source: Option<AccessSourceSpec> = None;
     let mut access_sink: Option<AccessSinkSpec> = None;
     let mut sharepoint_source: Option<SharePointSourceSpec> = None;
+    let mut excel_online_source: Option<ExcelOnlineSourceSpec> = None;
     let mut sharepoint_sink: Option<SharePointSinkSpec> = None;
     let mut attach_parquet_source: Option<AttachParquetSourceSpec> = None;
     let mut materialize_duckdb: Option<MaterializeDuckDbSpec> = None;
     let mut redis_sink: Option<RedisSinkSpec> = None;
     let mut redis_source: Option<RedisSourceSpec> = None;
     let mut qdrant_source: Option<QdrantSourceSpec> = None;
+    let mut chroma_source: Option<ChromaSourceSpec> = None;
+    let mut chroma_sink: Option<ChromaSinkSpec> = None;
+    let mut pulsar_source: Option<PulsarSourceSpec> = None;
+    let mut pulsar_sink: Option<PulsarSinkSpec> = None;
+    let mut pinecone_source: Option<PineconeSourceSpec> = None;
+    let mut grpc_source: Option<GrpcSourceSpec> = None;
     let mut weaviate_source: Option<WeaviateSourceSpec> = None;
     let mut milvus_source: Option<MilvusSourceSpec> = None;
     let mut format_source: Option<FormatFileSourceSpec> = None;
     let mut format_sink: Option<FormatFileSinkSpec> = None;
     let mut kafka_sink: Option<KafkaSinkSpec> = None;
+    let mut kinesis_sink: Option<KinesisSinkSpec> = None;
+    let mut gsheets_source: Option<GSheetsSourceSpec> = None;
+    let mut gsheets_sink: Option<GSheetsSinkSpec> = None;
     let mut kafka_source: Option<KafkaSourceSpec> = None;
     let mut avro_source: Option<AvroSourceSpec> = None;
     let mut qvd_source: Option<QvdSourceSpec> = None;
@@ -2148,6 +2719,24 @@ fn build_stage(
     let mut xml_sink: Option<XmlSinkSpec> = None;
     let mut avro_sink: Option<AvroSinkSpec> = None;
     let mut qvd_sink: Option<QvdSinkSpec> = None;
+    let mut orc_source: Option<OrcSourceSpec> = None;
+    let mut orc_sink: Option<OrcSinkSpec> = None;
+    let mut sqs_source: Option<SqsSourceSpec> = None;
+    let mut sqs_sink: Option<SqsSinkSpec> = None;
+    let mut trino_source: Option<TrinoSourceSpec> = None;
+    let mut sqlserver_cdc: Option<SqlServerCdcSpec> = None;
+    let mut mongo_cdc: Option<MongoCdcSpec> = None;
+    let mut mysql_cdc: Option<MysqlCdcSpec> = None;
+    let mut arrow_source: Option<ArrowSourceSpec> = None;
+    let mut arrow_sink: Option<ArrowSinkSpec> = None;
+    let mut edi_source: Option<EdiSourceSpec> = None;
+    let mut influx_source: Option<InfluxSourceSpec> = None;
+    let mut influx_sink: Option<InfluxSinkSpec> = None;
+    let mut servicebus_source: Option<ServiceBusSourceSpec> = None;
+    let mut servicebus_sink: Option<ServiceBusSinkSpec> = None;
+    let mut mqtt_source: Option<MqttSourceSpec> = None;
+    let mut mqtt_sink: Option<MqttSinkSpec> = None;
+    let mut ldap_source: Option<LdapSourceSpec> = None;
     let mut gizmosql_source: Option<GizmoSqlSourceSpec> = None;
     let mut gizmosql_sink: Option<GizmoSqlSinkSpec> = None;
     let mut rabbit_sink: Option<RabbitSinkSpec> = None;
@@ -2162,6 +2751,7 @@ fn build_stage(
     let mut clipboard_source: Option<ClipboardSourceSpec> = None;
     let mut websocket_source: Option<WebSocketSourceSpec> = None;
     let mut websocket_sink: Option<WebSocketSinkSpec> = None;
+    let mut wsserver_sink: Option<WsServerSinkSpec> = None;
     let mut email_source: Option<EmailSourceSpec> = None;
     let mut email_sink: Option<EmailSinkSpec> = None;
     let mut webhook_source: Option<WebhookSourceSpec> = None;
@@ -2270,6 +2860,33 @@ fn build_stage(
             url,
             message_column: string_prop(&props, "messageColumn").filter(|s| !s.is_empty()),
             headers: headers_from_props(&props),
+        });
+        (String::new(), StageKind::Sink, Some(from_view.to_string()))
+    } else if component_id == "snk.wsserver" {
+        // WebSocket server sink (#292): broadcast each upstream row to whoever is
+        // attached to a listener the follow loop owns.
+        let from_view = inputs.main().ok_or_else(|| missing_input(node, "main"))?;
+        let number = |key: &str| {
+            props
+                .get(key)
+                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+        };
+        let port = number("port")
+            .filter(|p| (1..=65535).contains(p))
+            .ok_or_else(|| EngineError::Config(format!("{}: port required (1-65535)", component_id)))?;
+        let path = string_prop(&props, "path")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/".into());
+        wsserver_sink = Some(WsServerSinkSpec {
+            from_view: from_view.to_string(),
+            host: string_prop(&props, "host")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "127.0.0.1".into()),
+            port: port as u16,
+            path: if path.starts_with('/') { path } else { format!("/{path}") },
+            queue: number("queueSize").filter(|n| *n > 0).unwrap_or(1000) as usize,
         });
         (String::new(), StageKind::Sink, Some(from_view.to_string()))
     } else if component_id == "snk.dhis2" {
@@ -2500,6 +3117,19 @@ fn build_stage(
             body_extras: Vec::new(),
             bulk_action: None,
             text_template: None,
+        });
+        (String::new(), StageKind::Sink, Some(from_view.to_string()))
+    } else if component_id == "snk.chroma" {
+        let from_view = inputs.main().ok_or_else(|| missing_input(node, "main"))?;
+        let column = |key: &str| string_prop(&props, key).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        chroma_sink = Some(ChromaSinkSpec {
+            from_view: from_view.to_string(),
+            target: chroma_target(&props, component_id)?,
+            id_column: column("idColumn").unwrap_or_else(|| "id".into()),
+            vector_column: column("vectorColumn").unwrap_or_else(|| "vector".into()),
+            document_column: column("documentColumn"),
+            // Held at run time to what the server says a call may carry.
+            batch_size: props.get("batchSize").and_then(|v| v.as_u64()).filter(|n| *n > 0).unwrap_or(100) as usize,
         });
         (String::new(), StageKind::Sink, Some(from_view.to_string()))
     } else if component_id == "snk.weaviate" {
@@ -2877,13 +3507,39 @@ fn build_stage(
             .map(|p| p.trim().trim_end_matches(['/', '\\']).to_string())
             .filter(|p| !p.is_empty())
             .ok_or_else(|| EngineError::Config(format!("{}: path required (the table's directory)", component_id)))?;
-        // A table on object storage means writing its first commit there too,
-        // and that has not been run against real storage yet. Refused rather
-        // than shipped untested.
-        if path.contains("://") {
+        // Object storage goes through the duckle-delta sidecar (delta-rs), only to the
+        // stores it is built for and tested against; anything else is refused by name.
+        let lower = path.to_ascii_lowercase();
+        if path.contains("://")
+            && !["abfss://", "abfs://", "az://", "s3://", "s3a://", "gs://"].iter().any(|s| lower.starts_with(s))
+        {
             return Err(EngineError::Config(format!(
-                "{}: writes to a local table directory for now; '{}' is remote. Write locally and copy, or use the Iceberg or DuckLake sink for object storage",
+                "{}: '{}' is not a place a Delta table can be written here; use a local directory or an abfss:// (OneLake, ADLS), az://, s3:// or gs:// URL",
                 component_id, path
+            )));
+        }
+        let mode = string_prop(&props, "mode")
+            .map(|m| m.trim().to_ascii_lowercase())
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| "append".to_string());
+        if !matches!(mode.as_str(), "append" | "upsert" | "update" | "delete") {
+            return Err(EngineError::Config(format!(
+                "{}: mode is append, upsert, update or delete, not '{}'",
+                component_id, mode
+            )));
+        }
+        let keys = columns_list(&props, "conflictColumns");
+        if mode != "append" && keys.is_empty() {
+            return Err(EngineError::Config(format!(
+                "{}: {} matches rows by key; set conflictColumns",
+                component_id, mode
+            )));
+        }
+        let delete_column = string_prop(&props, "deleteColumn").filter(|s| !s.trim().is_empty());
+        if delete_column.is_some() && mode != "upsert" {
+            return Err(EngineError::Config(format!(
+                "{}: deleteColumn applies to upsert, not {}",
+                component_id, mode
             )));
         }
         delta_sink = Some(DeltaSinkSpec {
@@ -2891,6 +3547,11 @@ fn build_stage(
             path,
             create_if_missing: props.get("createIfMissing").and_then(|v| v.as_bool()).unwrap_or(true),
             partition_by: columns_list(&props, "partitionBy"),
+            mode,
+            keys,
+            delete_column,
+            delete_value: string_prop(&props, "deleteValue").filter(|s| !s.is_empty()),
+            storage_options: builders::kv_pairs(&props, "storageOptions"),
         });
         (String::new(), StageKind::Sink, Some(from_view.to_string()))
     } else if component_id == "snk.snowflake" {
@@ -3244,6 +3905,39 @@ fn build_stage(
             password: string_prop(&props, "password").filter(|s| !s.is_empty()),
         });
         (String::new(), StageKind::Sink, Some(from_view.to_string()))
+    } else if component_id == "snk.druid" {
+        // Apache Druid (#23): a native batch task with the rows inline, then
+        // its status until it ends. MUST come before the starts_with("snk.")
+        // catch-all below.
+        let from_view = inputs.main().ok_or_else(|| missing_input(node, "main"))?;
+        let endpoint = string_prop(&props, "endpoint")
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| EngineError::Config(format!("{}: endpoint required", component_id)))?;
+        let data_source = string_prop(&props, "dataSource")
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| EngineError::Config(format!("{}: dataSource required", component_id)))?;
+        let mode = match string_prop(&props, "writeMode").as_deref() {
+            Some("replace") => "replace",
+            _ => "append",
+        };
+        druid_sink = Some(DruidSinkSpec {
+            from_view: from_view.to_string(),
+            endpoint,
+            data_source,
+            timestamp_column: string_prop(&props, "timestampColumn").filter(|s| !s.is_empty()),
+            mode: mode.to_string(),
+            segment_granularity: string_prop(&props, "segmentGranularity")
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "day".to_string()),
+            rows_per_task: props
+                .get("rowsPerTask")
+                .and_then(|v| v.as_u64())
+                .filter(|n| *n > 0)
+                .unwrap_or(50_000) as usize,
+            username: string_prop(&props, "username").filter(|s| !s.is_empty()),
+            password: string_prop(&props, "password").filter(|s| !s.is_empty()),
+        });
+        (String::new(), StageKind::Sink, Some(from_view.to_string()))
     } else if component_id == "snk.elastic" || component_id == "snk.opensearch" {
         // Elasticsearch / OpenSearch bulk API:
         //   POST {host}/{index}/_bulk
@@ -3469,6 +4163,161 @@ fn build_stage(
             path,
         });
         (String::new(), StageKind::Sink, Some(from_view.to_string()))
+    } else if component_id == "snk.influxdb" {
+        // One line of line protocol a row, through /api/v2/write.
+        let from_view = inputs.main().ok_or_else(|| missing_input(node, "main"))?;
+        let (base_url, token, database) = influx_target(&props, component_id)?;
+        let text = |key: &str| string_prop(&props, key).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let config = |why: String| EngineError::Config(format!("{component_id}: {why}"));
+        let (measurement, measurement_column) = (text("measurement"), text("measurementColumn"));
+        if measurement.is_some() == measurement_column.is_some() {
+            return Err(config("name a Measurement, or a Measurement column that holds each row's, one of the two".into()));
+        }
+        let (tags, fields, time_column) = (columns_list(&props, "tags"), columns_list(&props, "fields"), text("timeColumn"));
+        let mut roles: Vec<&String> = tags.iter().chain(&fields).chain(&measurement_column).chain(&time_column).collect();
+        roles.sort();
+        if let Some(twice) = roles.windows(2).find(|w| w[0] == w[1]) {
+            return Err(config(format!("{} has two parts in a line; a column is a tag, a field, the measurement or the time", twice[0])));
+        }
+        let precision = text("precision").unwrap_or_else(|| "ns".into()).to_ascii_lowercase();
+        if !matches!(precision.as_str(), "ns" | "us" | "ms" | "s") {
+            return Err(config(format!("precision '{precision}' is not ns, us, ms or s")));
+        }
+        influx_sink = Some(InfluxSinkSpec {
+            from_view: from_view.to_string(),
+            base_url,
+            token,
+            database,
+            org: text("org"),
+            measurement,
+            measurement_column,
+            tags,
+            fields,
+            time_column,
+            precision,
+        });
+        (String::new(), StageKind::Sink, Some(from_view.to_string()))
+    } else if component_id == "snk.arrow" {
+        // One Arrow IPC file, or a stream. The format and codec are checked
+        // here, so a name the writer does not have fails before the run.
+        let from_view = inputs.main().ok_or_else(|| missing_input(node, "main"))?;
+        let path = string_prop(&props, "path")
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| EngineError::Config(format!("{}: path required", component_id)))?;
+        let pick = |key: &str| string_prop(&props, key).unwrap_or_default().trim().to_ascii_lowercase();
+        let stream = match pick("format").as_str() {
+            "" | "file" => false,
+            "stream" => true,
+            other => {
+                return Err(EngineError::Config(format!(
+                    "{component_id}: format '{other}' is not file (Feather v2) or stream"
+                )))
+            }
+        };
+        let compression = match pick("compression").as_str() {
+            "" | "none" => ArrowCompression::None,
+            "lz4" => ArrowCompression::Lz4,
+            "zstd" => ArrowCompression::Zstd,
+            other => {
+                return Err(EngineError::Config(format!(
+                    "{component_id}: compression '{other}' is not one Arrow IPC has; choose none, lz4 or zstd"
+                )))
+            }
+        };
+        arrow_sink = Some(ArrowSinkSpec { from_view: from_view.to_string(), path, stream, compression });
+        (String::new(), StageKind::Sink, Some(from_view.to_string()))
+    } else if component_id == "snk.orc" {
+        // One ORC file through orc-rust. The codec is checked here, so a name
+        // the writer cannot produce fails before the run rather than after it.
+        let from_view = inputs.main().ok_or_else(|| missing_input(node, "main"))?;
+        let path = string_prop(&props, "path")
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| EngineError::Config(format!("{}: path required", component_id)))?;
+        let codec = string_prop(&props, "compression").unwrap_or_default().trim().to_ascii_lowercase();
+        let compression = match codec.as_str() {
+            "" | "snappy" => OrcCompression::Snappy,
+            "zstd" => OrcCompression::Zstd,
+            "zlib" => OrcCompression::Zlib,
+            "lz4" => OrcCompression::Lz4,
+            "none" => OrcCompression::None,
+            other => {
+                return Err(EngineError::Config(format!(
+                    "{}: compression '{}' is not one the ORC writer has; choose snappy, zstd, zlib, lz4 or none",
+                    component_id, other
+                )))
+            }
+        };
+        orc_sink = Some(OrcSinkSpec {
+            from_view: from_view.to_string(),
+            path,
+            compression,
+        });
+        (String::new(), StageKind::Sink, Some(from_view.to_string()))
+    } else if component_id == "snk.sqs" {
+        // One message a row. A FIFO queue takes a message only with its group.
+        let from_view = inputs.main().ok_or_else(|| missing_input(node, "main"))?;
+        let queue = sqs_queue(&props, component_id)?;
+        let column = |key: &str| string_prop(&props, key).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let group_id_column = column("groupIdColumn");
+        if queue.queue_url.trim_end_matches('/').ends_with(".fifo") && group_id_column.is_none() {
+            return Err(EngineError::Config(format!(
+                "{component_id}: {} is a FIFO queue, which needs a Message group column",
+                queue.queue_url
+            )));
+        }
+        sqs_sink = Some(SqsSinkSpec {
+            from_view: from_view.to_string(),
+            queue,
+            body_column: column("bodyColumn"),
+            group_id_column,
+            deduplication_id_column: column("deduplicationIdColumn"),
+        });
+        (String::new(), StageKind::Sink, Some(from_view.to_string()))
+    } else if component_id == "snk.mqtt" {
+        // One message a row, to a fixed topic or to the one in a column.
+        let from_view = inputs.main().ok_or_else(|| missing_input(node, "main"))?;
+        let conn = mqtt_conn(&props, component_id)?;
+        let column = |key: &str| string_prop(&props, key).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let (topic, topic_column) = (column("topic"), column("topicColumn"));
+        match (&topic, &topic_column) {
+            (Some(_), Some(_)) => {
+                return Err(EngineError::Config(format!("{component_id}: set Topic or Topic column, not both")))
+            }
+            (None, None) => {
+                return Err(EngineError::Config(format!(
+                    "{component_id}: name a Topic, or a Topic column that holds each row's"
+                )))
+            }
+            (Some(t), None) => {
+                if let Some(why) = mqtt_topic_problem(t) {
+                    return Err(EngineError::Config(format!("{component_id}: {why}")));
+                }
+            }
+            (None, Some(_)) => {}
+        }
+        mqtt_sink = Some(MqttSinkSpec {
+            from_view: from_view.to_string(),
+            conn,
+            topic,
+            topic_column,
+            payload_column: column("payloadColumn"),
+            qos: mqtt_qos(&props, component_id)?,
+            retain: props.get("retain").and_then(|v| v.as_bool()).unwrap_or(false),
+        });
+        (String::new(), StageKind::Sink, Some(from_view.to_string()))
+    } else if component_id == "snk.servicebus" {
+        // One message a row, sent in batches.
+        let from_view = inputs.main().ok_or_else(|| missing_input(node, "main"))?;
+        let target = servicebus_target(&props, component_id, false)?;
+        let column = |key: &str| string_prop(&props, key).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        servicebus_sink = Some(ServiceBusSinkSpec {
+            from_view: from_view.to_string(),
+            target,
+            body_column: column("bodyColumn"),
+            message_id_column: column("messageIdColumn"),
+            session_id_column: column("sessionIdColumn"),
+        });
+        (String::new(), StageKind::Sink, Some(from_view.to_string()))
     } else if component_id == "snk.gizmosql" {
         // GizmoSQL (Arrow Flight SQL) sink: CREATE + batched INSERT over Flight
         // SQL via the clean-room crate::gizmosql client.
@@ -3535,6 +4384,14 @@ fn build_stage(
             batch_size: props.get("batchSize").and_then(|v| v.as_u64()).filter(|n| *n > 0).unwrap_or(100) as usize,
         });
         (String::new(), StageKind::Sink, Some(from_view.to_string()))
+    } else if component_id == "snk.pulsar" {
+        let from_view = inputs.main().ok_or_else(|| missing_input(node, "main"))?;
+        pulsar_sink = Some(PulsarSinkSpec {
+            from_view: from_view.to_string(),
+            target: pulsar_target(&props, component_id)?,
+            key_column: string_prop(&props, "keyColumn").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        });
+        (String::new(), StageKind::Sink, Some(from_view.to_string()))
     } else if matches!(component_id, "snk.kafka" | "snk.redpanda") {
         // Kafka producer (Redpanda speaks the Kafka wire protocol so
         // it's a pure alias). Bootstrap servers + topic + optional
@@ -3562,6 +4419,44 @@ fn build_stage(
                 .filter(|n| *n > 0)
                 .unwrap_or(500) as usize,
         });
+        (String::new(), StageKind::Sink, Some(from_view.to_string()))
+    } else if component_id == "snk.kinesis" {
+        // Kinesis PutRecords, signed as src.kinesis reads. Must come before the
+        // starts_with("snk.") catch-all below.
+        let from_view = inputs.main().ok_or_else(|| missing_input(node, "main"))?;
+        let required = |key: &str| {
+            string_prop(&props, key)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| EngineError::Config(format!("{}: {} required", component_id, key)))
+        };
+        kinesis_sink = Some(KinesisSinkSpec {
+            from_view: from_view.to_string(),
+            region: required("region")?,
+            access_key_id: required("accessKeyId")?,
+            secret_access_key: required("secretAccessKey")?,
+            session_token: string_prop(&props, "sessionToken").filter(|s| !s.trim().is_empty()),
+            stream_name: required("streamName")?,
+            partition_key_column: string_prop(&props, "partitionKeyColumn")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default(),
+            endpoint: string_prop(&props, "endpoint")
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .unwrap_or_default(),
+            // What one PutRecords call takes.
+            batch_size: props
+                .get("batchSize")
+                .and_then(|v| v.as_u64())
+                .filter(|n| *n > 0)
+                .unwrap_or(500)
+                .min(500) as usize,
+        });
+        (String::new(), StageKind::Sink, Some(from_view.to_string()))
+    } else if component_id == "snk.gsheets" {
+        // Rows into a Google Sheet. Must come before the starts_with("snk.")
+        // catch-all below.
+        let from_view = inputs.main().ok_or_else(|| missing_input(node, "main"))?;
+        gsheets_sink = Some(gsheets_sink_spec(&props, from_view)?);
         (String::new(), StageKind::Sink, Some(from_view.to_string()))
     } else if matches!(component_id, "snk.yaml" | "snk.toml") {
         // Single-file YAML / TOML writer. SELECT the upstream view's
@@ -3862,15 +4757,20 @@ fn build_stage(
                         .unwrap_or_else(|| "output".into()),
                 });
         }
-        // build_csv_sink leaves the quote and the escape at DuckDB's default,
-        // the double quote, which is what lets the records be counted outside
-        // the reader. A delimiter or null string holding a quote or a line
-        // break would throw that count off, so such a sink is not offered one.
+        // The records are counted outside the reader by taking a double quote
+        // to open and close a quoted value, which is what build_csv_sink writes
+        // while the quote and the escape are the double quote. Another quote, an
+        // escape character, no quote at all (a line break in a value is then a
+        // line of its own), or a delimiter or null string holding a quote or a
+        // line break would each throw that count off, so such a sink is not
+        // offered one.
         if matches!(component_id, "snk.csv" | "snk.tsv") {
             let plain = |key: &str| {
                 string_prop(&props, key).map_or(true, |s| !s.contains(['"', '\n', '\r']))
             };
-            if (component_id == "snk.tsv" || plain("delimiter")) && plain("nullValue") {
+            let doubled = string_prop(&props, "quoteChar").map_or(true, |q| q == "\"")
+                && string_prop(&props, "escapeChar").map_or(true, |e| e.is_empty() || e == "\"");
+            if doubled && (component_id == "snk.tsv" || plain("delimiter")) && plain("nullValue") {
                 sink_count = Some(SinkCount::CsvRecords {
                     header: builders::csv_writes_header(&props),
                 });
@@ -4254,6 +5154,39 @@ fn build_stage(
         let from_view = inputs.main().ok_or_else(|| missing_input(node, "main"))?;
         let sql = passthrough_view_sql(&node.id, from_view);
         (sql, StageKind::View, Some(from_view.to_string()))
+    } else if component_id == crate::subflow::INPUT {
+        // A sub-flow's way in. Called from another pipeline it is replaced by
+        // what the caller wires to its port (crate::subflow); run on its own,
+        // it reads its sample file. With no sample it still compiles, as an
+        // empty relation, and a run that would read it is refused before
+        // anything executes (subflow::refuse_unfed_inputs), so no run reads it.
+        let sql = match crate::subflow::sample_path(node) {
+            Some(sample) => format!(
+                "CREATE OR REPLACE VIEW {} AS SELECT * FROM '{}'",
+                quote_ident(&node.id),
+                sql_escape(&sample)
+            ),
+            None => format!(
+                "CREATE OR REPLACE VIEW {} AS SELECT NULL AS {} WHERE false",
+                quote_ident(&node.id),
+                quote_ident("no sample file")
+            ),
+        };
+        (sql, StageKind::View, None)
+    } else if component_id == crate::subflow::OUTPUT || component_id == crate::subflow::STAND_IN {
+        // A sub-flow's way out, or what a call leaves under its own id: a
+        // pass-through, so the rows leaving show here.
+        let from_view = inputs.main().ok_or_else(|| missing_input(node, "main"))?;
+        (
+            passthrough_view_sql(&node.id, from_view),
+            StageKind::View,
+            Some(from_view.to_string()),
+        )
+    } else if component_id == crate::subflow::CALL {
+        return Err(EngineError::Config(format!(
+            "{} `{}` reached the planner without being expanded",
+            component_id, node.id
+        )));
     } else if component_id == "ctl.log" || component_id == "ctl.warn" {
         // Emit a log line as a side effect, then pass the upstream through.
         // The executor substitutes {rows} with the upstream count and emits
@@ -4541,6 +5474,36 @@ fn build_stage(
             password: string_prop(&props, "password").filter(|s| !s.is_empty()),
         });
         (String::new(), StageKind::View, None)
+    } else if component_id == "src.druid" {
+        // Apache Druid SQL (#23). Form: endpoint, query, context, username,
+        // password. The context is checked here so `validate` catches it.
+        let endpoint = string_prop(&props, "endpoint")
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| EngineError::Config(format!("{}: endpoint required", component_id)))?;
+        let query = string_prop(&props, "query")
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| EngineError::Config(format!("{}: query required", component_id)))?;
+        let context = match string_prop(&props, "context").filter(|s| !s.trim().is_empty()) {
+            None => None,
+            Some(text) => match serde_json::from_str::<JsonValue>(&text) {
+                Ok(v) if v.is_object() => Some(v),
+                _ => {
+                    return Err(EngineError::Config(format!(
+                        "{}: context must be a JSON object, such as {{\"sqlTimeZone\": \"UTC\"}}",
+                        component_id
+                    )))
+                }
+            },
+        };
+        druid_source = Some(DruidSourceSpec {
+            node_id: node.id.clone(),
+            endpoint,
+            query,
+            context,
+            username: string_prop(&props, "username").filter(|s| !s.is_empty()),
+            password: string_prop(&props, "password").filter(|s| !s.is_empty()),
+        });
+        (String::new(), StageKind::View, None)
     } else if component_id == "src.elastic" || component_id == "src.opensearch" {
         // Elasticsearch / OpenSearch _search source. Form: endpoint,
         // index, apiKey, query (raw JSON DSL), size.
@@ -4736,18 +5699,28 @@ fn build_stage(
             max_messages: props.get("maxMessages").and_then(|v| v.as_u64()).filter(|n| *n > 0).unwrap_or(100),
         });
         (String::new(), StageKind::View, None)
-    } else if matches!(component_id, "src.kafka" | "src.redpanda") {
+    } else if matches!(component_id, "src.kafka" | "src.redpanda" | "src.eventhubs") {
         // Kafka batch-consume from a single partition. start_offset
         // negative = read from earliest available; positive = read
         // from that offset. max_records caps the batch (defaults to
         // 1000 - this is a batch ETL connector, not a streaming pump).
-        let bootstrap = string_prop(&props, "brokers")
-            .or_else(|| string_prop(&props, "bootstrapServers"))
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| EngineError::Config(format!("{}: brokers required", component_id)))?;
-        let topic = string_prop(&props, "topic")
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| EngineError::Config(format!("{}: topic required", component_id)))?;
+        //
+        // src.eventhubs is the same read over a namespace's Kafka endpoint,
+        // where the connection string is the brokers, the topic and the
+        // credential in one.
+        let (bootstrap, topic, tls, sasl) = if component_id == "src.eventhubs" {
+            eventhubs_endpoint(&props)?
+        } else {
+            let bootstrap = string_prop(&props, "brokers")
+                .or_else(|| string_prop(&props, "bootstrapServers"))
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| EngineError::Config(format!("{}: brokers required", component_id)))?;
+            let topic = string_prop(&props, "topic")
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| EngineError::Config(format!("{}: topic required", component_id)))?;
+            let (tls, sasl) = kafka_security(&props);
+            (bootstrap, topic, tls, sasl)
+        };
         // Avro decoding needs somewhere to fetch the schema from. Saying the
         // messages are Avro and giving nowhere to look it up cannot work, so it
         // fails here rather than handing back UTF-8 mangled bytes at run time.
@@ -4761,8 +5734,8 @@ fn build_stage(
         }
         kafka_source = Some(KafkaSourceSpec {
             schema_registry_url: kafka_registry,
-            tls: kafka_security(&props).0,
-            sasl: kafka_security(&props).1,
+            tls,
+            sasl,
             // Off by default: turning it on changes where a run starts reading,
             // which is not a decision to make on someone's behalf.
             track_offset: props
@@ -4773,6 +5746,9 @@ fn build_stage(
             bootstrap_servers: bootstrap,
             topic,
             partition_id: props.get("partitionId").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+            // Off unless asked for, so a node saved before it reads the one
+            // partition it always read.
+            all_partitions: props.get("allPartitions").and_then(JsonValue::as_bool).unwrap_or(false),
             // The UI exposes `offset` = latest/earliest, not a numeric
             // startOffset. Map it onto the sentinel run_kafka_source reads:
             // -2 = latest tip (only new messages), -1 = earliest, >=0 = that
@@ -4789,6 +5765,10 @@ fn build_stage(
                 }),
             max_records: props.get("maxRecords").and_then(|v| v.as_u64()).filter(|n| *n > 0).unwrap_or(1000),
         });
+        (String::new(), StageKind::View, None)
+    } else if component_id == "src.gsheets" {
+        // A range of a Google Sheet through the Sheets API.
+        gsheets_source = Some(gsheets_spec(&props, &node.id)?);
         (String::new(), StageKind::View, None)
     } else if component_id == "src.rabbit" {
         // RabbitMQ batch consumer. queue must exist (declared by the
@@ -4912,7 +5892,7 @@ fn build_stage(
         });
         (String::new(), StageKind::View, from)
     } else if component_id == "src.kinesis" {
-        // Single-shard Kinesis read. iteratorType in
+        // Kinesis read, of one shard or every shard. iteratorType in
         // {TRIM_HORIZON, LATEST, AT_TIMESTAMP, AT/AFTER_SEQUENCE_NUMBER};
         // we expose only the simple two-value choice for v1.
         let region = string_prop(&props, "region")
@@ -4938,6 +5918,9 @@ fn build_stage(
                 .get("shardIndex")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0) as usize,
+            // Off unless asked for, so a node saved before it reads the one
+            // shard it always read.
+            all_shards: props.get("allShards").and_then(JsonValue::as_bool).unwrap_or(false),
             iterator_type: string_prop(&props, "iteratorType")
                 .filter(|s| s == "TRIM_HORIZON" || s == "LATEST")
                 .unwrap_or_else(|| "TRIM_HORIZON".into()),
@@ -4946,6 +5929,9 @@ fn build_stage(
                 .and_then(|v| v.as_u64())
                 .filter(|n| *n > 0)
                 .unwrap_or(1000),
+            endpoint: string_prop(&props, "endpoint")
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .unwrap_or_default(),
         });
         (String::new(), StageKind::View, None)
     } else if component_id == "src.dynamodb" {
@@ -5041,9 +6027,7 @@ fn build_stage(
         let user = string_prop(&props, "user")
             .filter(|s| !s.is_empty())
             .ok_or_else(|| EngineError::Config(format!("{}: user required", component_id)))?;
-        let password = string_prop(&props, "password")
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| EngineError::Config(format!("{}: password required", component_id)))?;
+        let auth = email_auth(&props, component_id)?;
         email_source = Some(EmailSourceSpec {
             node_id: node.id.clone(),
             host,
@@ -5054,7 +6038,7 @@ fn build_stage(
                 .map(|n| n as u16)
                 .unwrap_or(993),
             user,
-            password,
+            auth,
             mailbox: string_prop(&props, "mailbox")
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "INBOX".into()),
@@ -5277,6 +6261,7 @@ fn build_stage(
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "fail".to_string()),
             transport: http_transport_from_props(&props),
+            pacing: http_pacing_from_props(&props),
             node_id: node.id.clone(),
             path: path.unwrap_or_default(),
             row_selector,
@@ -5371,6 +6356,334 @@ fn build_stage(
             path,
         });
         (String::new(), StageKind::View, None)
+    } else if component_id == "src.arrow" {
+        // Arrow IPC through the arrow crates: each file says its own schema, and
+        // a pattern reads several, which must agree on their columns.
+        let path = string_prop(&props, "path")
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| EngineError::Config(format!("{}: path required", component_id)))?;
+        arrow_source = Some(ArrowSourceSpec { node_id: node.id.clone(), path });
+        (String::new(), StageKind::View, None)
+    } else if component_id == "src.influxdb" {
+        // InfluxDB over HTTP: SQL on InfluxDB 3, InfluxQL on any version.
+        let (base_url, token, database) = influx_target(&props, component_id)?;
+        let language = string_prop(&props, "language").unwrap_or_default().trim().to_ascii_lowercase();
+        let influxql = match language.as_str() {
+            "" | "sql" => false,
+            "influxql" => true,
+            other => {
+                return Err(EngineError::Config(format!("{component_id}: language '{other}' is not sql or influxql")))
+            }
+        };
+        let query = string_prop(&props, "query")
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| EngineError::Config(format!("{component_id}: a query is required")))?;
+        influx_source = Some(InfluxSourceSpec {
+            node_id: node.id.clone(),
+            base_url,
+            token,
+            database,
+            influxql,
+            query,
+            declared_schema: node.data.schema.clone(),
+        });
+        (String::new(), StageKind::View, None)
+    } else if component_id == "src.edi" {
+        // X12 and EDIFACT: each interchange names its own delimiters, so the
+        // node needs only where the files are.
+        let path = string_prop(&props, "path")
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| EngineError::Config(format!("{}: path required", component_id)))?;
+        edi_source = Some(EdiSourceSpec { node_id: node.id.clone(), path });
+        (String::new(), StageKind::View, None)
+    } else if component_id == "src.orc" {
+        // Apache ORC through orc-rust. Every file carries its own schema; a
+        // pattern reads several, which must agree on their columns.
+        let path = string_prop(&props, "path")
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| EngineError::Config(format!("{}: path required", component_id)))?;
+        orc_source = Some(OrcSourceSpec {
+            node_id: node.id.clone(),
+            path,
+        });
+        (String::new(), StageKind::View, None)
+    } else if component_id == "src.sqs" {
+        // Amazon SQS over its JSON protocol. What a run receives is deleted only
+        // once the whole run has succeeded.
+        let queue = sqs_queue(&props, component_id)?;
+        let max_messages = whole_number(&props, "maxMessages", component_id)?.unwrap_or(1000);
+        let wait_seconds = whole_number(&props, "waitSeconds", component_id)?.unwrap_or(1);
+        let visibility_timeout = whole_number(&props, "visibilityTimeout", component_id)?.unwrap_or(600);
+        if max_messages == 0 {
+            return Err(EngineError::Config(format!("{component_id}: maxMessages must be at least 1")));
+        }
+        if wait_seconds > 20 {
+            return Err(EngineError::Config(format!(
+                "{component_id}: waitSeconds is {wait_seconds}, and SQS waits at most 20"
+            )));
+        }
+        if visibility_timeout > 43_200 {
+            return Err(EngineError::Config(format!(
+                "{component_id}: visibilityTimeout is {visibility_timeout}, and SQS hides a message at most 43200 seconds (12 hours)"
+            )));
+        }
+        sqs_source = Some(SqsSourceSpec {
+            node_id: node.id.clone(),
+            queue,
+            max_messages: max_messages as usize,
+            wait_seconds: wait_seconds as u32,
+            visibility_timeout: visibility_timeout as u32,
+        });
+        (String::new(), StageKind::View, None)
+    } else if component_id == "src.trino" {
+        // Trino, Starburst or Presto through the client REST protocol.
+        let text = |key: &str| string_prop(&props, key).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let required = |key: &str| text(key).ok_or_else(|| EngineError::Config(format!("{component_id}: {key} required")));
+        let server = required("server")?;
+        url::Url::parse(&server)
+            .map_err(|e| EngineError::Config(format!("{component_id}: server {server} is not a URL: {e}")))?;
+        let flavor = match text("flavor").map(|f| f.to_ascii_lowercase()).as_deref() {
+            None | Some("trino") => TrinoFlavor::Trino,
+            Some("presto") => TrinoFlavor::Presto,
+            Some(other) => {
+                return Err(EngineError::Config(format!(
+                    "{component_id}: flavor '{other}' is not one it speaks; choose trino or presto"
+                )))
+            }
+        };
+        let auth = match (text("password"), text("accessToken")) {
+            (Some(_), Some(_)) => {
+                return Err(EngineError::Config(format!(
+                    "{component_id}: set a password or an access token, not both"
+                )))
+            }
+            (Some(p), None) => TrinoAuth::Password(p),
+            (None, Some(t)) => TrinoAuth::Token(t),
+            (None, None) => TrinoAuth::None,
+        };
+        // Trino refuses a statement that ends in a semicolon.
+        let query = required("query")?.trim_end_matches(|c: char| c == ';' || c.is_whitespace()).to_string();
+        trino_source = Some(TrinoSourceSpec {
+            node_id: node.id.clone(),
+            server,
+            user: required("user")?,
+            auth,
+            catalog: text("catalog"),
+            schema: text("schema"),
+            query,
+            flavor,
+        });
+        (String::new(), StageKind::View, None)
+    } else if component_id == "src.sqlserver.cdc" {
+        // Change data capture, read from the capture instance's change table
+        // between the saved position and the newest change.
+        let text = |key: &str| string_prop(&props, key).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let required = |key: &str| text(key).ok_or_else(|| EngineError::Config(format!("{component_id}: {key} required")));
+        let unbracket = |s: &str| s.trim().trim_start_matches('[').trim_end_matches(']').to_string();
+        let named = required("table")?;
+        let (schema, table) = match named.split_once('.') {
+            Some((s, t)) => (unbracket(s), unbracket(t)),
+            None => ("dbo".to_string(), unbracket(&named)),
+        };
+        let port = whole_number(&props, "port", component_id)?.unwrap_or(1433);
+        if port == 0 || port > 65_535 {
+            return Err(EngineError::Config(format!("{component_id}: port {port} is not a TCP port")));
+        }
+        let batch_size = whole_number(&props, "batchSize", component_id)?.unwrap_or(100_000);
+        if batch_size == 0 {
+            return Err(EngineError::Config(format!("{component_id}: batchSize must be at least 1")));
+        }
+        sqlserver_cdc = Some(SqlServerCdcSpec {
+            node_id: node.id.clone(),
+            host: required("host")?,
+            port: port as u16,
+            user: required("user")?,
+            password: string_prop(&props, "password").unwrap_or_default(),
+            database: required("database")?,
+            trust_cert: props.get("trustCert").and_then(|v| v.as_bool()).unwrap_or(false),
+            encrypt: props.get("encrypt").and_then(|v| v.as_bool()).unwrap_or(true),
+            schema,
+            table,
+            batch_size,
+        });
+        (String::new(), StageKind::View, None)
+    } else if component_id == "src.mysql.cdc" {
+        // The binary log, read the way a replica reads it, for one table.
+        let text = |key: &str| string_prop(&props, key).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let config = |why: String| EngineError::Config(format!("{component_id}: {why}"));
+        let host = text("host").ok_or_else(|| config("a host is required".into()))?;
+        let port = whole_number(&props, "port", component_id)?.unwrap_or(3306);
+        let port = u16::try_from(port).ok().filter(|p| *p > 0).ok_or_else(|| config(format!("port {port} is not a port")))?;
+        let user = text("user").or_else(|| text("username")).ok_or_else(|| config("a user is required".into()))?;
+        let database = text("database").ok_or_else(|| config("a database is required".into()))?;
+        let table = text("table").ok_or_else(|| config("name the table whose changes to read".into()))?;
+        let batch_size = whole_number(&props, "batchSize", component_id)?.unwrap_or(100_000);
+        if batch_size == 0 {
+            return Err(config("batchSize must be at least 1".into()));
+        }
+        let server_id = match whole_number(&props, "serverId", component_id)? {
+            None => None,
+            Some(id) => Some(u32::try_from(id).ok().filter(|i| *i > 0).ok_or_else(|| {
+                config(format!("serverId {id} is not a replica id: it runs from 1 to 4294967295"))
+            })?),
+        };
+        let ssl_mode = text("sslMode").unwrap_or_else(|| "preferred".into()).to_ascii_lowercase();
+        if !matches!(ssl_mode.as_str(), "disabled" | "preferred" | "required" | "verify_ca" | "verify_identity") {
+            return Err(config(format!(
+                "sslMode '{ssl_mode}' is not disabled, preferred, required, verify_ca or verify_identity"
+            )));
+        }
+        mysql_cdc = Some(MysqlCdcSpec {
+            node_id: node.id.clone(),
+            host,
+            port,
+            user,
+            // A password is kept as written: spaces at its ends are part of it.
+            password: string_prop(&props, "password").unwrap_or_default(),
+            database,
+            table,
+            batch_size,
+            server_id,
+            ssl_mode,
+        });
+        (String::new(), StageKind::View, None)
+    } else if component_id == "src.mongodb.cdc" {
+        // A change stream on one collection, resumed after the saved token.
+        let text = |key: &str| string_prop(&props, key).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let required = |key: &str| text(key).ok_or_else(|| EngineError::Config(format!("{component_id}: {key} required")));
+        let max_events = whole_number(&props, "maxEvents", component_id)?.unwrap_or(100_000);
+        if max_events == 0 {
+            return Err(EngineError::Config(format!("{component_id}: maxEvents must be at least 1")));
+        }
+        let wait_ms = whole_number(&props, "waitMs", component_id)?.unwrap_or(1000);
+        if wait_ms > 60_000 {
+            return Err(EngineError::Config(format!(
+                "{component_id}: waitMs is {wait_ms}, and a read waits at most 60000 ms here"
+            )));
+        }
+        let full_document = match text("fullDocument").as_deref() {
+            None | Some("updateLookup") => true,
+            Some("none") => false,
+            Some(other) => {
+                return Err(EngineError::Config(format!(
+                    "{component_id}: fullDocument '{other}' is not updateLookup or none"
+                )))
+            }
+        };
+        mongo_cdc = Some(MongoCdcSpec {
+            node_id: node.id.clone(),
+            uri: required("uri")?,
+            database: required("database")?,
+            collection: required("collection")?,
+            max_events,
+            wait_ms,
+            full_document,
+        });
+        (String::new(), StageKind::View, None)
+    } else if component_id == "src.mqtt" {
+        // MQTT 3.1.1 over Duckle's own small client: subscribe, then take what
+        // comes until a wait passes with nothing or Max messages is reached.
+        let conn = mqtt_conn(&props, component_id)?;
+        let topics = mqtt_filters(&props, component_id)?;
+        let persistent_session = props.get("persistentSession").and_then(|v| v.as_bool()).unwrap_or(false);
+        if persistent_session && conn.client_id.is_none() {
+            return Err(EngineError::Config(format!(
+                "{component_id}: a kept session is found again by its client id, so set Client id"
+            )));
+        }
+        let max_messages = whole_number(&props, "maxMessages", component_id)?.unwrap_or(10_000);
+        if max_messages == 0 {
+            return Err(EngineError::Config(format!("{component_id}: maxMessages must be at least 1")));
+        }
+        mqtt_source = Some(MqttSourceSpec {
+            node_id: node.id.clone(),
+            conn,
+            topics,
+            qos: mqtt_qos(&props, component_id)?,
+            persistent_session,
+            max_messages: max_messages as usize,
+            wait_ms: whole_number(&props, "waitMs", component_id)?.unwrap_or(2000),
+        });
+        (String::new(), StageKind::View, None)
+    } else if component_id == "src.servicebus" {
+        // Service Bus over REST: messages taken under a peek-lock and completed
+        // once the whole run has succeeded, or removed as they are read.
+        let target = servicebus_target(&props, component_id, true)?;
+        let max_messages = whole_number(&props, "maxMessages", component_id)?.unwrap_or(1000);
+        if max_messages == 0 {
+            return Err(EngineError::Config(format!("{component_id}: maxMessages must be at least 1")));
+        }
+        let wait_seconds = whole_number(&props, "waitSeconds", component_id)?.unwrap_or(1);
+        if wait_seconds > 60 {
+            return Err(EngineError::Config(format!(
+                "{component_id}: waitSeconds is {wait_seconds}, and a receive waits at most 60 here"
+            )));
+        }
+        let mode = string_prop(&props, "receiveMode").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let receive_and_delete = match mode.as_deref() {
+            None | Some("peekLock") => false,
+            Some("receiveAndDelete") => true,
+            Some(other) => {
+                return Err(EngineError::Config(format!(
+                    "{component_id}: receiveMode '{other}' is not peekLock or receiveAndDelete"
+                )))
+            }
+        };
+        servicebus_source = Some(ServiceBusSourceSpec {
+            node_id: node.id.clone(),
+            target,
+            max_messages: max_messages as usize,
+            wait_seconds: wait_seconds as u32,
+            receive_and_delete,
+        });
+        (String::new(), StageKind::View, None)
+    } else if component_id == "src.ldap" {
+        // An LDAP search, paged, through ldap3 on Duckle's own TLS.
+        let text = |key: &str| string_prop(&props, key).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let config = |why: String| EngineError::Config(format!("{component_id}: {why}"));
+        let url = text("url").ok_or_else(|| config("a directory URL is required, such as ldaps://dc1.corp.example.com".into()))?;
+        let tls_from_start = match url::Url::parse(&url).map(|u| u.scheme().to_string()).as_deref() {
+            Ok("ldap") => false,
+            Ok("ldaps") => true,
+            _ => return Err(config(format!("'{url}' is not a directory URL: it starts with ldap:// or, over TLS, ldaps://"))),
+        };
+        let start_tls = props.get("startTls").and_then(|v| v.as_bool()).unwrap_or(false);
+        if start_tls && tls_from_start {
+            return Err(config("StartTLS is for ldap://, and ldaps:// is TLS from the start".into()));
+        }
+        // A password is kept as written: spaces at its ends are part of it.
+        let (bind_dn, password) = (text("bindDn"), string_prop(&props, "password").filter(|s| !s.is_empty()));
+        match (&bind_dn, &password) {
+            (None, Some(_)) => return Err(config("a password needs a bind DN".into())),
+            (Some(_), None) => {
+                return Err(config(
+                    "a bind DN needs its password: a bind with none is anonymous on some directories and refused on others".into(),
+                ))
+            }
+            _ => {}
+        }
+        let base_dn = text("baseDn").ok_or_else(|| config("a base DN is required, such as dc=example,dc=org".into()))?;
+        let scope = text("scope").unwrap_or_else(|| "sub".into());
+        if !matches!(scope.as_str(), "base" | "one" | "sub") {
+            return Err(config(format!("scope '{scope}' is not base, one or sub")));
+        }
+        let page_size = whole_number(&props, "pageSize", component_id)?.unwrap_or(500);
+        if !(1..=100_000).contains(&page_size) {
+            return Err(config(format!("pageSize must be from 1 to 100000, not {page_size}")));
+        }
+        ldap_source = Some(LdapSourceSpec {
+            node_id: node.id.clone(),
+            url,
+            start_tls,
+            bind_dn,
+            password,
+            base_dn,
+            scope,
+            filter: text("filter").unwrap_or_else(|| "(objectClass=*)".into()),
+            attributes: ldap_attributes(&props, component_id)?,
+            page_size: page_size as u32,
+        });
+        (String::new(), StageKind::View, None)
     } else if component_id == "src.gizmosql" {
         // GizmoSQL (Arrow Flight SQL) source via the clean-room crate::gizmosql
         // client. Result streams to Parquet + materializes like the ADBC source.
@@ -5434,6 +6747,103 @@ fn build_stage(
             page_size: props.get("pageSize").and_then(|v| v.as_u64()).filter(|n| *n > 0).unwrap_or(100),
             max_pages: props.get("maxPages").and_then(|v| v.as_u64()).filter(|n| *n > 0).unwrap_or(100),
             with_vector: props.get("withVector").and_then(|v| v.as_bool()).unwrap_or(false),
+        });
+        (String::new(), StageKind::View, None)
+    } else if component_id == "src.pulsar" {
+        let count = |key: &str, default: u64| props.get(key).and_then(|v| v.as_u64()).filter(|n| *n > 0).unwrap_or(default);
+        pulsar_source = Some(PulsarSourceSpec {
+            node_id: node.id.clone(),
+            target: pulsar_target(&props, component_id)?,
+            // The oldest message unless `latest` is chosen, as the Kafka reads start.
+            earliest: string_prop(&props, "offset").as_deref() != Some("latest"),
+            max_messages: count("maxRecords", 1000),
+            idle_ms: count("timeoutMs", 5000),
+            track_position: props.get("trackOffset").and_then(JsonValue::as_bool).unwrap_or(false),
+        });
+        (String::new(), StageKind::View, None)
+    } else if component_id == "src.grpc" {
+        let text = |key: &str| string_prop(&props, key).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let endpoint = text("endpoint")
+            .map(|s| s.trim_end_matches('/').to_string())
+            .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+            .ok_or_else(|| {
+                EngineError::Config(format!("{}: endpoint required, http:// or https:// then host and port", component_id))
+            })?;
+        // As grpcurl takes it: the service's full name, then a slash or a dot,
+        // then the method's own name.
+        let method = text("method").unwrap_or_default();
+        let (service, name) = method
+            .rsplit_once('/')
+            .or_else(|| method.rsplit_once('.'))
+            .filter(|(s, m)| !s.is_empty() && !m.is_empty() && s.contains('.'))
+            .ok_or_else(|| EngineError::Config(format!("{}: method {method:?} is not package.Service/Method", component_id)))?;
+        let request = match text("request") {
+            None => serde_json::json!({}),
+            Some(json) => serde_json::from_str::<JsonValue>(&json)
+                .ok()
+                .filter(JsonValue::is_object)
+                .ok_or_else(|| EngineError::Config(format!("{}: the request is not a JSON object", component_id)))?,
+        };
+        let count = |key: &str, default: u64| props.get(key).and_then(|v| v.as_u64()).filter(|n| *n > 0).unwrap_or(default);
+        grpc_source = Some(GrpcSourceSpec {
+            node_id: node.id.clone(),
+            endpoint,
+            service: service.to_string(),
+            method: name.to_string(),
+            request,
+            metadata: headers_from_props(&props),
+            max_messages: count("maxRecords", 1000),
+            timeout_ms: count("timeoutMs", 30000),
+        });
+        (String::new(), StageKind::View, None)
+    } else if component_id == "src.pinecone" {
+        let host = string_prop(&props, "indexHost")
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                EngineError::Config(format!(
+                    "{}: indexHost required (e.g. 'idx-abc123.svc.us-east1-gcp.pinecone.io')",
+                    component_id
+                ))
+            })?;
+        let count = |key: &str| props.get(key).and_then(|v| v.as_u64()).filter(|n| *n > 0).unwrap_or(100);
+        pinecone_source = Some(PineconeSourceSpec {
+            node_id: node.id.clone(),
+            // A host as the console shows one is https; an address with its
+            // scheme is taken as it is, so a local index can be read.
+            index_url: if host.starts_with("http://") || host.starts_with("https://") { host } else { format!("https://{host}") },
+            api_key: string_prop(&props, "apiKey")
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| EngineError::Config(format!("{}: apiKey required", component_id)))?,
+            namespace: string_prop(&props, "namespace").map(|s| s.trim().to_string()).unwrap_or_default(),
+            prefix: string_prop(&props, "prefix").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            // Pinecone lists at most 100 ids a page.
+            page_size: count("pageSize").min(100),
+            max_pages: count("maxPages"),
+            with_vector: props.get("withVector").and_then(JsonValue::as_bool).unwrap_or(false),
+        });
+        (String::new(), StageKind::View, None)
+    } else if component_id == "src.chroma" {
+        // The filter is Chroma's own `where`: a JSON object, checked here.
+        let filter = match string_prop(&props, "filter").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(text) => match serde_json::from_str::<JsonValue>(&text) {
+                Ok(f) if f.is_object() => Some(f),
+                _ => {
+                    return Err(EngineError::Config(format!(
+                        "{}: the metadata filter is not a JSON object, such as {{\"category\": \"docs\"}}",
+                        component_id
+                    )))
+                }
+            },
+        };
+        chroma_source = Some(ChromaSourceSpec {
+            node_id: node.id.clone(),
+            target: chroma_target(&props, component_id)?,
+            page_size: props.get("pageSize").and_then(|v| v.as_u64()).filter(|n| *n > 0).unwrap_or(100),
+            max_pages: props.get("maxPages").and_then(|v| v.as_u64()).filter(|n| *n > 0).unwrap_or(100),
+            with_vector: props.get("withVector").and_then(JsonValue::as_bool).unwrap_or(false),
+            filter,
         });
         (String::new(), StageKind::View, None)
     } else if component_id == "src.weaviate" {
@@ -6059,6 +7469,37 @@ fn build_stage(
                 .min(5000),
         });
         (String::new(), StageKind::View, None)
+    } else if component_id == "src.excel-online" {
+        let need = |key: &str| {
+            string_prop(&props, key)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| EngineError::Config(format!("{}: {} required", component_id, key)))
+        };
+        // The props src.excel reads a workbook by, for the downloaded file.
+        let read: serde_json::Map<String, JsonValue> = ["sheet", "allSheets", "sheetColumn", "range", "hasHeader"]
+            .into_iter()
+            .filter_map(|k| props.get(k).map(|v| (k.to_string(), v.clone())))
+            .collect();
+        // Microsoft's public cloud, unless the node names a national cloud's hosts.
+        let host = |key: &str, public: &str| {
+            string_prop(&props, key)
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| public.to_string())
+        };
+        excel_online_source = Some(ExcelOnlineSourceSpec {
+            node_id: node.id.clone(),
+            tenant_id: need("tenantId")?,
+            client_id: need("clientId")?,
+            client_secret: need("clientSecret")?,
+            workbook: need("workbook")?,
+            read: JsonValue::Object(read),
+            declared: node.data.schema.clone(),
+            login_endpoint: host("loginEndpoint", "https://login.microsoftonline.com"),
+            graph_endpoint: host("graphEndpoint", "https://graph.microsoft.com"),
+        });
+        (String::new(), StageKind::View, None)
     } else if component_id == "src.access" {
         let query = string_prop(&props, "query").filter(|s| !s.trim().is_empty());
         let table = string_prop(&props, "tableName").filter(|s| !s.trim().is_empty());
@@ -6250,6 +7691,30 @@ fn build_stage(
             .map(|s| json_pointer_path(&s, true))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "/data".into());
+        // A paged connection is read to the end once the response's cursor is
+        // named: it goes into a query variable for the next request. Without
+        // it, the single request this always was. Paths read as the response
+        // path does, and a `$` on the variable is the query's own spelling.
+        let pointer = |key: &str| {
+            string_prop(&props, key)
+                .map(|s| json_pointer_path(&s, true))
+                .filter(|s| !s.is_empty())
+        };
+        let (pagination, max_pages) = match pointer("cursorNextPath") {
+            Some(cursor_path) => (
+                RestPagination::GraphqlCursor {
+                    cursor_path,
+                    has_next_path: pointer("hasMorePath"),
+                    variable: string_prop(&props, "cursorVariable")
+                        .map(|v| v.trim().to_string())
+                        .map(|v| v.strip_prefix('$').map(str::to_string).unwrap_or(v))
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_else(|| "after".into()),
+                },
+                props.get("maxPages").and_then(|v| v.as_u64()).filter(|n| *n > 0).unwrap_or(100),
+            ),
+            None => (RestPagination::None, 1),
+        };
         rest_source = Some(RestSourceSpec {
             raw_auth: artifact_auth_from_props(&props),
             // This is the fixed-endpoint form (a vendor alias), which never
@@ -6274,6 +7739,7 @@ fn build_stage(
             concurrency: 1,
             on_parent_error: "fail".to_string(),
             transport: http_transport_from_props(&props),
+            pacing: http_pacing_from_props(&props),
             node_id: node.id.clone(),
             raw_response_destination: string_prop(&props, "rawResponseDestination")
                 .map(|v| v.trim().to_string())
@@ -6286,10 +7752,12 @@ fn build_stage(
             method: "POST".into(),
             headers,
             body: Some(serde_json::to_string(&body).unwrap_or_else(|_| "{}".into())),
+            // A GraphQL page travels in its variables, never as `{page_size}`.
+            page_size: 0,
             response_path,
             response_format: RestResponseFormat::Json,
-            pagination: RestPagination::None,
-            max_pages: 1,
+            pagination,
+            max_pages,
             oauth: None,
             from_view: None,
             url_template: None,
@@ -6426,6 +7894,13 @@ fn build_stage(
                     "none".into()
                 }
             });
+        // #399: a JSON pointer to the API's own true/false for "another page
+        // exists", read by the offset and page styles. A leading `/` is
+        // supplied, as for the total-count pointer.
+        let has_more_path = string_prop(&props, "hasMorePath")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(|s| if s.starts_with('/') { s } else { format!("/{}", s) });
         let pagination = match pagination_type.as_str() {
             "cursor" => {
                 let next_path = string_prop(&props, "cursorNextPath").filter(|s| !s.is_empty());
@@ -6448,7 +7923,7 @@ fn build_stage(
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .map(|s| if s.starts_with('/') { s } else { format!("/{}", s) });
-                RestPagination::Offset { offset_param: param, page_size, total_path }
+                RestPagination::Offset { offset_param: param, page_size, total_path, has_more_path }
             }
             "page" => {
                 let param = string_prop(&props, "pageParam")
@@ -6458,7 +7933,7 @@ fn build_stage(
                     .get("startPage")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(1);
-                RestPagination::Page { page_param: param, start_page }
+                RestPagination::Page { page_param: param, start_page, has_more_path }
             }
             "link" => RestPagination::Link,
             "nextUrl" => {
@@ -6506,6 +7981,7 @@ fn build_stage(
                 .map(|v| v.trim().to_string())
                 .unwrap_or_default(),
             transport: http_transport_from_props(&props),
+            pacing: http_pacing_from_props(&props),
             node_id: node.id.clone(),
             response_metadata: props
                 .get("responseMetadata")
@@ -6515,6 +7991,7 @@ fn build_stage(
             method,
             headers,
             body,
+            page_size: props.get("pageSize").and_then(|v| v.as_u64()).filter(|n| *n > 0).unwrap_or(100),
             response_path,
             response_format,
             pagination,
@@ -6864,9 +8341,22 @@ fn build_stage(
         let from_view = inputs
             .main()
             .ok_or_else(|| EngineError::Config(format!("{}: upstream input required", component_id)))?;
-        let api_key = string_prop(&props, "apiKey")
+        // An evaluation model is a different endpoint, a different body and a
+        // different answer, so the defaults for model and host follow it.
+        let provider = string_prop(&props, "provider")
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| EngineError::Config(format!("{}: apiKey required", component_id)))?;
+            .unwrap_or_else(|| "openai".into());
+        let jev = provider == "jev";
+        let kev = provider == "kev";
+        // Kev runs on your own machine, and its server is open unless it was
+        // started with KEV_API_KEY, so it is the one engine that needs no key.
+        let api_key = match string_prop(&props, "apiKey").filter(|s| !s.is_empty()) {
+            Some(key) => key,
+            None if kev => String::new(),
+            None => {
+                return Err(EngineError::Config(format!("{}: apiKey required", component_id)))
+            }
+        };
         let categories: Vec<String> = string_prop(&props, "categories")
             .or_else(|| string_prop(&props, "labels"))
             .filter(|s| !s.is_empty())
@@ -6883,12 +8373,6 @@ fn build_stage(
                 component_id
             )));
         }
-        // An evaluation model is a different endpoint, a different body and a
-        // different answer, so the defaults for model and host follow it.
-        let provider = string_prop(&props, "provider")
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "openai".into());
-        let jev = provider == "jev";
         ai_classify = Some(AiClassifySpec {
             provider: provider.clone(),
             budget: AiBudgetSpec::read(&props),
@@ -6909,11 +8393,24 @@ fn build_stage(
                 .unwrap_or_else(|| "category".into()),
             categories,
             model: string_prop(&props, "model").filter(|s| !s.is_empty()).unwrap_or_else(|| {
-                if jev { "typesafe-ai/jev".into() } else { "gpt-4o-mini".into() }
+                if jev {
+                    "typesafe-ai/jev".into()
+                } else if kev {
+                    "kev-latest".into()
+                } else {
+                    "gpt-4o-mini".into()
+                }
             }),
             api_key,
+            // kev.serve binds 127.0.0.1:8008 unless started with --port.
             base_url: string_prop(&props, "baseUrl").filter(|s| !s.is_empty()).unwrap_or_else(|| {
-                if jev { "https://ai-gateway.vercel.sh".into() } else { "https://api.openai.com".into() }
+                if jev {
+                    "https://ai-gateway.vercel.sh".into()
+                } else if kev {
+                    "http://127.0.0.1:8008".into()
+                } else {
+                    "https://api.openai.com".into()
+                }
             }),
             headers: headers_from_props(&props),
             endpoint_path: string_prop(&props, "endpointPath").filter(|s| !s.is_empty()),
@@ -7449,6 +8946,8 @@ fn build_stage(
         .or_else(|| elastic_source.map(RuntimeSpec::ElasticSource))
         .or_else(|| manticore_source.map(RuntimeSpec::ManticoreSource))
         .or_else(|| manticore_sink.map(RuntimeSpec::ManticoreSink))
+        .or_else(|| druid_source.map(RuntimeSpec::DruidSource))
+        .or_else(|| druid_sink.map(RuntimeSpec::DruidSink))
         .or_else(|| mongo_sink.map(RuntimeSpec::MongoSink))
         .or_else(|| huggingface_sink.map(RuntimeSpec::HuggingFaceSink))
         .or_else(|| mongo_source.map(RuntimeSpec::MongoSource))
@@ -7488,19 +8987,30 @@ fn build_stage(
         .or_else(|| access_source.map(RuntimeSpec::AccessSource))
         .or_else(|| access_sink.map(RuntimeSpec::AccessSink))
         .or_else(|| sharepoint_source.map(RuntimeSpec::SharePointSource))
+        .or_else(|| excel_online_source.map(RuntimeSpec::ExcelOnlineSource))
         .or_else(|| sharepoint_sink.map(RuntimeSpec::SharePointSink))
         .or_else(|| attach_parquet_source.map(RuntimeSpec::AttachParquetSource))
         .or_else(|| materialize_duckdb.map(RuntimeSpec::MaterializeDuckDb))
         .or_else(|| redis_sink.map(RuntimeSpec::RedisSink))
         .or_else(|| redis_source.map(RuntimeSpec::RedisSource))
         .or_else(|| qdrant_source.map(RuntimeSpec::QdrantSource))
+        .or_else(|| chroma_source.map(RuntimeSpec::ChromaSource))
+        .or_else(|| chroma_sink.map(RuntimeSpec::ChromaSink))
+        .or_else(|| pulsar_source.map(RuntimeSpec::PulsarSource))
+        .or_else(|| pulsar_sink.map(RuntimeSpec::PulsarSink))
+        .or_else(|| pinecone_source.map(RuntimeSpec::PineconeSource))
+        .or_else(|| grpc_source.map(RuntimeSpec::GrpcSource))
         .or_else(|| weaviate_source.map(RuntimeSpec::WeaviateSource))
         .or_else(|| milvus_source.map(RuntimeSpec::MilvusSource))
         .or_else(|| format_source.map(RuntimeSpec::FormatSource))
         .or_else(|| format_sink.map(RuntimeSpec::FormatSink))
         .or_else(|| websocket_source.map(RuntimeSpec::WebSocketSource))
         .or_else(|| websocket_sink.map(RuntimeSpec::WebSocketSink))
+        .or_else(|| wsserver_sink.map(RuntimeSpec::WsServerSink))
         .or_else(|| kafka_sink.map(RuntimeSpec::KafkaSink))
+        .or_else(|| kinesis_sink.map(RuntimeSpec::KinesisSink))
+        .or_else(|| gsheets_source.map(RuntimeSpec::GSheetsSource))
+        .or_else(|| gsheets_sink.map(RuntimeSpec::GSheetsSink))
         .or_else(|| kafka_source.map(RuntimeSpec::KafkaSource))
         .or_else(|| avro_source.map(RuntimeSpec::AvroSource))
         .or_else(|| qvd_source.map(RuntimeSpec::QvdSource))
@@ -7517,6 +9027,24 @@ fn build_stage(
         .or_else(|| xml_sink.map(RuntimeSpec::XmlSink))
         .or_else(|| avro_sink.map(RuntimeSpec::AvroSink))
         .or_else(|| qvd_sink.map(RuntimeSpec::QvdSink))
+        .or_else(|| orc_source.map(RuntimeSpec::OrcSource))
+        .or_else(|| orc_sink.map(RuntimeSpec::OrcSink))
+        .or_else(|| sqs_source.map(RuntimeSpec::SqsSource))
+        .or_else(|| sqs_sink.map(RuntimeSpec::SqsSink))
+        .or_else(|| trino_source.map(RuntimeSpec::TrinoSource))
+        .or_else(|| sqlserver_cdc.map(RuntimeSpec::SqlServerCdc))
+        .or_else(|| mongo_cdc.map(RuntimeSpec::MongoCdc))
+        .or_else(|| mysql_cdc.map(RuntimeSpec::MysqlCdc))
+        .or_else(|| arrow_source.map(RuntimeSpec::ArrowSource))
+        .or_else(|| arrow_sink.map(RuntimeSpec::ArrowSink))
+        .or_else(|| edi_source.map(RuntimeSpec::EdiSource))
+        .or_else(|| influx_source.map(RuntimeSpec::InfluxSource))
+        .or_else(|| influx_sink.map(RuntimeSpec::InfluxSink))
+        .or_else(|| servicebus_source.map(RuntimeSpec::ServiceBusSource))
+        .or_else(|| servicebus_sink.map(RuntimeSpec::ServiceBusSink))
+        .or_else(|| mqtt_source.map(RuntimeSpec::MqttSource))
+        .or_else(|| mqtt_sink.map(RuntimeSpec::MqttSink))
+        .or_else(|| ldap_source.map(RuntimeSpec::LdapSource))
         .or_else(|| rabbit_sink.map(RuntimeSpec::RabbitSink))
         .or_else(|| rabbit_source.map(RuntimeSpec::RabbitSource))
         .or_else(|| git_source.map(RuntimeSpec::GitSource))
@@ -7677,6 +9205,7 @@ pub(crate) use builders::{build_view_sql, relational_pushdown_on};
 pub(crate) use builders::references_spatial;
 pub(crate) use graph::NodeInputs;
 pub(crate) use graph::is_data_edge;
+pub(crate) use graph::{canonical_port, output_table_ref};
 pub(crate) use builders::*;
 
 #[cfg(test)]

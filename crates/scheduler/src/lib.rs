@@ -12,7 +12,7 @@ use duckle_duckdb_engine::{
 };
 use notify::{RecommendedWatcher, RecursiveMode};
 use notify_debouncer_mini::{new_debouncer, DebounceEventResult, Debouncer};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -63,6 +63,37 @@ struct SchedulerInner {
     watchers: HashMap<String, Debouncer<RecommendedWatcher>>,
     /// Receiver for file-watch fires; taken by `spawn_ticker`.
     fire_rx: Option<UnboundedReceiver<String>>,
+    /// #296: the schedules known to have no occurrence waiting for a run in their
+    /// way. A waiting occurrence is kept in the workspace's ledger, so it outlives
+    /// the app; this spares reading that ledger for each schedule on every tick.
+    idle: HashSet<String>,
+    /// #296: the cancel handle of each run a schedule started that is still going,
+    /// by schedule id, with its pipeline, for `overlap: replace`.
+    scheduled_runs: HashMap<String, (String, DuckdbEngine)>,
+}
+
+/// Holds a scheduled run's cancel handle in the scheduler while it runs, and
+/// removes it however the run ends.
+struct ScheduledRun {
+    inner: Arc<Mutex<SchedulerInner>>,
+    id: String,
+}
+
+impl ScheduledRun {
+    fn hold(inner: &Arc<Mutex<SchedulerInner>>, id: &str, pipeline_id: &str, engine: &DuckdbEngine) -> Self {
+        if let Ok(mut g) = inner.lock() {
+            g.scheduled_runs.insert(id.to_string(), (pipeline_id.to_string(), engine.clone()));
+        }
+        Self { inner: Arc::clone(inner), id: id.to_string() }
+    }
+}
+
+impl Drop for ScheduledRun {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.scheduled_runs.remove(&self.id);
+        }
+    }
 }
 
 /// What a schedule locks when it fires, if any one thing.
@@ -265,6 +296,8 @@ fn failed_run(started: DateTime<Utc>, error: &str) -> RunResult {
         duration_ms: Utc::now().signed_duration_since(started).num_milliseconds().max(0) as u64,
         nodes: Default::default(),
         preview: Vec::new(),
+        link_previews: Vec::new(),
+        stopped_at: None,
         category: Some(duckle_duckdb_engine::error_category::categorize_error(error).to_string()),
         error: Some(error.to_string()),
     unchanged: false,
@@ -285,6 +318,8 @@ impl Scheduler {
                 load_error: None,
                 watchers: HashMap::new(),
                 fire_rx: Some(fire_rx),
+                idle: HashSet::new(),
+                scheduled_runs: HashMap::new(),
             })),
             engine,
             fire_tx,
@@ -296,6 +331,8 @@ impl Scheduler {
     pub fn set_workspace(&self, path: Option<PathBuf>) {
         let mut g = self.inner.lock().expect("scheduler poisoned");
         g.workspace_path = path;
+        // Another workspace, another ledger.
+        g.idle.clear();
         self.reload(&mut g);
         self.rebuild_watchers(&mut g);
     }
@@ -509,12 +546,12 @@ impl Scheduler {
                 }
             },
         };
-        self.run_now_claimed(id).await
+        self.run_now_claimed(id, false).await
     }
 
     /// The body of [`run_now`](Self::run_now), for a caller that already holds
     /// the run lock. Private: see the note there on why the order matters.
-    async fn run_now_claimed(&self, id: &str) -> Result<RunResult, String> {
+    async fn run_now_claimed(&self, id: &str, scheduled: bool) -> Result<RunResult, String> {
         let (workspace, sched) = {
             let g = self.inner.lock().expect("scheduler poisoned");
             let s = g
@@ -576,6 +613,9 @@ impl Scheduler {
         // A fresh per-run cancel scope so concurrent scheduled runs (and the
         // interactive run) don't share or reset each other's cancellation.
         let engine = self.engine.for_new_run();
+        // #296: a scheduled run's cancel handle, for `overlap: replace`. Never a run
+        // a person started from the dialog: a schedule coming due does not end one.
+        let _registered = scheduled.then(|| ScheduledRun::hold(&self.inner, id, &pipeline_id, &engine));
         let started = Utc::now();
         // Log scheduled runs under the pipeline id (the scheduler has no
         // friendly name handy) so they still land in the per-pipeline log.
@@ -655,6 +695,8 @@ impl Scheduler {
             duration_ms: elapsed,
             nodes: Default::default(),
             preview: Vec::new(),
+            link_previews: Vec::new(),
+            stopped_at: None,
             category: None,
             error: (!broken.is_empty())
                 .then(|| format!("Plan '{}' - {}", plan.id, broken.join("; "))),
@@ -766,7 +808,7 @@ impl Scheduler {
         // The caller already holds the run lock for this pipeline and the
         // lock is not reentrant, so this takes the body rather than the public
         // entry point.
-        let Err(e) = self.run_now_claimed(id).await else {
+        let Err(e) = self.run_now_claimed(id, true).await else {
             return;
         };
         warn!("{} run {} failed: {}", why, id, e);
@@ -779,6 +821,8 @@ impl Scheduler {
             duration_ms: elapsed,
             nodes: Default::default(),
             preview: Vec::new(),
+            link_previews: Vec::new(),
+            stopped_at: None,
             category: Some(
                 duckle_duckdb_engine::error_category::categorize_error(&e).to_string(),
             ),
@@ -886,14 +930,9 @@ impl Scheduler {
                             None => None,
                             Some(key) => match claim_run(workspace.as_deref(), key) {
                                 Claim::Ours(lock) => lock,
-                                Claim::Taken => {
-                                    warn!(
-                                        "Pipeline {} is already running in another process; \
-                                         skipping the file-watch fire of {}",
-                                        key, id
-                                    );
-                                    return;
-                                }
+                                // #296: the same overlap policy as a timed fire.
+                                Claim::Taken if me2.overlapped(&id, key, Utc::now()) => None,
+                                Claim::Taken => return,
                                 Claim::Unusable(why) => {
                                     warn!(
                                         "Cannot take a run lock for {} in this workspace, so the \
@@ -912,6 +951,128 @@ impl Scheduler {
         }
     }
 
+    /// #296: an occurrence came due while its pipeline is running. Do what the
+    /// schedule's overlap policy says, decided by the function `duckle serve`
+    /// decides with; true when it should run anyway.
+    fn overlapped(&self, id: &str, pipeline_id: &str, due: DateTime<Utc>) -> bool {
+        use duckle_duckdb_engine::occurrences::{self, Decision, OnOverlap};
+        let (policy, ws) = {
+            let g = self.inner.lock().expect("scheduler poisoned");
+            let Some(policy) = g.schedules.iter().find(|s| s.id == id).map(|s| s.overlap) else {
+                return false;
+            };
+            (policy, g.workspace_path.clone())
+        };
+        // A run is only ever in the way on a workspace: without one nothing is locked.
+        let Some(ws) = ws else { return false };
+        match occurrences::on_overlap(policy, &occurrences::waiting(&ws, id)) {
+            OnOverlap::Run => true,
+            OnOverlap::Skip(reason) => {
+                warn!("Schedule {} ({}): {}", id, pipeline_id, reason);
+                false
+            }
+            OnOverlap::Wait { reason, stop_running, supersede } => {
+                warn!("Schedule {} ({}): {}", id, pipeline_id, reason);
+                let decided_at = Utc::now().to_rfc3339();
+                for older in &supersede {
+                    let replaced = Decision::Skipped { reason: "replaced by a newer occurrence".into() };
+                    if let Err(e) = occurrences::record(&ws, &occurrences::decided(older, replaced, &decided_at)) {
+                        warn!("Schedule {}: the occurrence it replaced was not recorded: {}", id, e);
+                    }
+                }
+                let at = duckle_duckdb_engine::cronzone::Occurrence {
+                    at: due,
+                    local: String::new(),
+                    offset_seconds: 0,
+                    adjustment: None,
+                };
+                let queued = occurrences::entry(id, &at, None, Decision::Queued { reason }, None, &decided_at);
+                // No longer idle from before the entry is written. A tick that
+                // sees it waiting while it is still marked idle passes it over,
+                // and a newer occurrence takes the run it was waiting for. Cleared
+                // again below, for a tick that read the ledger empty and marked
+                // it idle while the entry was being written.
+                self.inner.lock().expect("scheduler poisoned").idle.remove(id);
+                // In the ledger rather than in memory, so it outlives the app.
+                if let Err(e) = occurrences::record(&ws, &queued) {
+                    warn!("Schedule {}: the occurrence left waiting was not recorded: {}", id, e);
+                }
+                let mut g = self.inner.lock().expect("scheduler poisoned");
+                g.idle.remove(id);
+                if stop_running {
+                    for (pipeline, run) in g.scheduled_runs.values() {
+                        if pipeline == pipeline_id {
+                            run.request_cancel();
+                        }
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    /// #296: start the occurrence a schedule has waiting for a run that was in its
+    /// way, once that run has ended, as `duckle serve` starts it.
+    ///
+    /// Read from the workspace's ledger, so an occurrence left waiting when the
+    /// app closed still runs when it starts again. `idle` holds the schedules known
+    /// to have none, so the ledger is read for each once after a start, and after
+    /// that only when one is queued.
+    ///
+    /// The pipeline is taken before the occurrence is recorded as fired, and held
+    /// until its run ends. An occurrence due in the same tick then finds this run
+    /// in its way and waits behind it, rather than taking the pipeline from one
+    /// already recorded as fired.
+    fn start_waiting(&self, now: DateTime<Utc>) {
+        use duckle_duckdb_engine::occurrences::{self, Decision};
+        let (ws, candidates) = {
+            let g = self.inner.lock().expect("scheduler poisoned");
+            let Some(ws) = g.workspace_path.clone() else { return };
+            let candidates: Vec<(String, String)> = g
+                .schedules
+                .iter()
+                .filter(|s| s.enabled && !g.idle.contains(&s.id))
+                .filter_map(|s| Some((s.id.clone(), lock_key(s)?.to_string())))
+                .collect();
+            (ws, candidates)
+        };
+        for (id, pipeline_id) in candidates {
+            if occurrences::waiting(&ws, &id).is_empty() {
+                self.inner.lock().expect("scheduler poisoned").idle.insert(id);
+                continue;
+            }
+            let lock = match claim_run(Some(&ws), &pipeline_id) {
+                Claim::Ours(lock) => lock,
+                // Still going: the next tick asks again, and nothing is recorded meanwhile.
+                Claim::Taken => continue,
+                Claim::Unusable(why) => {
+                    warn!(
+                        "Cannot take a run lock for {} in this workspace, so the occurrence \
+                         schedule {} has waiting cannot start: {}",
+                        pipeline_id, id, why
+                    );
+                    continue;
+                }
+            };
+            // Again, now the pipeline is held: another scheduler on the workspace may
+            // have started it meanwhile.
+            let Some(next) = occurrences::waiting(&ws, &id).into_iter().next() else {
+                self.inner.lock().expect("scheduler poisoned").idle.insert(id);
+                continue;
+            };
+            let fired = occurrences::decided(&next, Decision::Fired, &now.to_rfc3339());
+            if let Err(e) = occurrences::record(&ws, &fired) {
+                warn!("Schedule {}: the occurrence that waited was not recorded: {}", id, e);
+            }
+            let (me, permit) = (self.clone(), pool_permits(&ws, &pool_of(&ws, &pipeline_id)));
+            tokio::spawn(async move {
+                let _lock = lock;
+                let _slot = permit.acquire_owned().await;
+                me.fire_and_record(&id, "Scheduled").await;
+            });
+        }
+    }
+
     /// Take every schedule that is due, and claim it so nothing else takes it.
     ///
     /// Split out from `fire_due` so a test can drive the claim itself rather
@@ -919,8 +1080,9 @@ impl Scheduler {
     /// that re-implemented the claiming step.
     ///
     /// Returns each due schedule's id alongside its pipeline id, because the
-    /// schedule is what came due but the pipeline is what gets locked.
-    fn claim_due(&self, now: DateTime<Utc>) -> Vec<(String, Option<String>)> {
+    /// schedule is what came due but the pipeline is what gets locked, and the
+    /// instant it came due.
+    fn claim_due(&self, now: DateTime<Utc>) -> Vec<(String, Option<String>, DateTime<Utc>)> {
         let mut g = self.inner.lock().expect("scheduler poisoned");
         let due: Vec<(String, Option<String>, DateTime<Utc>)> = g
             .schedules
@@ -983,7 +1145,7 @@ impl Scheduler {
                     })
                 })
             })
-            .map(|(id, key, _)| (id, key))
+            .map(|(id, key, at)| (id, key, at))
             .collect()
     }
 
@@ -992,8 +1154,13 @@ impl Scheduler {
         // Read the workspace under the same lock as the due list, so the path
         // used for the run lock is the one this tick actually decided against.
         let workspace = { self.inner.lock().expect("scheduler poisoned").workspace_path.clone() };
-        let due = self.claim_due(now);
-        for (id, pipeline_id) in due {
+        // #296: what came due while nothing was ticking, decided before this tick
+        // moves on the occurrences it has armed.
+        self.catch_up(now);
+        // #296: what waited for a run in its way goes first: it is older than
+        // anything due now.
+        self.start_waiting(now);
+        for (id, pipeline_id, at) in self.claim_due(now) {
             let me = self.clone();
             let workspace = workspace.clone();
             // #289: the pool this pipeline asks for, resolved against what the
@@ -1039,14 +1206,9 @@ impl Scheduler {
                     None => None,
                     Some(pipeline_id) => match claim_run(workspace.as_deref(), pipeline_id) {
                         Claim::Ours(lock) => lock,
-                        Claim::Taken => {
-                            warn!(
-                                "Pipeline {} is already running in another process; \
-                                 skipping schedule {} this tick",
-                                pipeline_id, id
-                            );
-                            return;
-                        }
+                        // #296: what the schedule's overlap policy makes of it.
+                        Claim::Taken if me.overlapped(&id, pipeline_id, at) => None,
+                        Claim::Taken => return,
                         Claim::Unusable(why) => {
                             warn!(
                                 "Cannot take a run lock for {} in this workspace, so schedule {} \
@@ -1061,6 +1223,133 @@ impl Scheduler {
             });
         }
     }
+
+    /// #296: what the cron schedules missed while nothing was ticking, run or
+    /// recorded as each schedule's misfire policy says: the app closed, or the
+    /// machine asleep past more than the one occurrence it was waiting for.
+    ///
+    /// Decided by the functions `duckle serve` decides with, and recorded in the
+    /// same ledger. The desktop used to run at most the occurrence it had armed
+    /// and nothing else, whatever the policy said, and on a fresh start not even
+    /// that.
+    ///
+    /// Measured from the newest occurrence any scheduler on the workspace took,
+    /// rather than from the ledger as serve measures: the desktop records only
+    /// what it decides about missed occurrences, because a record per run is a
+    /// line a minute for a minutely schedule, in a file a catch-up reads whole.
+    fn catch_up(&self, now: DateTime<Utc>) {
+        use duckle_duckdb_engine::{cronzone, occurrences};
+        let (workspace, list) = {
+            let g = self.inner.lock().expect("scheduler poisoned");
+            (g.workspace_path.clone(), g.schedules.clone())
+        };
+        // What was taken is kept in the workspace: with none there is nothing to measure from.
+        let Some(ws) = workspace else { return };
+        for s in list.into_iter().filter(|s| s.enabled) {
+            let ScheduleKind::Cron { expr } = &s.kind else { continue };
+            // Never taken: a schedule seen for the first time arms, it does not
+            // catch up, or a new schedule would run its whole history.
+            let Some(after) = occurrences::claimed_through(&ws, &s.id) else { continue };
+            // An unusable zone is reported where its next run is worked out.
+            let Ok(zone) = cronzone::resolve_zone(s.timezone.as_deref()) else { continue };
+            // The occurrence armed now is this tick's to fire, however late it is.
+            let horizon = occurrences::catch_up_horizon(now, tick_interval(), s.next_run_at);
+            let missed = match occurrences::missed(expr, &zone, &s.exclude, after, horizon, &s.catchup) {
+                Ok(missed) => missed,
+                Err(e) => {
+                    warn!("Schedule {}: could not work out what it missed: {}", s.id, e);
+                    continue;
+                }
+            };
+            let decided_at = now.to_rfc3339();
+            let mut to_run = Vec::new();
+            for (occ, decision) in occurrences::decide(&missed, s.misfire) {
+                if decision == occurrences::Decision::Fired {
+                    // Recorded by the catch-up run, immediately before its own run.
+                    to_run.push(occ);
+                    continue;
+                }
+                if !take_occurrence(&ws, &s.id, occ.at) {
+                    continue;
+                }
+                let entry = occurrences::entry(&s.id, &occ, s.timezone.as_deref(), decision, None, &decided_at);
+                if let Err(e) = occurrences::record(&ws, &entry) {
+                    warn!("Schedule {}: a missed occurrence was not recorded: {}", s.id, e);
+                }
+            }
+            if !to_run.is_empty() {
+                self.run_missed(&ws, s, to_run);
+            }
+        }
+    }
+
+    /// #296: run the missed occurrences a catch-up decided, one after another on
+    /// one task, oldest first. That is what `all` means: each of them, in order,
+    /// rather than whichever won a race for the pipeline.
+    fn run_missed(&self, ws: &Path, s: Schedule, to_run: Vec<duckle_duckdb_engine::cronzone::Occurrence>) {
+        use duckle_duckdb_engine::occurrences;
+        // One scheduler catches a schedule up at a time, across processes, under
+        // the name `duckle serve` takes the same turn under. Held, it is the one
+        // already doing it, here or elsewhere, and the next tick asks again.
+        let Some(turn) = runlock::try_acquire_nested(ws, "catch-up", &s.id) else { return };
+        let (me, ws) = (self.clone(), ws.to_path_buf());
+        tokio::spawn(async move {
+            let _turn = turn;
+            let key = lock_key(&s).map(str::to_string);
+            for occ in to_run {
+                // The permit a run of this pipeline takes, as `fire_due` takes it.
+                let _slot = match &key {
+                    Some(pipeline_id) => Some(pool_permits(&ws, &pool_of(&ws, pipeline_id)).acquire_owned().await),
+                    None => None,
+                };
+                // The pipeline first, the occurrence second. A claimed occurrence can
+                // never be taken again, so one claimed while its pipeline was busy
+                // would be lost rather than left to the next tick, which finds
+                // these still missed and starts again from the oldest.
+                let _claim = match &key {
+                    None => None,
+                    Some(pipeline_id) => match claim_run(Some(&ws), pipeline_id) {
+                        Claim::Ours(lock) => lock,
+                        Claim::Taken => return,
+                        Claim::Unusable(why) => {
+                            warn!(
+                                "Cannot take a run lock for {} in this workspace, so schedule {} \
+                                 cannot catch up: {}",
+                                pipeline_id, s.id, why
+                            );
+                            return;
+                        }
+                    },
+                };
+                if !take_occurrence(&ws, &s.id, occ.at) {
+                    continue;
+                }
+                let decided_at = Utc::now().to_rfc3339();
+                let entry = occurrences::entry(
+                    &s.id,
+                    &occ,
+                    s.timezone.as_deref(),
+                    occurrences::Decision::Fired,
+                    None,
+                    &decided_at,
+                );
+                if let Err(e) = occurrences::record(&ws, &entry) {
+                    warn!("Schedule {}: the occurrence it caught up was not recorded: {}", s.id, e);
+                }
+                me.fire_and_record(&s.id, "Catch-up").await;
+            }
+        });
+    }
+}
+
+/// Take one occurrence for this process, or leave it to whichever got there
+/// first. A claim that cannot be made at all goes ahead, as `claim_due` does:
+/// bookkeeping that failed must not quietly stop a schedule.
+fn take_occurrence(workspace: &Path, id: &str, at: DateTime<Utc>) -> bool {
+    duckle_duckdb_engine::occurrences::claim(workspace, id, at).unwrap_or_else(|e| {
+        warn!("Could not claim the occurrence of {}, deciding it anyway: {}", id, e);
+        true
+    })
 }
 
 /// How many scheduled pipelines may execute at once.
@@ -1226,6 +1515,7 @@ mod tests {
             exclude: Default::default(),
             misfire: Default::default(),
             catchup: Default::default(),
+            overlap: Default::default(),
             params: None,
             last_run_at: None,
             last_run_status: None,
@@ -1257,6 +1547,7 @@ mod tests {
             exclude: Default::default(),
             misfire: Default::default(),
             catchup: Default::default(),
+            overlap: Default::default(),
             params: None,
             last_run_at: None,
             last_run_status: None,
@@ -1289,6 +1580,7 @@ mod tests {
             exclude: Default::default(),
             misfire: Default::default(),
             catchup: Default::default(),
+            overlap: Default::default(),
             params: None,
             last_run_at: None,
             last_run_status: None,
@@ -1319,6 +1611,7 @@ mod tests {
             exclude: Default::default(),
             misfire: Default::default(),
             catchup: Default::default(),
+            overlap: Default::default(),
             params: None,
             last_run_at: None,
             last_run_status: None,
@@ -1348,6 +1641,7 @@ mod tests {
             exclude: Default::default(),
             misfire: Default::default(),
             catchup: Default::default(),
+            overlap: Default::default(),
             params: None,
             last_run_at: None,
             last_run_status: None,
@@ -1372,6 +1666,7 @@ mod tests {
             exclude: Default::default(),
             misfire: Default::default(),
             catchup: Default::default(),
+            overlap: Default::default(),
             params: None,
             last_run_at: None,
             last_run_status: None,
@@ -1401,6 +1696,7 @@ mod tests {
             exclude: Default::default(),
             misfire: Default::default(),
             catchup: Default::default(),
+            overlap: Default::default(),
             params: None,
             last_run_at: None,
             last_run_status: None,
@@ -1439,6 +1735,7 @@ mod tests {
             exclude: Default::default(),
             misfire: Default::default(),
             catchup: Default::default(),
+            overlap: Default::default(),
             params: None,
             last_run_at: None,
             last_run_status: None,
@@ -1467,6 +1764,7 @@ mod tests {
             exclude: Default::default(),
             misfire: Default::default(),
             catchup: Default::default(),
+            overlap: Default::default(),
             params: None,
             last_run_at: Some(Utc::now() - chrono::Duration::hours(3)),
             last_run_status: None,
@@ -1500,6 +1798,7 @@ mod tests {
                 exclude: Default::default(),
                 misfire: Default::default(),
                 catchup: Default::default(),
+                overlap: Default::default(),
                 params: None,
                 last_run_at: None,
                 last_run_status: None,
@@ -1540,6 +1839,7 @@ mod tests {
             exclude: Default::default(),
             misfire: Default::default(),
             catchup: Default::default(),
+            overlap: Default::default(),
             params: None,
             last_run_at: None,
             last_run_status: None,
@@ -1580,6 +1880,7 @@ mod tests {
                 exclude: Default::default(),
                 misfire: Default::default(),
                 catchup: Default::default(),
+                overlap: Default::default(),
                 params: None,
                 last_run_at: None,
                 last_run_status: None,
@@ -1678,6 +1979,7 @@ mod tests {
                 exclude: Default::default(),
                 misfire: Default::default(),
                 catchup: Default::default(),
+                overlap: Default::default(),
                 params: None,
                 last_run_at: None,
                 last_run_status: None,
@@ -1723,6 +2025,7 @@ mod tests {
                 exclude: Default::default(),
                 misfire: Default::default(),
                 catchup: Default::default(),
+                overlap: Default::default(),
                 params: None,
                 last_run_at: None,
                 last_run_status: None,
@@ -1785,6 +2088,7 @@ mod tests {
             exclude: Default::default(),
             misfire: Default::default(),
             catchup: Default::default(),
+            overlap: Default::default(),
             params: None,
             last_run_at: None,
             last_run_status: None,
@@ -1856,6 +2160,7 @@ mod tests {
                 exclude: Default::default(),
                 misfire: Default::default(),
                 catchup: Default::default(),
+                overlap: Default::default(),
                 params: None,
                 last_run_at: None,
                 last_run_status: None,
@@ -1911,6 +2216,7 @@ mod tests {
             exclude: Default::default(),
             misfire: Default::default(),
             catchup: Default::default(),
+            overlap: Default::default(),
             params: None,
             last_run_at: None,
             last_run_status: None,
@@ -2156,6 +2462,7 @@ mod tests {
                     exclude: Default::default(),
                     misfire: Default::default(),
                     catchup: Default::default(),
+                    overlap: Default::default(),
                     params,
                     last_run_at: None,
                     last_run_status: None,
@@ -2291,5 +2598,507 @@ mod tests {
         let mut plain = plan_schedule("nightly");
         plain.plan_id = None;
         assert_eq!(lock_key(&plain), Some("not-the-plan"));
+    }
+
+    // ---- #296: overlap, decided as `duckle serve` decides it ---------------------
+
+    /// A scheduler on a workspace whose pipeline `p` takes `wait_ms`, with one
+    /// interval schedule for it under `policy`. None without a DuckDB to run.
+    fn overlapping(policy: &str, wait_ms: u64) -> Option<(tempfile::TempDir, PathBuf, Scheduler, String)> {
+        let bin = std::env::var("DUCKLE_DUCKDB_BIN").ok().filter(|b| Path::new(b).exists())?;
+        let tmp = tempfile::tempdir().unwrap();
+        // Not canonicalized: on Windows that adds a verbatim prefix, which this
+        // scheduler hands to DuckDB as it is.
+        let ws = tmp.path().to_path_buf();
+        std::fs::create_dir_all(ws.join("pipelines")).unwrap();
+        std::fs::write(ws.join("in.csv"), "id\n1\n").unwrap();
+        let path = |p: &Path| p.to_string_lossy().replace('\\', "/");
+        let pipeline = serde_json::json!({
+            "name": "p",
+            "nodes": [
+                { "id": "s", "position": {"x":0,"y":0}, "data": { "label": "in", "componentId": "src.csv",
+                  "properties": { "path": path(&ws.join("in.csv")), "hasHeader": true } } },
+                { "id": "w", "position": {"x":0,"y":0}, "data": { "label": "wait", "componentId": "ctl.wait",
+                  "properties": { "duration": wait_ms, "unit": "ms" } } },
+                { "id": "k", "position": {"x":0,"y":0}, "data": { "label": "out", "componentId": "snk.csv",
+                  "properties": { "path": path(&ws.join("out.csv")), "hasHeader": true } } }
+            ],
+            "edges": [
+                { "id": "e1", "source": "s", "target": "w", "data": { "connectionType": "main" } },
+                { "id": "e2", "source": "w", "target": "k", "data": { "connectionType": "main" } }
+            ]
+        });
+        std::fs::write(ws.join("pipelines").join("p.json"), pipeline.to_string()).unwrap();
+        let sched = Scheduler::new(DuckdbEngine::new(PathBuf::from(bin)));
+        sched.set_workspace(Some(ws.clone()));
+        let id = sched
+            .upsert(Schedule {
+                id: String::new(),
+                pipeline_id: "p".into(),
+                plan_id: None,
+                name: "p".into(),
+                enabled: true,
+                kind: ScheduleKind::Interval { seconds: 3600 },
+                timezone: None,
+                exclude: Default::default(),
+                misfire: Default::default(),
+                catchup: Default::default(),
+                overlap: serde_json::from_value(serde_json::json!(policy)).unwrap(),
+                params: None,
+                last_run_at: None,
+                last_run_status: None,
+                last_run_duration_ms: None,
+                last_run_error: None,
+                next_run_at: None,
+            })
+            .unwrap()
+            .id;
+        Some((tmp, ws, sched, id))
+    }
+
+    /// Make the schedule due `ago` seconds back, the way time passing would.
+    fn due_since(sched: &Scheduler, ago: i64) {
+        let at = Utc::now() - chrono::Duration::seconds(ago);
+        let mut g = sched.inner.lock().unwrap();
+        sched.commit(&mut g, |list| list.iter_mut().for_each(|s| s.next_run_at = Some(at))).unwrap();
+    }
+
+    async fn eventually(what: &str, done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(90);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{what} never happened");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Each run's status, sorted. A failed run carries its error, so a test that
+    /// expected `ok` says why it was not.
+    fn statuses(ws: &Path) -> Vec<String> {
+        let mut s: Vec<String> = duckle_duckdb_engine::history::load_run_history(ws, "p")
+            .into_iter()
+            .map(|r| match (r.status.as_str(), r.error) {
+                ("error", Some(e)) => format!("error: {e}"),
+                (status, _) => status.to_string(),
+            })
+            .collect();
+        s.sort();
+        s
+    }
+
+    /// Whether the schedule has an occurrence waiting, as the workspace's ledger
+    /// says: that is where one is kept, so it outlives the app.
+    fn waiting(sched: &Scheduler, id: &str) -> bool {
+        let ws = sched.inner.lock().unwrap().workspace_path.clone().expect("a workspace");
+        !duckle_duckdb_engine::occurrences::waiting(&ws, id).is_empty()
+    }
+
+    /// `queue`: the occurrence waits while another process runs the pipeline, then
+    /// runs on the first tick after that run has ended.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_queued_occurrence_waits_for_the_run_in_its_way_then_runs() {
+        let Some((_tmp, ws, sched, id)) = overlapping("queue", 0) else { return };
+        let other = duckle_duckdb_engine::runlock::try_acquire(&ws, "p").expect("free to take");
+        due_since(&sched, 2);
+        sched.fire_due().await;
+        eventually("the occurrence waiting", || waiting(&sched, &id)).await;
+        sched.fire_due().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(statuses(&ws).is_empty(), "it ran beside the run in its way");
+        assert!(waiting(&sched, &id), "a tick while the pipeline was busy dropped it");
+
+        drop(other);
+        sched.fire_due().await;
+        eventually("the run that waited", || statuses(&ws).len() == 1).await;
+        assert_eq!(statuses(&ws), vec!["ok"]);
+        assert!(!waiting(&sched, &id));
+    }
+
+    /// `skip` keeps nothing back: what was turned away stays turned away.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn skip_keeps_nothing_waiting() {
+        let Some((_tmp, ws, sched, id)) = overlapping("skip", 0) else { return };
+        let other = duckle_duckdb_engine::runlock::try_acquire(&ws, "p").expect("free to take");
+        due_since(&sched, 2);
+        sched.fire_due().await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(other);
+        sched.fire_due().await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!waiting(&sched, &id));
+        assert!(statuses(&ws).is_empty(), "a skipped occurrence ran after all");
+    }
+
+    /// `allow` runs beside the run another process holds the pipeline for.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn allow_runs_beside_the_run_in_its_way() {
+        let Some((_tmp, ws, sched, _id)) = overlapping("allow", 0) else { return };
+        let _other = duckle_duckdb_engine::runlock::try_acquire(&ws, "p").expect("free to take");
+        due_since(&sched, 2);
+        sched.fire_due().await;
+        eventually("the run alongside", || statuses(&ws).len() == 1).await;
+        assert_eq!(statuses(&ws), vec!["ok"]);
+    }
+
+    /// `replace`: this scheduler's run is stopped and the new occurrence runs once
+    /// it has.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replace_stops_the_scheduled_run_and_runs_the_new_occurrence() {
+        let Some((_tmp, ws, sched, id)) = overlapping("replace", 3_000) else { return };
+        due_since(&sched, 2);
+        sched.fire_due().await;
+        eventually("the first run starting", || sched.inner.lock().unwrap().scheduled_runs.contains_key(&id)).await;
+
+        let asked = std::time::Instant::now();
+        due_since(&sched, 1);
+        sched.fire_due().await;
+        eventually("the first run ending", || statuses(&ws).len() == 1).await;
+        assert!(asked.elapsed() < Duration::from_millis(2_500), "it ran out its wait: not stopped");
+
+        eventually("the pipeline coming free", || !sched.inner.lock().unwrap().scheduled_runs.contains_key(&id)).await;
+        // The stopped run gives its lock back a moment after it leaves that list,
+        // and a tick that comes in between leaves the occurrence to the next one.
+        tick_until(&sched, "the replacing run", || statuses(&ws).len() == 2).await;
+        assert_eq!(statuses(&ws), vec!["cancelled", "ok"]);
+    }
+
+    /// `replace` does not end a run a person started from the dialog: the
+    /// occurrence waits for it instead.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replace_leaves_a_run_started_from_the_dialog_alone() {
+        let Some((_tmp, ws, sched, id)) = overlapping("replace", 1_500) else { return };
+        let person = {
+            let (sched, id) = (sched.clone(), id.clone());
+            tokio::spawn(async move { sched.run_now(&id).await })
+        };
+        // run_now takes the lock before the run starts, and the run writes its
+        // receipt as it starts, so a receipt means the lock is held. Asking the
+        // lock itself took it whenever it was free, and a person's run that came
+        // for it in that moment was refused as already running: the test then
+        // waited out its 90 s for a run that never was (Windows CI, 2da33b87).
+        eventually("the person's run holding the pipeline", || {
+            std::fs::read_dir(duckle_duckdb_engine::retry::dir(&ws))
+                .map(|d| d.flatten().any(|e| e.path().extension().is_some_and(|x| x == "json")))
+                .unwrap_or(false)
+        })
+        .await;
+        due_since(&sched, 2);
+        sched.fire_due().await;
+        eventually("the occurrence waiting", || waiting(&sched, &id)).await;
+        let ran = person.await.unwrap().expect("the person's run");
+        assert_eq!(ran.status, "ok", "a schedule stopped a run a person started");
+    }
+
+    /// A file-watch fire is decided by the same policy as a timed one. Sent the
+    /// way a watcher sends it, without waiting on a real file event.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_watch_fire_follows_the_overlap_policy_too() {
+        let Some((_tmp, ws, sched, id)) = overlapping("queue", 0) else { return };
+        let _other = duckle_duckdb_engine::runlock::try_acquire(&ws, "p").expect("free to take");
+        sched.spawn_ticker();
+        sched.fire_tx.send(id.clone()).unwrap();
+        eventually("the file-watch fire waiting", || waiting(&sched, &id)).await;
+        assert!(statuses(&ws).is_empty(), "it ran beside the run in its way");
+    }
+
+    /// The occurrence that waits is recorded once, however many ticks it waits
+    /// through, and again as fired when it runs. A record a tick would grow a
+    /// file every scheduler on the workspace reads whole.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_waiting_occurrence_is_recorded_once_then_as_fired() {
+        let Some((_tmp, ws, sched, id)) = overlapping("queue", 0) else { return };
+        let from = Utc::now() - chrono::Duration::minutes(10);
+        let other = duckle_duckdb_engine::runlock::try_acquire(&ws, "p").expect("free to take");
+        due_since(&sched, 2);
+        sched.fire_due().await;
+        eventually("the occurrence waiting", || waiting(&sched, &id)).await;
+        for _ in 0..3 {
+            sched.fire_due().await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let queued = decided(&ws, &id, from);
+        assert_eq!(queued.iter().map(|(_, d)| d.as_str()).collect::<Vec<_>>(), ["queued"]);
+
+        drop(other);
+        tick_until(&sched, "the run that waited", || statuses(&ws).len() == 1).await;
+        assert_eq!(decided(&ws, &id, from), vec![queued[0].clone(), (queued[0].0, "fired".to_string())]);
+    }
+
+    /// An occurrence left waiting when the app closed runs when it starts again.
+    /// The scheduler that queued it is gone, and with it anything it held in memory.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_occurrence_left_waiting_when_the_app_closed_runs_when_it_starts_again() {
+        let Some((_tmp, ws, sched, id)) = overlapping("queue", 0) else { return };
+        let other = duckle_duckdb_engine::runlock::try_acquire(&ws, "p").expect("free to take");
+        due_since(&sched, 2);
+        sched.fire_due().await;
+        eventually("the occurrence waiting", || waiting(&sched, &id)).await;
+        drop(sched);
+        drop(other);
+
+        let bin = std::env::var("DUCKLE_DUCKDB_BIN").unwrap();
+        let again = Scheduler::new(DuckdbEngine::new(PathBuf::from(bin)));
+        again.set_workspace(Some(ws.clone()));
+        tick_until(&again, "the occurrence that waited", || statuses(&ws).len() == 1).await;
+        assert_eq!(statuses(&ws), vec!["ok"]);
+        assert!(!waiting(&again, &id));
+    }
+
+    /// `replace`, with an occurrence already waiting: the newer one takes its
+    /// place, and the one it replaced is recorded skipped rather than left to run.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replace_records_the_waiting_occurrence_it_takes_the_place_of_as_skipped() {
+        let Some((_tmp, ws, sched, id)) = overlapping("replace", 0) else { return };
+        let from = Utc::now() - chrono::Duration::minutes(10);
+        // Another process's run, which `replace` cannot stop, so both have to wait.
+        let other = duckle_duckdb_engine::runlock::try_acquire(&ws, "p").expect("free to take");
+        due_since(&sched, 120);
+        sched.fire_due().await;
+        eventually("the first occurrence waiting", || waiting(&sched, &id)).await;
+        due_since(&sched, 60);
+        sched.fire_due().await;
+        eventually("the second taking its place", || decided(&ws, &id, from).len() == 3).await;
+        let d = decided(&ws, &id, from);
+        let (first, second) = (d[0].0, d[2].0);
+        assert!(first < second);
+        assert_eq!(d, vec![(first, "queued".into()), (first, "skipped".into()), (second, "queued".into())]);
+
+        drop(other);
+        tick_until(&sched, "the occurrence that took its place", || statuses(&ws).len() == 1).await;
+        assert_eq!(decided(&ws, &id, from).last(), Some(&(second, "fired".to_string())));
+        assert!(!waiting(&sched, &id), "the replaced occurrence is still waiting to run");
+    }
+
+    /// A disabled schedule starts nothing, an occurrence it left waiting included.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_disabled_schedule_does_not_start_the_occurrence_it_left_waiting() {
+        let Some((_tmp, ws, sched, id)) = overlapping("queue", 0) else { return };
+        let other = duckle_duckdb_engine::runlock::try_acquire(&ws, "p").expect("free to take");
+        due_since(&sched, 2);
+        sched.fire_due().await;
+        eventually("the occurrence waiting", || waiting(&sched, &id)).await;
+        {
+            let mut g = sched.inner.lock().unwrap();
+            sched.commit(&mut g, |list| list.iter_mut().for_each(|s| s.enabled = false)).unwrap();
+        }
+        drop(other);
+        for _ in 0..3 {
+            sched.fire_due().await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(waiting(&sched, &id), "a disabled schedule started the occurrence that waited");
+        assert!(statuses(&ws).is_empty(), "a disabled schedule ran");
+    }
+
+    /// An occurrence due in the tick that starts the one that waited finds that
+    /// run in its way and waits behind it, rather than running beside a run the
+    /// ledger already says was fired.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_occurrence_due_as_a_waiting_one_starts_waits_behind_it() {
+        let Some((_tmp, ws, sched, id)) = overlapping("queue", 0) else { return };
+        let from = Utc::now() - chrono::Duration::minutes(10);
+        let other = duckle_duckdb_engine::runlock::try_acquire(&ws, "p").expect("free to take");
+        due_since(&sched, 120);
+        sched.fire_due().await;
+        eventually("the occurrence waiting", || waiting(&sched, &id)).await;
+        drop(other);
+        due_since(&sched, 60);
+        sched.fire_due().await;
+        eventually("the newer occurrence waiting", || decided(&ws, &id, from).len() == 3).await;
+        let d = decided(&ws, &id, from);
+        let (first, second) = (d[0].0, d[2].0);
+        assert_eq!(d, vec![(first, "queued".into()), (first, "fired".into()), (second, "queued".into())]);
+
+        tick_until(&sched, "both runs", || statuses(&ws).len() == 2).await;
+        assert_eq!(statuses(&ws), vec!["ok", "ok"]);
+    }
+
+    /// Opening a workspace reads what waits in its ledger afresh: an occurrence
+    /// another scheduler left there runs, though this one had found none before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn opening_a_workspace_reads_what_waits_in_its_ledger_afresh() {
+        use duckle_duckdb_engine::occurrences::{self, Decision};
+        let Some((_tmp, ws, sched, id)) = overlapping("queue", 0) else { return };
+        sched.fire_due().await;
+        let at = duckle_duckdb_engine::cronzone::Occurrence {
+            at: Utc::now() - chrono::Duration::seconds(30),
+            local: String::new(),
+            offset_seconds: 0,
+            adjustment: None,
+        };
+        let left = Decision::Queued { reason: "waiting for the previous run to end".into() };
+        occurrences::record(&ws, &occurrences::entry(&id, &at, None, left, None, &Utc::now().to_rfc3339())).unwrap();
+
+        sched.set_workspace(Some(ws.clone()));
+        tick_until(&sched, "the occurrence left waiting", || statuses(&ws).len() == 1).await;
+        assert!(!waiting(&sched, &id));
+    }
+
+    // ---- #296: misfire, decided as `duckle serve` decides it ---------------------
+
+    /// A scheduler whose pipeline `p` missed three daily occurrences, as if the app
+    /// last ran three days before the newest of them: that one is claimed, which is
+    /// what a catch-up measures from. `overlapping`'s workspace, with its schedule
+    /// made a daily cron at a UTC time two hours back, so the three are the same
+    /// three whatever the clock says. Armed as the app arms it on start, at the next
+    /// one. Returns the three, oldest first.
+    fn missed_three(
+        misfire: &str,
+    ) -> Option<(tempfile::TempDir, PathBuf, Scheduler, String, Vec<DateTime<Utc>>)> {
+        use chrono::Timelike;
+        use duckle_duckdb_engine::occurrences;
+        let (tmp, ws, sched, id) = overlapping("skip", 0)?;
+        let newest = (Utc::now() - chrono::Duration::hours(2))
+            .with_nanosecond(0)
+            .and_then(|t| t.with_second(0))
+            .unwrap();
+        let expr = format!("{} {} * * *", newest.minute(), newest.hour());
+        let policy: occurrences::Misfire = serde_json::from_value(serde_json::json!(misfire)).unwrap();
+        {
+            let mut g = sched.inner.lock().unwrap();
+            sched
+                .commit(&mut g, move |list| {
+                    for s in list.iter_mut() {
+                        s.kind = ScheduleKind::Cron { expr: expr.clone() };
+                        s.timezone = Some("UTC".into());
+                        s.misfire = policy;
+                        // Recomputed by the commit, from now.
+                        s.next_run_at = None;
+                    }
+                })
+                .unwrap();
+        }
+        assert!(occurrences::claim(&ws, &id, newest - chrono::Duration::days(3)).unwrap());
+        let missed = (0..3).rev().map(|d| newest - chrono::Duration::days(d)).collect();
+        Some((tmp, ws, sched, id, missed))
+    }
+
+    /// What the ledger says of this schedule's occurrences from `from` on, in the
+    /// order it was written.
+    fn decided(ws: &Path, id: &str, from: DateTime<Utc>) -> Vec<(DateTime<Utc>, String)> {
+        duckle_duckdb_engine::occurrences::read(ws)
+            .into_iter()
+            .filter(|o| o.schedule_id == id)
+            .filter_map(|o| {
+                let at = DateTime::parse_from_rfc3339(&o.scheduled_for).ok()?.with_timezone(&Utc);
+                (at >= from).then(|| (at, o.decision.as_str().to_string()))
+            })
+            .collect()
+    }
+
+    /// Tick until `done`, the way the ticker would: a tick may leave work to the next.
+    async fn tick_until(sched: &Scheduler, what: &str, done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(90);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{what} never happened");
+            sched.fire_due().await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    fn each(at: &[DateTime<Utc>], decision: &str) -> Vec<(DateTime<Utc>, String)> {
+        at.iter().map(|t| (*t, decision.to_string())).collect()
+    }
+
+    /// `all`: each missed occurrence runs, oldest first, and is recorded as fired
+    /// before its run. The desktop ran none of them: it armed from "now" on start,
+    /// and an occurrence it had missed was never looked at again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn misfire_all_runs_each_missed_occurrence_oldest_first() {
+        let Some((_tmp, ws, sched, id, missed)) = missed_three("all") else { return };
+        tick_until(&sched, "every missed occurrence run", || statuses(&ws).len() == 3).await;
+        assert_eq!(statuses(&ws), vec!["ok", "ok", "ok"]);
+        assert_eq!(decided(&ws, &id, missed[0]), each(&missed, "fired"));
+    }
+
+    /// `latest`: only the newest runs, and the two before it are recorded as skipped.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn misfire_latest_runs_only_the_newest_missed_occurrence() {
+        let Some((_tmp, ws, sched, id, missed)) = missed_three("latest") else { return };
+        tick_until(&sched, "the newest missed occurrence run", || statuses(&ws).len() == 1).await;
+        sched.fire_due().await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(statuses(&ws), vec!["ok"], "more than the newest ran");
+        let mut want = each(&missed[..2], "skipped");
+        want.push((missed[2], "fired".into()));
+        assert_eq!(decided(&ws, &id, missed[0]), want);
+    }
+
+    /// `skip`, the default: none of them runs, and each is recorded as skipped, so
+    /// "it was skipped" is not the same silence as "nothing happened".
+    #[tokio::test(flavor = "multi_thread")]
+    async fn misfire_skip_records_each_missed_occurrence_and_runs_none() {
+        let Some((_tmp, ws, sched, id, missed)) = missed_three("skip") else { return };
+        // Twice: the next tick must not decide them again.
+        for _ in 0..2 {
+            sched.fire_due().await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(statuses(&ws).is_empty(), "a missed occurrence ran under skip: {:?}", statuses(&ws));
+        assert_eq!(decided(&ws, &id, missed[0]), each(&missed, "skipped"));
+    }
+
+    /// The occurrence the app was waiting for when the machine went to sleep is still
+    /// the tick's to fire when it wakes, as it is for `duckle serve`, and misfire
+    /// decides the ones after it. Decided as missed, it would be claimed as skipped
+    /// and the run it was armed for refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_occurrence_armed_before_a_sleep_runs_and_misfire_decides_the_rest() {
+        let Some((_tmp, ws, sched, id, missed)) = missed_three("skip") else { return };
+        let armed = missed[0];
+        {
+            let mut g = sched.inner.lock().unwrap();
+            sched.commit(&mut g, move |list| list.iter_mut().for_each(|s| s.next_run_at = Some(armed))).unwrap();
+        }
+        tick_until(&sched, "the armed occurrence run and the rest decided", || {
+            statuses(&ws).len() == 1 && decided(&ws, &id, missed[0]).len() == 2
+        })
+        .await;
+        assert_eq!(statuses(&ws), vec!["ok"]);
+        // The armed one ran as any occurrence runs, unrecorded; the two after it were missed.
+        assert_eq!(decided(&ws, &id, missed[0]), each(&missed[1..], "skipped"));
+    }
+
+    /// A catch-up that finds its pipeline running leaves the missed occurrences to a
+    /// later tick, claiming none: an occurrence once claimed can never be taken
+    /// again, so one claimed while the pipeline was busy would be lost.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_catch_up_leaves_the_missed_occurrences_while_the_pipeline_is_running() {
+        let Some((_tmp, ws, sched, id, missed)) = missed_three("all") else { return };
+        let other = duckle_duckdb_engine::runlock::try_acquire(&ws, "p").expect("free to take");
+        for _ in 0..2 {
+            sched.fire_due().await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        assert!(statuses(&ws).is_empty(), "it ran beside the run in its way");
+        assert_eq!(decided(&ws, &id, missed[0]), vec![], "decided while it could run none");
+        drop(other);
+        tick_until(&sched, "every missed occurrence run", || statuses(&ws).len() == 3).await;
+        assert_eq!(decided(&ws, &id, missed[0]), each(&missed, "fired"));
+    }
+
+    /// A schedule no scheduler has taken an occurrence of is seen for the first time:
+    /// it arms and catches nothing up, or a new schedule would run its whole history.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_schedule_never_taken_catches_nothing_up() {
+        let Some((_tmp, ws, sched, id, missed)) = missed_three("all") else { return };
+        std::fs::remove_dir_all(ws.join(".duckle").join("claims")).unwrap();
+        sched.fire_due().await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(decided(&ws, &id, missed[0] - chrono::Duration::days(45)), vec![]);
+        assert!(statuses(&ws).is_empty());
+    }
+
+    /// A disabled schedule catches nothing up, as it fires nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_disabled_schedule_catches_nothing_up() {
+        let Some((_tmp, ws, sched, id, missed)) = missed_three("all") else { return };
+        {
+            let mut g = sched.inner.lock().unwrap();
+            sched.commit(&mut g, |list| list.iter_mut().for_each(|s| s.enabled = false)).unwrap();
+        }
+        sched.fire_due().await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(decided(&ws, &id, missed[0]), vec![], "a disabled schedule caught up");
+        assert!(statuses(&ws).is_empty());
     }
 }

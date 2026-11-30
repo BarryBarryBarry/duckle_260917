@@ -5,6 +5,8 @@
     "noContext": "无上下文",
     "git": "Git（工作区）",
     "gitAriaToggle": "切换Git面板",
+    "swarm": "Agent 群组：六个智能体协作，把目标变成经过测试的 pipeline",
+    "swarmAriaToggle": "打开或关闭 Agent 群组",
     "duckieAssistant": "Duckie智能助手",
     "showSidebar": "显示侧边栏",
     "hideSidebar": "隐藏侧边栏",
@@ -27,7 +29,9 @@
   "sidebar": {
     "ariaLabel": "侧边栏",
     "project": "项目",
-    "components": "组件"
+    "components": "组件",
+    "importJob": "Talend",
+    "importJobTitle": "导入 Talend .item 作业"
   },
   "editorTabs": {
     "ariaLabel": "编辑器视图",
@@ -66,7 +70,14 @@
     "exportJsonDesc": "将节点和边下载为可移植的JSON文件",
     "importJson": "导入.etl.json文件",
     "importJsonDesc": "打开可移植的JSON文件作为新管道",
-    "runMetricsDesc": "按时间、pipeline 和状态查看所有运行"
+    "runMetricsDesc": "按时间、pipeline 和状态查看所有运行",
+    "live": "实时",
+    "liveTooltip": "实时预览：选中或编辑节点时，运行到该节点",
+    "liveOnTooltip": "实时预览已开启 - 选中或编辑节点会把管道运行到该节点",
+    "generateDocs": "生成文档",
+    "generateDocsDesc": "包含每个步骤、设置和列的 HTML 页面",
+    "importJob": "导入 Talend 作业...",
+    "importJobDesc": "将 Talend .item 作业转换为管道"
   },
   "palette": {
     "sources": "数据源",
@@ -300,7 +311,10 @@
     "colsSingular": "单列",
     "colsPlural": "多列",
     "runStep": "上次运行第 {{n}} 步（共 {{total}} 步）",
-    "runStepStale": "上次运行第 {{n}} 步（共 {{total}} 步）· 此后已修改，下次运行后更新"
+    "runStepStale": "上次运行第 {{n}} 步（共 {{total}} 步）· 此后已修改，下次运行后更新",
+    "rowsSingular": "行",
+    "rowsPlural": "行",
+    "rowsIn": "{{rows}} {{unit}}，用时 {{ms}} ms"
   },
   "common": {
     "save": "保存",
@@ -411,6 +425,7 @@
     "remember": "记住我",
     "rememberFor": "记住时长",
     "rememberDays_other": "{{count}} 天内免登录",
+    "rememberDays_one": "{{count}} 天内免登录",
     "forgot": "忘记密码？",
     "signIn": "登录",
     "forgotTitle": "忘记密码",
@@ -492,9 +507,13 @@
     "engine": {
       "title": "初始化工作区",
       "subtitle": "首次运行设置：Otter ETL agent 安装包很小，现在会下载 DuckDB 引擎和 dbt Fusion。新工作区里会放入示例 pipeline 和数据，你马上就能运行一个试试。",
+      "upgradeTitle": "升级 DuckDB",
+      "upgradeSubtitle": "当前版本的 Otter ETL agent 需要 DuckDB {{target}}。请先升级后再继续：新引擎会替换旧引擎并下载所需扩展，你的工作区和 pipeline 保持不变。",
+      "upgradeSubtitleFrom": "当前版本的 Otter ETL agent 需要 DuckDB {{target}}，而本机安装的是 {{from}}。请先升级后再继续：新引擎会替换旧引擎并下载所需扩展，你的工作区和 pipeline 保持不变。",
       "checking": "正在检查已安装的引擎…",
       "ready": "DuckDB 已就绪。",
       "required": "运行 pipeline 需要 DuckDB。",
+      "upgradeRequired": "请先升级 DuckDB 再继续。",
       "continue": "继续",
       "tagRequired": "必需",
       "tagOptional": "可选",
@@ -655,9 +674,11 @@
       "buttonTitle": "选择或新建数据库连接",
       "menuAria": "选择数据源",
       "configured": "已配置 {{count}} 个连接",
+      "configured_one": "已配置 1 个连接",
       "notConfigured": "未配置，点击新建",
       "dialogTitle": "{{name}} 连接",
       "savedCount": "已保存 {{count}} 个连接",
+      "savedCount_one": "已保存 1 个连接",
       "noneYet": "还没有这种数据库的连接，填写后保存",
       "connection": "连接",
       "newConnection": "+ 新建连接",
@@ -705,6 +726,8 @@
       "showLog": "显示",
       "hideLog": "隐藏",
       "steps": "{{count}} 步",
+      "steps_one": "{{count}} 步",
+      "steps_other": "{{count}} 步",
       "skill": "使用技能 {{name}}",
       "result": "结果",
       "subagent": "子 Agent · {{task}}",
@@ -758,6 +781,7 @@
     "input": "输入 {{count}}",
     "output": "输出 {{count}}",
     "calls": "模型调用 {{count}} 次（每次都会重新发送完整上下文）",
+    "calls_one": "模型调用 1 次（每次都会重新发送完整上下文）",
     "seconds": "{{s}} 秒",
     "minutes": "{{m}} 分 {{s}} 秒"
   },
@@ -804,6 +828,7 @@
     "sections": {
       "appearance": "外观",
       "proxy": "HTTP / HTTPS 代理",
+      "maptiles": "地图瓦片",
       "memory": "内存上限",
       "power": "性能模式",
       "unsigned": "未签名扩展",
@@ -825,6 +850,11 @@
     "proxy": {
       "help": "让 REST 和云 API 连接器以及应用内更新程序通过代理访问网络，这样无需设置系统环境变量，Otter ETL agent 也能在公司代理后正常工作。留空表示直连。"
     },
+    "maptiles": {
+      "help": "默认关闭：GEOMETRY 列的地图只在空白背景上绘制图形，不访问任何服务器。填写 XYZ 瓦片地址后，经纬度图形会叠加在底图上显示，例如 {{example}}。瓦片来自该服务器，它会因此得知你查看的区域，请选用使用条款允许的服务。修改后对下一次打开的地图生效。",
+      "invalid": "未生效：瓦片地址需以 http:// 或 https:// 开头，并包含 {z}、{x} 和 {y}。",
+      "attributionPlaceholder": "地图上显示的版权说明，例如 © OpenStreetMap contributors"
+    },
     "memory": {
       "help": "限制此工作区每次运行的总内存（设置 DuckDB 的 memory_limit，对批量执行和逐阶段执行都生效）。留空则使用引擎默认值（约为系统内存的 80%）。",
       "placeholder": "例如 4096（MB）"
@@ -836,7 +866,19 @@
       "maxRunsHelp": "限制同时执行的定时管道数量。每条管道都有独立的内存上限和独立的 DuckDB 进程，因此同时运行 N 条大约需要上面内存的 N 倍。请在内存充足时再调高。",
       "spill": "溢出目录",
       "spillPlaceholder": "留空 = 放在本次运行自己的数据库旁边",
-      "spillHelp": "查询超出内存时 DuckDB 写入数据的位置。可以指向更大或更快的磁盘。每次运行都有独立的子目录，并发运行不会在这里冲突。"
+      "spillHelp": "查询超出内存时 DuckDB 写入数据的位置。可以指向更大或更快的磁盘。每次运行都有独立的子目录，并发运行不会在这里冲突。",
+      "gpuLabel": "GPU 加速（NVIDIA Sirius）",
+      "gpuAuto": "自动：Sirius 能加载时就使用 GPU",
+      "gpuOn": "开启：无法使用 GPU 的运行会直接失败",
+      "gpuOff": "关闭",
+      "gpuHelp": "通过 DuckDB 的 Sirius 扩展在 NVIDIA GPU 上执行查询。需要 Linux（x86-64 或 arm64）、Turing 或更新架构的 GPU，以及支持 CUDA 12.8 或更新版本的驱动；在 Windows 和 macOS 上运行仍使用 CPU。首次使用时会下载一次 Sirius 的 GPU 后端（约 0.7 GB，CUDA 12 驱动约 1.2 GB）。加载它会让每次运行启动的 DuckDB 进程多花约一秒，Sirius 无法在 GPU 上执行的查询会改用 CPU。",
+      "gpuChecking": "正在检查 GPU…",
+      "gpuReady": "就绪：Sirius {{backend}}，CUDA {{cuda}}。",
+      "gpuReadyBut": "但{{reason}}",
+      "gpuStateOff": "已关闭：运行使用 CPU。",
+      "gpuNotInUse": "未使用：{{reason}}",
+      "gpuNoReason": "未说明原因",
+      "gpuCheckAgain": "重新检查"
     },
     "unsigned": {
       "help": "允许加载未签名或社区版 DuckDB 扩展（例如自定义构建的 <code>quack</code>）。开启后，引擎会以 <code>-unsigned</code> 启动 DuckDB。除非你信任该扩展，否则请保持关闭：它会关闭此工作区所有运行的签名校验。",
@@ -1335,6 +1377,30 @@
       "noNode": "请选择此测试要检查输出的节点。",
       "noColumns": "请为模拟数据添加列。运行一次数据源或检测其 schema 即可自动填充。",
       "noAssertion": "请指定检查内容：行数、列、SQL 检查或已记录的行。"
+    }
+  },
+  "import": {
+    "reportTitle": "作业已导入",
+    "reportCounts": "已转换 {{translated}}/{{total}} 个组件",
+    "reportNotReady": "此管道尚不能运行。请先处理下方列表。",
+    "reportClean": "所有组件均已转换，没有未解决的问题。",
+    "reportNeedsAttention": "需要处理（{{n}}）",
+    "reportComponentsSeen": "作业文件中的组件",
+    "failed": "未导入任何内容"
+  },
+  "launcher": {
+    "title": "主页",
+    "goHome": "主页",
+    "subtitle": "选择你要做的事",
+    "subtitleWs": "工作区：{{name}}",
+    "planned": "计划中",
+    "showOnStartup": "Otter ETL agent 打开时显示此页",
+    "readyCount": "{{n}} 项现已可用",
+    "groupCount": "{{ready}}/{{total}} 已就绪",
+    "group": {
+      "build": "构建",
+      "operate": "运行",
+      "govern": "治理"
     }
   }
 }

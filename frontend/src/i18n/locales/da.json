@@ -1,6 +1,6 @@
 {
   "topbar": {
-    "workspaceTooltip": "Arbejdsområde: {{sti}}\nKlik for at skifte",
+    "workspaceTooltip": "Arbejdsområde: {{path}}\nKlik for at skifte",
     "activeContextHint": "Aktiv kontekst - felter kan binde til dets variabler",
     "noContext": "Ingen sammenhæng",
     "git": "Git (arbejdsområde)",
@@ -10,28 +10,31 @@
     "switchLight": "Skift til lystilstand",
     "switchDark": "Skift til mørk tilstand",
     "themeAriaToggle": "Skift tema",
-    "runtime": "køretid: {{navn}}",
+    "runtime": "køretid: {{name}}",
     "languageAriaLabel": "Vælg sprog"
   },
   "sidebar": {
     "ariaLabel": "Sidebjælke",
     "project": "Projekt",
-    "components": "Komponenter"
+    "components": "Komponenter",
+    "importJob": "Talend",
+    "importJobTitle": "Importér et Talend .item-job"
   },
   "editorTabs": {
     "ariaLabel": "Editor visninger",
     "canvas": "Lærred",
     "plan": "Plan",
-    "run": "Løbe"
+    "run": "Kørsel",
+    "history": "Historik"
   },
   "header": {
     "unsavedChanges": "ikke-gemte ændringer",
-    "closeTab": "Luk {{navn}}",
-    "newPipeline": "Ny rørledning",
+    "closeTab": "Luk {{name}}",
+    "newPipeline": "Ny pipeline",
     "stop": "Stop",
-    "stopTooltip": "Stop rørledning (F6)",
-    "run": "Løbe",
-    "runTooltip": "Kør rørledning (F5)",
+    "stopTooltip": "Stop pipeline (F6)",
+    "run": "Kør",
+    "runTooltip": "Kør pipeline (F5)",
     "save": "Spare",
     "saveTooltip": "Gem (Ctrl+S)",
     "validate": "Valider",
@@ -46,7 +49,14 @@
     "exportJson": "Eksporter som .etl.json",
     "exportJsonDesc": "Download noder + edges som bærbar JSON",
     "importJson": "Importer .etl.json...",
-    "importJsonDesc": "Åbn en bærbar JSON som en ny pipeline"
+    "importJsonDesc": "Åbn en bærbar JSON som en ny pipeline",
+    "live": "Live",
+    "liveTooltip": "Live-forhåndsvisning: kør frem til en node, når du vælger eller redigerer den",
+    "liveOnTooltip": "Live-forhåndsvisning til - når du vælger eller redigerer en node, køres pipelinen frem til den",
+    "generateDocs": "Generér dokumentation",
+    "generateDocsDesc": "En HTML-side med hvert trin, hver indstilling og hver kolonne",
+    "importJob": "Importér Talend-job...",
+    "importJobDesc": "Oversæt et Talend .item-job til en pipeline"
   },
   "palette": {
     "sources": "Kilder",
@@ -93,7 +103,7 @@
       "debug": "Debug",
       "routing": "Routing",
       "timing": "Timing",
-      "pipelines": "Rørledninger",
+      "pipelines": "Pipelines",
       "errorHandling": "Fejlhåndtering",
       "validation": "Validering",
       "profiling": "Profilering",
@@ -158,7 +168,7 @@
     "noProblems": "Ingen problemer fundet",
     "noProblemsDesc": "Nødvendige egenskaber, hængende kanter, cyklusser og udførelsesfejl dukker op her. Validation runs live as you edit the pipeline.",
     "running": "Kører...",
-    "runningDesc": "Udførelse af rørledningen gennem DuckDB-motoren.",
+    "runningDesc": "Udførelse af pipelinen gennem DuckDB-motoren.",
     "noRunYet": "Der er endnu ikke kørt output",
     "noRunYetDesc": "Tryk på F5 eller klik på Kør for at udføre pipelinen. Logfiler, antal rækker pr. node og udførelsestidspunkter streames her.",
     "runSucceeded": "Kørsel lykkedes",
@@ -169,11 +179,12 @@
     "preview": "Forhåndsvisning",
     "ready": "[parat]",
     "consoleDesc": "Udførelsesloggen. Kør en pipeline, og hver fases status, rækkeantal og timing - plus eventuelle fejl - vises her.",
-    "pipelineFinished": "Rørledningen færdig",
-    "pipelineLabel": "Rørledning"
+    "pipelineFinished": "Pipelinen er færdig",
+    "pipelineLabel": "Pipeline",
+    "dismissError": "Luk fejl"
   },
   "status": {
-    "pipelineLabel": "Rørledning:",
+    "pipelineLabel": "Pipeline:",
     "untitled": "uden titel-1",
     "error": "fejl",
     "errors": "fejl",
@@ -197,11 +208,14 @@
     "custom": "Skik",
     "needsConfig": "Påkrævede felter mangler - åbn fanen Grundlæggende for at konfigurere",
     "disabled": "handicappet",
-    "running": "Løb",
+    "running": "Kører",
     "failed": "Mislykkedes",
     "ok": "OK",
     "colsSingular": "col",
-    "colsPlural": "cols"
+    "colsPlural": "cols",
+    "rowsSingular": "række",
+    "rowsPlural": "rækker",
+    "rowsIn": "{{rows}} {{unit}} på {{ms}} ms"
   },
   "common": {
     "save": "Spare",
@@ -214,5 +228,29 @@
     "loading": "Indlæser...",
     "error": "Fejl",
     "success": "Succes"
+  },
+  "import": {
+    "reportTitle": "Job importeret",
+    "reportCounts": "{{translated}} af {{total}} komponenter oversat",
+    "reportNotReady": "Denne pipeline er ikke klar til at køre endnu. Gå listen nedenfor igennem først.",
+    "reportClean": "Alle komponenter er oversat, og intet er uafklaret.",
+    "reportNeedsAttention": "Kræver opmærksomhed ({{n}})",
+    "reportComponentsSeen": "Komponenter i jobfilen",
+    "failed": "Intet blev importeret"
+  },
+  "launcher": {
+    "title": "Hjem",
+    "goHome": "Hjem",
+    "subtitle": "Vælg, hvad du vil gøre",
+    "subtitleWs": "Arbejdsområde: {{name}}",
+    "planned": "Planlagt",
+    "showOnStartup": "Vis dette, når Duckle åbner",
+    "readyCount": "{{n}} tilgængelige nu",
+    "groupCount": "{{ready}} af {{total}} klar",
+    "group": {
+      "build": "Byg",
+      "operate": "Drift",
+      "govern": "Styring"
+    }
   }
 }

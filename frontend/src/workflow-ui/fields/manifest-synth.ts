@@ -297,7 +297,7 @@ const upsertModeFields = (supportsMerge = false): Field[] => [
         label: 'Delete flag value',
         kind: 'text',
         defaultValue: 'delete',
-        description: 'The value in the delete flag column that marks a row for deletion (default "delete").',
+        description: 'The value in the delete flag column that marks a row for deletion. The default, "delete", also takes "deleted", so a change feed from DuckLake CDC or from xf.cdc.diff deletes as it is; a value set here matches only itself.',
     },
 ];
 
@@ -350,6 +350,45 @@ const textCompressionField = (): Field => ({
     ],
     description:
         'Gzip or Zstd compresses the file whatever it is called. None leaves it to the name: a path ending .gz or .zst is still compressed. A compressed file cannot be appended to.',
+});
+
+// The quote and escape a CSV or TSV sink writes with, read by build_csv_sink.
+// None writes every value exactly as it is: no quoting, so nothing to escape.
+export const sinkQuoteFields = (): Field[] => [
+    {
+        key: 'quoteChar',
+        label: 'Quote character',
+        kind: 'select',
+        defaultValue: '"',
+        options: [
+            { label: 'Double quote  "', value: '"' },
+            { label: "Single quote  '", value: "'" },
+            { label: 'None (each value as it is)', value: '' },
+        ],
+        description:
+            'Wraps a value that holds the delimiter, the quote or a line break. None writes every value exactly as it is, with no quoting and so no escaping: a tab or a line break in a value goes out as it is.',
+    },
+    {
+        key: 'escapeChar',
+        label: 'Escape character',
+        kind: 'select',
+        defaultValue: '',
+        options: [
+            { label: 'Repeat the quote', value: '' },
+            { label: 'Backslash  \\', value: '\\' },
+        ],
+        description: 'Written before a quote inside a quoted value. Not used when the quote is None.',
+    },
+];
+
+// Inline SQL, the SQL source and the SQL sink all read this (attach_prelude).
+const loadExtensionsField = (): Field => ({
+    key: 'loadExtensions',
+    label: 'Load extensions',
+    kind: 'text',
+    placeholder: 'h3, a5, opendal',
+    description:
+        'Comma-separated DuckDB extensions to INSTALL + LOAD before the SQL runs, so it can use the wider DuckDB ecosystem. One the core repository does not serve (h3, a5, opendal ...) installs from the community repository. Names are sanitized to letters / digits / underscore.',
 });
 
 // Map a database component to the saved-connection kind its picker should
@@ -421,7 +460,7 @@ const transportRefField = (): Field => ({
     label: 'HTTP transport',
     kind: 'connection-ref',
     accepts: ['http'],
-    description: 'Pick a saved HTTP transport to apply a proxy, timeouts and a User-Agent without setting them on every node. Anything you set here on the node wins over the connection.',
+    description: 'Pick a saved HTTP transport to apply a proxy, timeouts, a User-Agent, a request pace and cookie keeping without setting them on every node. Anything you set here on the node wins over the connection.',
 });
 
 const credentialFields = (acceptKind?: string): Field[] => [
@@ -645,7 +684,16 @@ const restMethodAndBodyFields = (): Field[] => [
             { label: 'DELETE', value: 'DELETE' },
         ],
     },
-    { key: 'body', label: 'Request body', kind: 'textarea', rows: 4 },
+    {
+        key: 'body',
+        label: 'Request body',
+        kind: 'textarea',
+        rows: 4,
+        // #398: the method starts on GET, and a body sent with GET reached the
+        // server as an empty request.
+        description:
+            'Sent with the method above, as application/json unless a Content-Type header says otherwise. Most servers ignore a body on GET, so choose POST (or PUT) when the API expects one. For an API that takes the page in the body, write {offset}, {page} or {page_size} where the value goes, for example {"page": {page}, "pageSize": {page_size}}: Offset and Page number paging then fill them in for each request instead of adding a query parameter.',
+    },
 ];
 
 const httpTransportFields = (): Field[] => [
@@ -678,6 +726,21 @@ const httpTransportFields = (): Field[] => [
         placeholder: '300',
         description:
             'How long a single read may stall before the request fails. A per-read deadline, not a deadline on the whole transfer, so a large download is unaffected while bytes keep arriving.',
+    },
+    {
+        key: 'httpRequestsPerSecond',
+        label: 'Max requests per second',
+        kind: 'number',
+        placeholder: '5',
+        description:
+            "Spaces this node's requests, across pages and parallel requests, to at most this many a second. Blank sends as fast as answers come. Either way, a 429 or 503 is waited out as the server asks and the request sent again, up to five times.",
+    },
+    {
+        key: 'httpKeepCookies',
+        label: 'Keep cookies between requests',
+        kind: 'bool',
+        description:
+            "Sends back the cookies the server sets, such as a session the next page needs. Only on this node's requests in this run, never shared with another node or run.",
     },
 ];
 
@@ -791,7 +854,7 @@ const dbWriteFields = (): Field[] => [
         label: 'Delete flag value',
         kind: 'text',
         defaultValue: 'delete',
-        description: 'The value in the delete flag column that marks a row for deletion (default "delete").',
+        description: 'The value in the delete flag column that marks a row for deletion. The default, "delete", also takes "deleted", so a change feed from DuckLake CDC or from xf.cdc.diff deletes as it is; a value set here matches only itself.',
     },
     ...deadLetterFields(),
 ];
@@ -888,6 +951,14 @@ export function portsForComponent(comp: ComponentDef): NodePorts {
 
 function portsForComponentRaw(comp: ComponentDef): NodePorts {
     const id = comp.id;
+
+    // Sub-flow boundaries. A Sub-flow node's own ports come from the pipeline
+    // it runs (DuckleNode reads them through SubflowPortsContext).
+    if (id === 'ctl.subflow.in') return { inputs: [], outputs: [MAIN_OUT] };
+    if (id === 'ctl.subflow.out') return { inputs: [MAIN_IN], outputs: [] };
+    // Before its pipeline is picked: a sub-flow may read its own rows and take
+    // none in, and the engine names an input left unwired, so none is required.
+    if (id === 'ctl.subflow') return { inputs: [{ ...MAIN_IN, optional: true }], outputs: [MAIN_OUT] };
 
     // Mapper - 1 main input, up to 3 lookup inputs, main + reject outputs
     if (id === 'xf.map') {
@@ -1572,6 +1643,57 @@ function partitionBySection(): FormSection {
 }
 
 function synthFileSink(comp: ComponentDef): ComponentManifest {
+    if (comp.id === 'snk.text') {
+        // One column, one line a row, each value exactly as it is. build_text_sink
+        // reads these three and nothing else.
+        return base(comp, [
+            {
+                label: 'Destination file',
+                fields: [
+                    {
+                        key: 'path',
+                        label: 'Output path',
+                        kind: 'save-path',
+                        required: true,
+                        filters: [
+                            { name: 'Text', extensions: ['txt'] },
+                            { name: 'All files', extensions: ['*'] },
+                        ],
+                    },
+                    {
+                        key: 'column',
+                        label: 'Column',
+                        kind: 'column',
+                        required: true,
+                        description:
+                            'Each row writes this column as one line, exactly as it is: no header, no quotes, no escaping. A NULL writes an empty line, and a value holding a line break is written with it.',
+                    },
+                    textCompressionField(),
+                ],
+            },
+        ], 'upstream');
+    }
+    if (comp.id === 'snk.sql') {
+        // build_sql_sink: the statements as written, the upstream as `input`.
+        return base(comp, [
+            {
+                label: 'SQL',
+                fields: [
+                    {
+                        key: 'sql',
+                        label: 'SQL statements',
+                        kind: 'expression',
+                        rows: 10,
+                        required: true,
+                        placeholder: "COPY (SELECT line FROM input) TO 'out.txt' (FORMAT CSV, HEADER false, QUOTE '')",
+                        description:
+                            'Run as written, one statement after another, with the upstream rows available as `input`: COPY ... TO writes any format DuckDB can, INSERT writes into a database you ATTACH.',
+                    },
+                    loadExtensionsField(),
+                ],
+            },
+        ], 'upstream');
+    }
     if (comp.id === 'snk.huggingface') {
         // Native Hugging Face dataset push. DuckDB's hf:// is read-only, so the
         // engine materializes the upstream to a Parquet and commits it over the
@@ -1836,6 +1958,26 @@ function fileFormatSection(comp: ComponentDef): FormSection[] {
                 { key: 'hasHeader', label: 'Has header row', kind: 'bool', defaultValue: true },
             ],
         }];
+    }
+    if (id === 'snk.tsv') {
+        // The sink's own: the delimiter is the tab whatever a field says
+        // (build_sink_sql sets it), and skipping lines is a reader's business.
+        return [
+            {
+                label: 'Format',
+                fields: [
+                    { key: 'hasHeader', label: 'Write header row', kind: 'bool', defaultValue: true },
+                    ...sinkQuoteFields(),
+                    {
+                        key: 'nullValue',
+                        label: 'Write NULL as',
+                        kind: 'text',
+                        placeholder: 'leave blank for an empty field',
+                        description: 'The text written for a NULL. Blank (the default) writes nothing between the tabs.',
+                    },
+                ],
+            },
+        ];
     }
     if (id.endsWith('.csv') || id.endsWith('.tsv')) {
         return [
@@ -2238,6 +2380,51 @@ function synthPostgresCdc(comp: ComponentDef): ComponentManifest {
     ]);
 }
 
+function synthMysqlCdc(comp: ComponentDef): ComponentManifest {
+    const my = synthDbSource({ ...comp, id: 'src.mysql' });
+    const connection = my.sections.filter(s => s.label === 'Connection');
+    return base(comp, [
+        ...connection,
+        {
+            label: 'Change feed',
+            fields: [
+                { key: 'table', label: 'Table', kind: 'text', required: true, placeholder: 'orders', description: 'The table to read, in the database above. The server needs its binary log on in ROW format with FULL row images, as MySQL 8 has it by default, and the user REPLICATION SLAVE and REPLICATION CLIENT. Each change arrives as one row: _op (insert / update / delete), _file and _pos (where in the log), _ts, then the row, typed as the table declares it. A delete carries the values the row had. The first run starts at the end of the log: load the table once, then read its changes from there.' },
+                { key: 'batchSize', label: 'Changes per run', kind: 'integer', defaultValue: 100000, description: 'Reading stops at the end of the transaction that reaches this, so a transaction is never split across runs. The rest arrive on the next run.' },
+                {
+                    key: 'sslMode',
+                    label: 'TLS',
+                    kind: 'select',
+                    defaultValue: 'preferred',
+                    options: [
+                        { label: 'Preferred: TLS when the server offers it', value: 'preferred' },
+                        { label: 'Required: TLS, certificate not checked', value: 'required' },
+                        { label: 'Verify CA: TLS, certificate from a trusted CA', value: 'verify_ca' },
+                        { label: 'Verify identity: TLS, certificate for this host', value: 'verify_identity' },
+                        { label: 'Disabled', value: 'disabled' },
+                    ],
+                    description: 'As MySQL\'s --ssl-mode. The verify modes trust the built-in roots and DUCKLE_CA_CERT.',
+                },
+                { key: 'serverId', label: 'Replica id', kind: 'integer', description: 'The server_id this read registers with, as a replica does. It must differ from every other replica of this server, or one pushes the other off. Left empty, one is made from the pipeline and node, above a billion.' },
+            ],
+        },
+    ]);
+}
+
+function synthSqlServerCdc(comp: ComponentDef): ComponentManifest {
+    const ms = synthDbSource({ ...comp, id: 'src.sqlserver' });
+    const connection = ms.sections.filter(s => s.label === 'SQL Server connection');
+    return base(comp, [
+        ...connection,
+        {
+            label: 'Change feed',
+            fields: [
+                { key: 'table', label: 'Table', kind: 'text', required: true, placeholder: 'dbo.orders', description: 'The table to read, as schema.table (dbo when no schema is given), with change data capture on for it: EXEC sys.sp_cdc_enable_db, then EXEC sys.sp_cdc_enable_table. Each change arrives as one row: _op (insert / update / delete), _lsn, _seq and _commit_ts (in the time zone of the server), then the row, typed as the table declares it. A delete carries the values the row had.' },
+                { key: 'batchSize', label: 'Changes per run', kind: 'integer', defaultValue: 100000, description: 'Reading stops at the end of the transaction that reaches this, so a transaction is never split across runs. The rest arrive on the next run.' },
+            ],
+        },
+    ]);
+}
+
 /**
  * src.iceberg / snk.iceberg: a table directory, or a table in a REST catalog
  * (Polaris, Lakekeeper, Nessie, Gravitino and the Iceberg REST fixture). The
@@ -2453,15 +2640,44 @@ function synthLakehouseSource(comp: ComponentDef): ComponentManifest {
 function synthLakehouseSink(comp: ComponentDef): ComponentManifest {
     if (comp.id === 'snk.iceberg') return base(comp, icebergSections(true));
     if (comp.id === 'snk.delta') {
-        // Append-only: DuckDB's delta extension appends to a table but cannot
-        // replace one, so there is no overwrite mode to offer.
+        // A local append goes through DuckDB's delta extension. Upsert, update,
+        // delete and any table on object storage go through the duckle-delta
+        // sidecar (delta-rs): the extension can only INSERT, and only locally.
+        // There is no overwrite mode: neither path replaces a table.
         return base(comp, [
             {
                 label: 'Table',
                 fields: [
-                    { key: 'path', label: 'Table directory', kind: 'text', required: true, placeholder: '/data/lake/orders', description: 'The Delta table directory, the one holding _delta_log. Local paths for now: a table on object storage is refused until writing there has been tested.' },
+                    { key: 'path', label: 'Table', kind: 'text', required: true, placeholder: '/data/lake/orders  or  abfss://workspace@onelake.dfs.fabric.microsoft.com/lakehouse.Lakehouse/Tables/orders', description: 'The Delta table: a local directory (the one holding _delta_log), or a URL on OneLake or ADLS (abfss://), Azure Blob (az://), S3 (s3://) or GCS (gs://).' },
                     { key: 'createIfMissing', label: 'Create the table if missing', kind: 'bool', defaultValue: true, description: 'Creates the table from the input columns and their types on the first run. Off, a missing table is an error, so a mistyped path cannot quietly start a new table.' },
                     { key: 'partitionBy', label: 'Partition by columns', kind: 'columns', description: 'For a table this node creates: one directory per value (region=eu/), recorded in the Delta log so readers prune by it. An existing table keeps the partitioning it was made with. At least one column must stay out of the partitioning.' },
+                ],
+            },
+            {
+                label: 'Write',
+                fields: [
+                    {
+                        key: 'mode',
+                        label: 'Write mode',
+                        kind: 'select',
+                        defaultValue: 'append',
+                        options: [
+                            { label: 'Append', value: 'append' },
+                            { label: 'Upsert (update matches, insert the rest)', value: 'upsert' },
+                            { label: 'Update matches only', value: 'update' },
+                            { label: 'Delete matches', value: 'delete' },
+                        ],
+                        description: 'Upsert, update and delete match rows on the key columns and commit as one Delta MERGE. The input must name every table column for append and upsert; update may name only the columns it changes; delete reads only the keys.',
+                    },
+                    { key: 'conflictColumns', label: 'Key columns', kind: 'columns', visibleWhen: { key: 'mode', equals: ['upsert', 'update', 'delete'] }, description: 'The columns that identify a row. Required for upsert, update and delete.' },
+                    { key: 'deleteColumn', label: 'Delete flag column (optional)', kind: 'text', placeholder: '_change_type', visibleWhen: { key: 'mode', equals: 'upsert' }, description: 'A row whose value here equals the delete value deletes its match instead of upserting it, so a change feed can be applied as it comes. The column itself is never written.' },
+                    { key: 'deleteValue', label: 'Delete value', kind: 'text', placeholder: 'delete', visibleWhen: { key: 'mode', equals: 'upsert' }, description: 'Compared as text. Empty means "delete", which also takes "deleted", the tag xf.cdc.diff gives a removed row.' },
+                ],
+            },
+            {
+                label: 'Object storage',
+                fields: [
+                    { key: 'storageOptions', label: 'Storage options', kind: 'key-value', description: 'For a table on object storage, delta-rs storage options: azure_tenant_id and azure_client_id for a OneLake or ADLS service principal, use_azure_cli = true after az login, aws_region for S3. Keep secrets out of the pipeline: the runner\'s own AZURE_*, AWS_* and GOOGLE_* environment variables (AZURE_CLIENT_SECRET, AWS_SECRET_ACCESS_KEY) are read as well. S3 has no atomic rename, so concurrent writers need aws_s3_locking_provider = dynamodb; a single writer can set aws_s3_allow_unsafe_rename = true.' },
                 ],
             },
         ]);
@@ -2597,6 +2813,147 @@ function synthWrongFamilyForm(comp: ComponentDef): ComponentManifest | null {
             },
         ], 'upstream');
     }
+    // src.orc and snk.orc were drawn by the generic file synths while planned:
+    // an Encoding (ORC text is UTF-8 by the format's own rule), a Glob checkbox
+    // (a pattern in the path is what reads many files) and a one-choice Write
+    // mode. OrcSourceSpec and OrcSinkSpec have none of them.
+    if (id === 'src.arrow') {
+        return base(comp, [
+            {
+                label: 'Source file',
+                fields: [
+                    {
+                        key: 'path',
+                        label: 'Path',
+                        kind: 'file-path',
+                        required: true,
+                        filters: [
+                            { name: 'Arrow IPC / Feather', extensions: ['arrow', 'feather', 'arrows', 'ipc'] },
+                            { name: 'All files', extensions: ['*'] },
+                        ],
+                        description: 'An Arrow IPC file (Feather version 2: .arrow, .feather) or stream (.arrows), compressed or not, or a pattern such as exports/*.feather to read every file it matches as one table. Files read together must have the same columns.',
+                    },
+                ],
+            },
+        ]);
+    }
+    if (id === 'src.edi') {
+        return base(comp, [
+            {
+                label: 'Source file',
+                fields: [
+                    {
+                        key: 'path',
+                        label: 'Path',
+                        kind: 'file-path',
+                        required: true,
+                        filters: [
+                            { name: 'EDI', extensions: ['edi', 'x12', 'edifact', 'txt'] },
+                            { name: 'All files', extensions: ['*'] },
+                        ],
+                        description: 'An X12 or EDIFACT file, or a pattern such as inbound/*.edi to read every file it matches. Each segment arrives as a row: the envelope it sits in (interchange, group and message control numbers, sender, receiver, message type), its tag, and its elements as lists of components, so elements[3][1] is BEG03. The delimiters are read from the ISA or UNA of each interchange.',
+                    },
+                ],
+            },
+        ]);
+    }
+    if (id === 'src.orc') {
+        return base(comp, [
+            {
+                label: 'Source file',
+                fields: [
+                    {
+                        key: 'path',
+                        label: 'Path',
+                        kind: 'file-path',
+                        required: true,
+                        filters: [
+                            { name: 'ORC', extensions: ['orc'] },
+                            { name: 'All files', extensions: ['*'] },
+                        ],
+                        description: 'An ORC file, or a pattern such as warehouse/sales/*.orc to read every file it matches as one table. Files read together must have the same columns.',
+                    },
+                ],
+            },
+        ]);
+    }
+    if (id === 'snk.arrow') {
+        return base(comp, [
+            {
+                label: 'Destination file',
+                fields: [
+                    {
+                        key: 'path',
+                        label: 'Output path',
+                        kind: 'save-path',
+                        required: true,
+                        placeholder: 'out/rows.arrow',
+                        filters: [
+                            { name: 'Arrow IPC / Feather', extensions: ['arrow', 'feather', 'arrows'] },
+                            { name: 'All files', extensions: ['*'] },
+                        ],
+                    },
+                    {
+                        key: 'format',
+                        label: 'Format',
+                        kind: 'select',
+                        defaultValue: 'file',
+                        options: [
+                            { label: 'File (Feather version 2)', value: 'file' },
+                            { label: 'Stream', value: 'stream' },
+                        ],
+                        description: 'The file format is what pandas, Polars and R read as Feather. The stream format is read front to back, as a pipe or a socket hands it over.',
+                    },
+                    {
+                        key: 'compression',
+                        label: 'Compression',
+                        kind: 'select',
+                        defaultValue: 'none',
+                        options: [
+                            { label: 'None', value: 'none' },
+                            { label: 'LZ4', value: 'lz4' },
+                            { label: 'ZSTD', value: 'zstd' },
+                        ],
+                        description: 'pyarrow writes Feather with LZ4 by default. Every current Arrow reader opens all three.',
+                    },
+                ],
+            },
+        ], 'upstream');
+    }
+    if (id === 'snk.orc') {
+        return base(comp, [
+            {
+                label: 'Destination file',
+                fields: [
+                    {
+                        key: 'path',
+                        label: 'Output path',
+                        kind: 'save-path',
+                        required: true,
+                        placeholder: 'out/rows.orc',
+                        filters: [
+                            { name: 'ORC', extensions: ['orc'] },
+                            { name: 'All files', extensions: ['*'] },
+                        ],
+                    },
+                    {
+                        key: 'compression',
+                        label: 'Compression',
+                        kind: 'select',
+                        defaultValue: 'snappy',
+                        options: [
+                            { label: 'Snappy', value: 'snappy' },
+                            { label: 'ZSTD', value: 'zstd' },
+                            { label: 'ZLIB', value: 'zlib' },
+                            { label: 'LZ4', value: 'lz4' },
+                            { label: 'None', value: 'none' },
+                        ],
+                        description: 'Snappy is what Spark writes by default. ZSTD and ZLIB make smaller files.',
+                    },
+                ],
+            },
+        ], 'upstream');
+    }
     // --- Messaging, source side -----------------------------------------
     if (id === 'src.rabbit') {
         return base(comp, [
@@ -2652,7 +3009,21 @@ function synthWrongFamilyForm(comp: ComponentDef): ComponentManifest | null {
             {
                 label: 'Read',
                 fields: [
-                    { key: 'shardIndex', label: 'Shard index', kind: 'integer', defaultValue: 0 },
+                    {
+                        key: 'allShards',
+                        label: 'Read every shard',
+                        kind: 'bool',
+                        defaultValue: false,
+                        description: 'Read all the shards the stream has, in turn. Max records covers them together.',
+                    },
+                    {
+                        key: 'shardIndex',
+                        label: 'Shard index',
+                        kind: 'integer',
+                        defaultValue: 0,
+                        visibleWhen: [{ key: 'allShards', equals: 'false' }],
+                        description: 'Which shard to read, counting from 0, when not reading every one.',
+                    },
                     {
                         key: 'iteratorType',
                         label: 'Start at',
@@ -2664,6 +3035,128 @@ function synthWrongFamilyForm(comp: ComponentDef): ComponentManifest | null {
                         ],
                     },
                     { key: 'maxRecords', label: 'Max records', kind: 'integer', defaultValue: 1000 },
+                    {
+                        key: 'endpoint',
+                        label: 'Endpoint',
+                        kind: 'text',
+                        placeholder: 'https://kinesis.us-east-1.amazonaws.com',
+                        description: "Leave empty for the region's own endpoint. Set it for a VPC endpoint or LocalStack.",
+                    },
+                ],
+            },
+        ]);
+    }
+    if (id === 'src.sqs') {
+        return base(comp, [
+            {
+                label: 'SQS queue',
+                fields: [
+                    { key: 'queueUrl', label: 'Queue URL', kind: 'text', required: true, placeholder: 'https://sqs.us-east-1.amazonaws.com/123456789012/orders', description: 'As the SQS console shows it. Calls go to the URL host, so a local SQS such as ElasticMQ or LocalStack works too.' },
+                    { key: 'region', label: 'Region', kind: 'text', placeholder: 'us-east-1', description: 'Read from the queue URL when it is an AWS one. Set it for any other host.' },
+                    { key: 'accessKeyId', label: 'Access key ID', kind: 'text', required: true },
+                    { key: 'secretAccessKey', label: 'Secret access key', kind: 'text', required: true, secret: true, placeholder: '••••••••' },
+                    { key: 'sessionToken', label: 'Session token', kind: 'text', secret: true, description: 'Only for temporary STS credentials.' },
+                ],
+            },
+            {
+                label: 'Receive',
+                fields: [
+                    { key: 'maxMessages', label: 'Max messages', kind: 'integer', defaultValue: 1000, description: 'The most one run takes. It stops sooner when the queue has none to give.' },
+                    { key: 'waitSeconds', label: 'Wait for messages (seconds)', kind: 'integer', defaultValue: 1, description: 'How long each receive waits for a message to arrive, 0 to 20. The run ends after one wait that brings nothing.' },
+                    { key: 'visibilityTimeout', label: 'Hide while the run works (seconds)', kind: 'integer', defaultValue: 600, description: 'Received messages stay hidden from other readers this long, and are deleted once the whole run succeeds. A run that fails deletes nothing, so they come back after this time. Keep it longer than a run takes.' },
+                ],
+            },
+        ]);
+    }
+    if (id === 'src.influxdb') {
+        return base(comp, [
+            {
+                label: 'InfluxDB',
+                fields: [
+                    { key: 'url', label: 'URL', kind: 'text', required: true, placeholder: 'http://localhost:8181', description: 'InfluxDB 3 listens on 8181, InfluxDB 1.x and 2.x on 8086.' },
+                    { key: 'token', label: 'Token', kind: 'text', secret: true, description: 'Its API token. Left empty for a server that asks for none.' },
+                    { key: 'database', label: 'Database', kind: 'text', required: true, placeholder: 'telemetry', description: 'The database, or on InfluxDB 2 the bucket, with a DBRP mapping for InfluxQL.' },
+                ],
+            },
+            {
+                label: 'Query',
+                fields: [
+                    {
+                        key: 'language',
+                        label: 'Language',
+                        kind: 'select',
+                        defaultValue: 'sql',
+                        options: [
+                            { label: 'SQL (InfluxDB 3)', value: 'sql' },
+                            { label: 'InfluxQL (InfluxDB 1.x, 2.x and 3)', value: 'influxql' },
+                        ],
+                        description: 'SQL answers with every column typed as InfluxDB keeps it. InfluxQL answers in JSON, so its numbers arrive as DOUBLE, with a measurement column and one for each tag a GROUP BY names.',
+                    },
+                    { key: 'query', label: 'Query', kind: 'textarea', required: true, placeholder: "SELECT * FROM cpu WHERE time > now() - INTERVAL '1 hour'" },
+                ],
+            },
+        ]);
+    }
+    if (id === 'src.mqtt') {
+        return base(comp, [
+            {
+                label: 'Broker',
+                fields: [
+                    { key: 'url', label: 'Broker URL', kind: 'text', required: true, placeholder: 'mqtt://broker.example.com:1883', description: 'mqtt:// in the clear, on port 1883 unless the URL names one; mqtts:// over TLS, on 8883.' },
+                    { key: 'user', label: 'User name', kind: 'text' },
+                    { key: 'password', label: 'Password', kind: 'text', secret: true },
+                    { key: 'clientId', label: 'Client id', kind: 'text', placeholder: 'plant-7-reader', description: 'Needed to keep a session between runs. Left empty, each run connects as a new client.' },
+                ],
+            },
+            {
+                label: 'Subscribe',
+                fields: [
+                    { key: 'topics', label: 'Topics', kind: 'textarea', required: true, placeholder: 'sensors/+/temperature', description: 'Topic filters, one per line or separated by commas. + stands for one level of a topic, # for every level after it.' },
+                    {
+                        key: 'qos',
+                        label: 'QoS',
+                        kind: 'select',
+                        defaultValue: '1',
+                        options: [
+                            { label: 'At least once (1)', value: '1' },
+                            { label: 'At most once (0)', value: '0' },
+                        ],
+                        description: 'The most a message is delivered at: the lower of this and the QoS it was published with. A QoS 1 message is acknowledged as it is read.',
+                    },
+                    { key: 'persistentSession', label: 'Keep the session between runs', kind: 'bool', defaultValue: false, description: 'The broker holds QoS 1 messages for this client id while no run is connected, and the next run reads them. Each is acknowledged as it is read, so a run that fails after reading does not get it again.' },
+                    { key: 'maxMessages', label: 'Max messages', kind: 'integer', defaultValue: 10000, description: 'The most one run takes.' },
+                    { key: 'waitMs', label: 'Wait for a message (ms)', kind: 'integer', defaultValue: 2000, description: 'The read ends once this long passes with no message.' },
+                ],
+            },
+        ]);
+    }
+    if (id === 'src.servicebus') {
+        return base(comp, [
+            {
+                label: 'Service Bus',
+                fields: [
+                    { key: 'connectionString', label: 'Connection string', kind: 'text', required: true, secret: true, placeholder: 'Endpoint=sb://acme.servicebus.windows.net/;SharedAccessKeyName=...;SharedAccessKey=...', description: 'From Shared access policies in the Azure portal, for the namespace or for this queue or topic.' },
+                    { key: 'entity', label: 'Queue or topic', kind: 'text', placeholder: 'orders', description: 'Taken from the connection string when it ends in EntityPath=...' },
+                    { key: 'subscription', label: 'Subscription', kind: 'text', placeholder: 'audit', description: 'For a topic: the subscription to read.' },
+                    { key: 'endpoint', label: 'Endpoint', kind: 'text', placeholder: 'https://acme.servicebus.windows.net', description: 'Leave empty for the namespace in the connection string. Set it for a proxy in between.' },
+                ],
+            },
+            {
+                label: 'Receive',
+                fields: [
+                    {
+                        key: 'receiveMode',
+                        label: 'Receive mode',
+                        kind: 'select',
+                        defaultValue: 'peekLock',
+                        options: [
+                            { label: 'Peek-lock, complete when the run succeeds', value: 'peekLock' },
+                            { label: 'Receive and delete', value: 'receiveAndDelete' },
+                        ],
+                        description: 'Peek-lock completes each message only once the whole run succeeds, so a failed run leaves them to be delivered again; the run must finish within the lock duration of the queue (one minute unless set, five at most). Receive and delete takes them off as they are read: a failed run loses them.',
+                    },
+                    { key: 'maxMessages', label: 'Max messages', kind: 'integer', defaultValue: 1000, description: 'The most one run takes. It stops sooner when there are none to give.' },
+                    { key: 'waitSeconds', label: 'Wait for a message (seconds)', kind: 'integer', defaultValue: 1, description: 'How long each receive waits for a message, up to 60. The run ends after one that brings nothing.' },
                 ],
             },
         ]);
@@ -2943,6 +3436,191 @@ function synthNewConnector(comp: ComponentDef): ComponentManifest | null {
                 ],
             },
         ], 'upstream');
+    }
+    // Apache Druid (#23). Routed by id so the databases group's generic
+    // synth cannot claim it: Druid is reached over HTTP - SQL to read, the
+    // task API to ingest - not with a connection string.
+    if (comp.id === 'src.trino') {
+        return base(comp, [
+            {
+                label: 'Coordinator',
+                fields: [
+                    { key: 'server', label: 'Server', kind: 'text', required: true, placeholder: 'https://trino.example.com:8443', description: 'The coordinator, as a client connects to it. Starburst Galaxy and Starburst Enterprise are Trino.' },
+                    {
+                        key: 'flavor',
+                        label: 'Server kind',
+                        kind: 'select',
+                        defaultValue: 'trino',
+                        options: [
+                            { label: 'Trino or Starburst', value: 'trino' },
+                            { label: 'Presto', value: 'presto' },
+                        ],
+                        description: 'Presto takes the same protocol under its own header names.',
+                    },
+                    { key: 'user', label: 'User', kind: 'text', required: true },
+                    { key: 'password', label: 'Password', kind: 'text', secret: true, placeholder: '••••••••', description: 'For password sign-in, which Trino accepts over https only.' },
+                    { key: 'accessToken', label: 'Access token', kind: 'text', secret: true, description: 'For OAuth2 or JWT sign-in, sent as a bearer token. Set this or a password, not both.' },
+                    { key: 'catalog', label: 'Catalog', kind: 'text', placeholder: 'hive' },
+                    { key: 'schema', label: 'Schema', kind: 'text', placeholder: 'sales' },
+                ],
+            },
+            {
+                label: 'Query',
+                fields: [
+                    {
+                        key: 'query',
+                        label: 'SQL',
+                        kind: 'textarea',
+                        rows: 6,
+                        required: true,
+                        placeholder: 'SELECT order_id, total FROM orders LIMIT 100',
+                        description: 'Each column is typed from the type Trino reports for it, so an empty result still has its columns. Arrays, maps and rows arrive as JSON.',
+                    },
+                ],
+            },
+        ]);
+    }
+    if (comp.id === 'src.druid' || comp.id === 'snk.druid') {
+        const isSource = comp.id === 'src.druid';
+        const connection: FormSection = {
+            label: 'Druid',
+            fields: [
+                {
+                    key: 'endpoint',
+                    label: 'Endpoint',
+                    kind: 'text',
+                    required: true,
+                    placeholder: 'http://localhost:8888',
+                    description: isSource
+                        ? 'A Router (port 8888) or a Broker (8082).'
+                        : 'The Overlord (8081 in the quickstart, 8090 on its own), or a Router (8888) with its management proxy on, as the quickstart has it.',
+                },
+                {
+                    key: 'username',
+                    label: 'Username',
+                    kind: 'text',
+                    description: 'Only for a cluster with basic security (druid-basic-security). Leave blank otherwise.',
+                },
+                { key: 'password', label: 'Password', kind: 'text', placeholder: '••••••••' },
+            ],
+        };
+        if (isSource) {
+            return base(comp, [
+                connection,
+                {
+                    label: 'Query',
+                    fields: [
+                        {
+                            key: 'query',
+                            label: 'Druid SQL',
+                            kind: 'textarea',
+                            rows: 6,
+                            required: true,
+                            placeholder: 'SELECT __time, channel, SUM(added) AS added\nFROM wikipedia\nGROUP BY 1, 2',
+                            description: 'Each column is typed from the SQL type Druid reports for it, so an empty result still has its columns.',
+                        },
+                        {
+                            key: 'context',
+                            label: 'Query context (JSON)',
+                            kind: 'textarea',
+                            rows: 3,
+                            placeholder: '{"sqlTimeZone": "UTC"}',
+                            description: 'Optional. A JSON object of Druid query context parameters, such as sqlTimeZone or timeout.',
+                        },
+                    ],
+                },
+            ]);
+        }
+        return base(comp, [
+            connection,
+            {
+                label: 'Write',
+                fields: [
+                    { key: 'dataSource', label: 'Datasource', kind: 'text', required: true, placeholder: 'events' },
+                    {
+                        key: 'timestampColumn',
+                        label: 'Time column',
+                        kind: 'column',
+                        description: 'Druid partitions every row by a primary timestamp. A TIMESTAMP or DATE column is sent as epoch milliseconds; a text column must hold ISO 8601. Leave blank for data with no time: every row gets 1970-01-01T00:00:00Z, so Replace refreshes the whole datasource.',
+                    },
+                    {
+                        key: 'writeMode',
+                        label: 'Write mode',
+                        kind: 'select',
+                        defaultValue: 'append',
+                        options: [
+                            { label: 'Append', value: 'append' },
+                            { label: 'Replace the time chunks the rows cover', value: 'replace' },
+                        ],
+                        description: 'Replace sends every row in one task and overwrites each time chunk it touches; chunks it does not touch keep their data.',
+                    },
+                    {
+                        key: 'segmentGranularity',
+                        label: 'Segment granularity',
+                        kind: 'select',
+                        defaultValue: 'day',
+                        options: [
+                            { label: 'Hour', value: 'hour' },
+                            { label: 'Day', value: 'day' },
+                            { label: 'Week', value: 'week' },
+                            { label: 'Month', value: 'month' },
+                            { label: 'Year', value: 'year' },
+                            { label: 'All (one time chunk)', value: 'all' },
+                        ],
+                    },
+                    {
+                        key: 'rowsPerTask',
+                        label: 'Rows per task',
+                        kind: 'integer',
+                        defaultValue: 50000,
+                        description: 'Append only. Each task carries its rows inline in its spec, which Druid keeps in its metadata store, and starts its own worker: fewer, larger tasks load faster, within what the metadata store accepts.',
+                    },
+                ],
+            },
+        ], 'upstream');
+    }
+    // Sub-flows (a Talend joblet, a Hop mapping). Routed by id: the control
+    // group's generic form knows nothing of a called pipeline or a port name.
+    if (comp.id === 'ctl.subflow') {
+        return base(comp, [
+            {
+                label: 'Sub-flow',
+                fields: [
+                    {
+                        key: 'subflowRef',
+                        label: 'Sub-flow',
+                        kind: 'pipeline-ref',
+                        required: true,
+                        description:
+                            'The pipeline this node runs in place, its rows passing through it. Its Sub-flow input and output nodes become this node\'s ports, by name.',
+                    },
+                ],
+            },
+        ]);
+    }
+    if (comp.id === 'ctl.subflow.in' || comp.id === 'ctl.subflow.out') {
+        const isIn = comp.id === 'ctl.subflow.in';
+        const fields: FormSection['fields'] = [
+            {
+                key: 'port',
+                label: 'Port name',
+                kind: 'text',
+                defaultValue: 'main',
+                description: isIn
+                    ? 'The port a calling pipeline wires its rows to.'
+                    : 'The port a calling pipeline takes these rows from.',
+            },
+        ];
+        if (isIn) {
+            fields.push({
+                key: 'samplePath',
+                label: 'Sample file (running on its own)',
+                kind: 'file-path',
+                description:
+                    'Rows to use when this sub-flow runs by itself, to preview and test it: a CSV, Parquet or JSON file. A calling pipeline never reads it.',
+            });
+        }
+        return base(comp, [{ label: isIn ? 'Sub-flow input' : 'Sub-flow output', fields }]);
     }
     if (comp.id === 'xf.tumble') {
         return base(comp, [
@@ -4802,7 +5480,143 @@ function synthStorageSink(comp: ComponentDef): ComponentManifest {
     );
 }
 
+// Where a Kafka-protocol read starts. Shared by src.kafka / src.redpanda and
+// src.eventhubs, which is the same read signed in another way.
+const kafkaStartFields = (): Field[] => [
+    {
+        key: 'offset',
+        // Default earliest: this is a batch ETL connector (capped by
+        // maxRecords), so a fresh run should read the available
+        // backlog, not start at the tip and see ~nothing. This also
+        // matches the engine's absent-offset default, so an untouched
+        // node's displayed default and its actual behavior agree.
+        label: 'Initial offset',
+        kind: 'select',
+        defaultValue: 'earliest',
+        options: [
+            { label: 'Latest', value: 'latest' },
+            { label: 'Earliest', value: 'earliest' },
+        ],
+    },
+    {
+        key: 'trackOffset',
+        label: 'Resume where the last run stopped',
+        kind: 'bool',
+        defaultValue: false,
+        description: 'Remember the offset reached and carry on from it next run, so a scheduled read becomes a continuous one. Without it, Earliest re-reads the whole backlog every run and Latest skips everything that arrived between runs. The position is saved only when the whole run succeeds, so a failure after the read re-delivers those records rather than losing them.',
+    },
+];
+
+// Which partitions a Kafka-protocol read takes: one, or every one there is.
+const kafkaPartitionFields = (of: string): Field[] => [
+    {
+        key: 'allPartitions',
+        label: 'Read every partition',
+        kind: 'bool',
+        defaultValue: false,
+        description: `Read all the partitions the ${of} has, in turn, each record with its partition. Max messages covers them together, and Resume keeps each one's place.`,
+    },
+    {
+        key: 'partitionId',
+        label: 'Partition',
+        kind: 'integer',
+        defaultValue: 0,
+        visibleWhen: [{ key: 'allPartitions', equals: 'false' }],
+        description: 'Which partition to read, when not reading every one.',
+    },
+];
+
 function synthStreamingSource(comp: ComponentDef): ComponentManifest {
+    // src.pulsar reads over Pulsar's WebSocket API, with neither brokers nor
+    // partitions to name. Keys mirror PulsarSourceSpec's parse in plan/mod.rs.
+    if (comp.id === 'src.pulsar') {
+        return base(comp, [
+            {
+                label: 'Pulsar',
+                fields: [
+                    {
+                        key: 'serviceUrl',
+                        label: 'Service URL',
+                        kind: 'text',
+                        required: true,
+                        placeholder: 'http://localhost:8080',
+                        description: "The broker's HTTP address. Pulsar serves its WebSocket API there, so no client library is needed.",
+                    },
+                    {
+                        key: 'topic',
+                        label: 'Topic',
+                        kind: 'text',
+                        required: true,
+                        placeholder: 'persistent://public/default/orders',
+                        description: "A name alone is public/default's. One topic, or one partition of a partitioned topic (orders-partition-0).",
+                    },
+                    { key: 'token', label: 'Token', kind: 'text', secret: true, placeholder: '••••••••', description: 'For a cluster with token authentication.' },
+                ],
+            },
+            {
+                label: 'Read',
+                fields: [
+                    {
+                        key: 'offset',
+                        label: 'Start from',
+                        kind: 'select',
+                        defaultValue: 'earliest',
+                        options: [
+                            { label: 'The oldest message', value: 'earliest' },
+                            { label: 'The newest message', value: 'latest' },
+                        ],
+                    },
+                    {
+                        key: 'trackOffset',
+                        label: 'Resume where the last run stopped',
+                        kind: 'bool',
+                        defaultValue: false,
+                        description: 'Remember the last message read and start after it next run, once the run succeeds. A first run from the newest keeps its place even when it reads nothing.',
+                    },
+                    { key: 'maxRecords', label: 'Max messages', kind: 'integer', defaultValue: 1000 },
+                    { key: 'timeoutMs', label: 'Idle timeout (ms)', kind: 'integer', defaultValue: 5000, description: 'The read stops after this long with no message.' },
+                ],
+            },
+        ]);
+    }
+    // Event Hubs speaks Kafka on its namespace's port 9093 and signs in with the
+    // connection string itself, so the broker and security blocks below are one
+    // secret here. The engine maps it onto the Kafka read (plan/mod.rs). No
+    // message format either: it only decides Avro, against a Confluent Schema
+    // Registry, and JSON and Plain text read the same.
+    if (comp.id === 'src.eventhubs') {
+        return base(comp, [
+            {
+                label: 'Event Hub',
+                fields: [
+                    {
+                        key: 'connectionString',
+                        label: 'Connection string',
+                        kind: 'text',
+                        required: true,
+                        placeholder: 'Endpoint=sb://<namespace>.servicebus.windows.net/;SharedAccessKeyName=...;SharedAccessKey=...',
+                        description: 'From the Azure portal: Shared access policies on the namespace or the event hub, a policy with Listen. Use ${ENV:NAME} rather than pasting the key into the pipeline.',
+                    },
+                    {
+                        key: 'eventHub',
+                        label: 'Event Hub',
+                        kind: 'text',
+                        placeholder: 'orders',
+                        description: 'The event hub to read. Leave it empty when the connection string ends in EntityPath=..., which names it already; a string issued for one hub cannot read another.',
+                    },
+                    ...kafkaPartitionFields('event hub'),
+                    ...kafkaStartFields(),
+                    {
+                        key: 'maxRecords',
+                        label: 'Max messages',
+                        kind: 'integer',
+                        defaultValue: 1000,
+                        description: 'The most messages one run will take. This is a batch connector, not a streaming pump.',
+                    },
+                ],
+            },
+        ]);
+    }
     // src.websocket is a WebSocket client, not a Kafka-family broker consumer,
     // so it needs its own url / subscribe / maxMessages form rather than the
     // brokers + topic + SASL fields below (#192). Keys mirror the engine's
@@ -4864,28 +5678,7 @@ function synthStreamingSource(comp: ComponentDef): ComponentManifest {
                     placeholder: 'broker1:9092,broker2:9092',
                 },
                 { key: 'topic', label: 'Topic', kind: 'text', required: true },
-                {
-                    key: 'offset',
-                    // Default earliest: this is a batch ETL connector (capped by
-                    // maxRecords), so a fresh run should read the available
-                    // backlog, not start at the tip and see ~nothing. This also
-                    // matches the engine's absent-offset default, so an untouched
-                    // node's displayed default and its actual behavior agree.
-                    label: 'Initial offset',
-                    kind: 'select',
-                    defaultValue: 'earliest',
-                    options: [
-                        { label: 'Latest', value: 'latest' },
-                        { label: 'Earliest', value: 'earliest' },
-                    ],
-                },
-                {
-                    key: 'trackOffset',
-                    label: 'Resume where the last run stopped',
-                    kind: 'bool',
-                    defaultValue: false,
-                    description: 'Remember the offset reached and carry on from it next run, so a scheduled read becomes a continuous one. Without it, Earliest re-reads the whole backlog every run and Latest skips everything that arrived between runs. The position is saved only when the whole run succeeds, so a failure after the read re-delivers those records rather than losing them.',
-                },
+                ...kafkaStartFields(),
             ],
         },
         {
@@ -4948,13 +5741,7 @@ function synthStreamingSource(comp: ComponentDef): ComponentManifest {
                 // multi-partition topic came back silently short.
                 ...(comp.id === 'src.kafka' || comp.id === 'src.redpanda'
                     ? ([
-                          {
-                              key: 'partitionId',
-                              label: 'Partition',
-                              kind: 'integer',
-                              defaultValue: 0,
-                              description: 'Which partition to read. This connector consumes one partition per node; point several nodes at a multi-partition topic and union them.',
-                          },
+                          ...kafkaPartitionFields('topic'),
                           {
                               key: 'maxRecords',
                               label: 'Max messages',
@@ -4970,6 +5757,49 @@ function synthStreamingSource(comp: ComponentDef): ComponentManifest {
 }
 
 function synthStreamingSink(comp: ComponentDef): ComponentManifest {
+    // snk.pulsar produces over Pulsar's WebSocket API. Keys mirror
+    // PulsarSinkSpec's parse in plan/mod.rs.
+    if (comp.id === 'snk.pulsar') {
+        return base(
+            comp,
+            [
+            {
+                    label: 'Pulsar',
+                    fields: [
+                        {
+                            key: 'serviceUrl',
+                            label: 'Service URL',
+                            kind: 'text',
+                            required: true,
+                            placeholder: 'http://localhost:8080',
+                            description: "The broker's HTTP address. Pulsar serves its WebSocket API there, so no client library is needed.",
+                        },
+                        {
+                            key: 'topic',
+                            label: 'Topic',
+                            kind: 'text',
+                            required: true,
+                            placeholder: 'persistent://public/default/orders',
+                            description: "A name alone is public/default's. One topic, or one partition of a partitioned topic (orders-partition-0).",
+                        },
+                        { key: 'token', label: 'Token', kind: 'text', secret: true, placeholder: '••••••••', description: 'For a cluster with token authentication.' },
+                    ],
+                },
+                {
+                    label: 'Messages',
+                    fields: [
+                        {
+                            key: 'keyColumn',
+                            label: 'Key column',
+                            kind: 'column',
+                            description: 'Each message keyed by this column. Leave empty for no key. Every message is the row as JSON.',
+                        },
+                    ],
+                },
+            ],
+            'upstream',
+        );
+    }
     // snk.websocket is a WebSocket client sink (#192): connect, send each row
     // as a text frame, close. It has no brokers/topic/acks, so give it its own
     // form. Keys mirror the engine's WebSocketSinkSpec parse in plan/mod.rs.
@@ -4995,6 +5825,226 @@ function synthStreamingSink(comp: ComponentDef): ComponentManifest {
                             description: 'Optional. Send this column value per row. Leave blank to send the whole row as JSON.',
                         },
                         { key: 'headers', label: 'Headers', kind: 'key-value' },
+                    ],
+                },
+            ],
+            'upstream',
+        );
+    }
+    // snk.kinesis puts each row as one record with PutRecords, signed with SigV4
+    // as src.kinesis reads. Keys mirror the engine's KinesisSinkSpec parse in
+    // plan/mod.rs.
+    if (comp.id === 'snk.kinesis') {
+        return base(
+            comp,
+            [
+                {
+                    label: 'Kinesis stream',
+                    fields: [
+                        { key: 'region', label: 'Region', kind: 'text', required: true, placeholder: 'us-east-1' },
+                        { key: 'streamName', label: 'Stream', kind: 'text', required: true },
+                        { key: 'accessKeyId', label: 'Access key ID', kind: 'text', required: true },
+                        { key: 'secretAccessKey', label: 'Secret access key', kind: 'text', required: true, secret: true, placeholder: '••••••••' },
+                        { key: 'sessionToken', label: 'Session token', kind: 'text', secret: true, description: 'Only for temporary STS credentials.' },
+                    ],
+                },
+                {
+                    label: 'Records',
+                    fields: [
+                        {
+                            key: 'partitionKeyColumn',
+                            label: 'Partition key column',
+                            kind: 'column',
+                            description: "The column whose value is each record's partition key, which picks its shard. Left empty, records spread over the shards by their position. A row with no value in it fails the run before anything is sent. Record order is not kept.",
+                        },
+                        {
+                            key: 'batchSize',
+                            label: 'Records per call',
+                            kind: 'integer',
+                            defaultValue: 500,
+                            description: 'At most 500, which is what one PutRecords call takes. A call is also kept under 5 MiB, and a row over 1 MiB as a record fails the run before anything is sent.',
+                        },
+                        {
+                            key: 'endpoint',
+                            label: 'Endpoint',
+                            kind: 'text',
+                            placeholder: 'https://kinesis.us-east-1.amazonaws.com',
+                            description: "Leave empty for the region's own endpoint. Set it for a VPC endpoint or LocalStack.",
+                        },
+                    ],
+                },
+            ],
+            'upstream',
+        );
+    }
+    if (comp.id === 'snk.sqs') {
+        return base(
+            comp,
+            [
+                {
+                    label: 'SQS queue',
+                    fields: [
+                        { key: 'queueUrl', label: 'Queue URL', kind: 'text', required: true, placeholder: 'https://sqs.us-east-1.amazonaws.com/123456789012/orders', description: 'As the SQS console shows it. Calls go to the URL host, so a local SQS such as ElasticMQ or LocalStack works too.' },
+                        { key: 'region', label: 'Region', kind: 'text', placeholder: 'us-east-1', description: 'Read from the queue URL when it is an AWS one. Set it for any other host.' },
+                        { key: 'accessKeyId', label: 'Access key ID', kind: 'text', required: true },
+                        { key: 'secretAccessKey', label: 'Secret access key', kind: 'text', required: true, secret: true, placeholder: '••••••••' },
+                        { key: 'sessionToken', label: 'Session token', kind: 'text', secret: true, description: 'Only for temporary STS credentials.' },
+                    ],
+                },
+                {
+                    label: 'Messages',
+                    fields: [
+                        { key: 'bodyColumn', label: 'Body column', kind: 'column', description: 'The column sent as each message body. Left empty, the whole row is sent as JSON.' },
+                        { key: 'groupIdColumn', label: 'Message group column', kind: 'column', description: 'For a FIFO queue, whose URL ends in .fifo, and needed there: messages of one group are delivered in order.' },
+                        { key: 'deduplicationIdColumn', label: 'Deduplication id column', kind: 'column', description: 'For a FIFO queue without content-based deduplication: a message whose id was sent in the last five minutes is dropped.' },
+                    ],
+                },
+            ],
+            'upstream',
+        );
+    }
+    if (comp.id === 'snk.influxdb') {
+        return base(
+            comp,
+            [
+                {
+                    label: 'InfluxDB',
+                    fields: [
+                        { key: 'url', label: 'URL', kind: 'text', required: true, placeholder: 'http://localhost:8181', description: 'InfluxDB 3 listens on 8181, InfluxDB 1.x and 2.x on 8086.' },
+                        { key: 'token', label: 'Token', kind: 'text', secret: true, description: 'Its API token. Left empty for a server that asks for none.' },
+                        { key: 'database', label: 'Database', kind: 'text', required: true, placeholder: 'telemetry', description: 'The database, or on InfluxDB 2 the bucket. InfluxDB 3 makes it on first write.' },
+                        { key: 'org', label: 'Organization', kind: 'text', description: 'InfluxDB 2 only, when the token does not imply it.' },
+                    ],
+                },
+                {
+                    label: 'Lines',
+                    fields: [
+                        { key: 'measurement', label: 'Measurement', kind: 'text', placeholder: 'cpu', description: 'Every row goes to this measurement. Or name a Measurement column instead.' },
+                        { key: 'measurementColumn', label: 'Measurement column', kind: 'column', description: 'Each row goes to the measurement in this column.' },
+                        { key: 'tags', label: 'Tag columns', kind: 'columns', description: 'Indexed, as text. An empty value leaves the tag out of that line.' },
+                        { key: 'fields', label: 'Field columns', kind: 'columns', description: 'Left empty, every column that is not a tag, the measurement or the time. Integers go as integers, unsigned ones as unsigned, decimals and floats as floats, booleans as booleans, anything else as text.' },
+                        { key: 'timeColumn', label: 'Time column', kind: 'column', description: 'A timestamp, a date, or a whole number already in the precision below. Left empty, the server stamps each line as it arrives.' },
+                        {
+                            key: 'precision',
+                            label: 'Precision',
+                            kind: 'select',
+                            defaultValue: 'ns',
+                            options: [
+                                { label: 'Nanoseconds', value: 'ns' },
+                                { label: 'Microseconds', value: 'us' },
+                                { label: 'Milliseconds', value: 'ms' },
+                                { label: 'Seconds', value: 's' },
+                            ],
+                        },
+                    ],
+                },
+            ],
+            'upstream',
+        );
+    }
+    if (comp.id === 'snk.mqtt') {
+        return base(
+            comp,
+            [
+                {
+                    label: 'Broker',
+                    fields: [
+                        { key: 'url', label: 'Broker URL', kind: 'text', required: true, placeholder: 'mqtt://broker.example.com:1883', description: 'mqtt:// in the clear, on port 1883 unless the URL names one; mqtts:// over TLS, on 8883.' },
+                        { key: 'user', label: 'User name', kind: 'text' },
+                        { key: 'password', label: 'Password', kind: 'text', secret: true },
+                        { key: 'clientId', label: 'Client id', kind: 'text', description: 'Left empty, each run connects as a new client.' },
+                    ],
+                },
+                {
+                    label: 'Messages',
+                    fields: [
+                        { key: 'topic', label: 'Topic', kind: 'text', placeholder: 'plant/line-1/readings', description: 'Every row is sent to this topic. Or name a Topic column instead.' },
+                        { key: 'topicColumn', label: 'Topic column', kind: 'column', description: 'Each row is sent to the topic in this column.' },
+                        { key: 'payloadColumn', label: 'Payload column', kind: 'column', description: 'Sent as each message. Left empty, the whole row is sent as JSON.' },
+                        {
+                            key: 'qos',
+                            label: 'QoS',
+                            kind: 'select',
+                            defaultValue: '1',
+                            options: [
+                                { label: 'At least once (1)', value: '1' },
+                                { label: 'At most once (0)', value: '0' },
+                            ],
+                            description: 'At least once waits for the broker to acknowledge every message, and fails the run if one is not.',
+                        },
+                        { key: 'retain', label: 'Retain', kind: 'bool', defaultValue: false, description: 'The broker keeps the last message on each topic and hands it to the next subscriber. An empty payload clears it.' },
+                    ],
+                },
+            ],
+            'upstream',
+        );
+    }
+    if (comp.id === 'snk.servicebus') {
+        return base(
+            comp,
+            [
+                {
+                    label: 'Service Bus',
+                    fields: [
+                        { key: 'connectionString', label: 'Connection string', kind: 'text', required: true, secret: true, placeholder: 'Endpoint=sb://acme.servicebus.windows.net/;SharedAccessKeyName=...;SharedAccessKey=...', description: 'From Shared access policies in the Azure portal, for the namespace or for this queue or topic.' },
+                        { key: 'entity', label: 'Queue or topic', kind: 'text', placeholder: 'orders', description: 'Taken from the connection string when it ends in EntityPath=...' },
+                        { key: 'endpoint', label: 'Endpoint', kind: 'text', placeholder: 'https://acme.servicebus.windows.net', description: 'Leave empty for the namespace in the connection string. Set it for a proxy in between.' },
+                    ],
+                },
+                {
+                    label: 'Messages',
+                    fields: [
+                        { key: 'bodyColumn', label: 'Body column', kind: 'column', description: 'The column sent as each message body. Left empty, the whole row is sent as JSON.' },
+                        { key: 'messageIdColumn', label: 'Message id column', kind: 'column', description: 'For a queue with duplicate detection: a message whose id was sent within its window is dropped.' },
+                        { key: 'sessionIdColumn', label: 'Session id column', kind: 'column', description: 'For a queue or subscription with sessions, which needs one: the messages of a session are delivered in order.' },
+                    ],
+                },
+            ],
+            'upstream',
+        );
+    }
+    // snk.wsserver is a WebSocket SERVER (#292): consumers connect to it, and the
+    // follow loop keeps it listening between passes. Keys mirror the engine's
+    // WsServerSinkSpec parse in plan/mod.rs.
+    if (comp.id === 'snk.wsserver') {
+        return base(
+            comp,
+            [
+                {
+                    label: 'Listener',
+                    fields: [
+                        {
+                            key: 'host',
+                            label: 'Host',
+                            kind: 'text',
+                            defaultValue: '127.0.0.1',
+                            placeholder: '127.0.0.1',
+                            description: 'Address to listen on. 0.0.0.0 accepts consumers from other machines.',
+                        },
+                        {
+                            key: 'port',
+                            label: 'Port',
+                            kind: 'number',
+                            required: true,
+                            placeholder: '8765',
+                            description: 'Consumers connect to ws://host:port/path.',
+                        },
+                        {
+                            key: 'path',
+                            label: 'Path',
+                            kind: 'text',
+                            defaultValue: '/',
+                            placeholder: '/rows',
+                            description: 'The one path consumers connect on; any other is turned away.',
+                        },
+                        {
+                            key: 'queueSize',
+                            label: 'Queue per consumer',
+                            kind: 'number',
+                            defaultValue: 1000,
+                            description:
+                                'The most rows held for one consumer. One that cannot keep up loses its oldest rows, counted in the pass report, instead of holding up the pipeline.',
+                        },
                     ],
                 },
             ],
@@ -5393,6 +6443,13 @@ function synthApiSource(comp: ComponentDef): ComponentManifest {
                     description: 'Optional. JSON pointer to a total-row count in the response (e.g. /total_count for Redmine). When set, offset paging stops once offset + page size reaches the total, instead of relying on a short page.',
                 },
                 {
+                    key: 'hasMorePath',
+                    label: 'More-pages flag JSON pointer (offset and page styles)',
+                    kind: 'text',
+                    placeholder: '/data/pagination/hasMore',
+                    description: 'Optional. JSON pointer to a true/false in each response saying whether another page exists. When set, paging goes on while it is true and stops when it is false, instead of stopping on an empty page (page style) or a short one (offset style, where the next offset then counts the rows returned). The node fails if it is missing or not true/false.',
+                },
+                {
                     key: 'pageParam',
                     label: 'Page query parameter (page style)',
                     kind: 'text',
@@ -5740,12 +6797,42 @@ function synthNoSqlSource(comp: ComponentDef): ComponentManifest {
             },
         ]);
     }
+    if (comp.id === 'src.mongodb.cdc') {
+        return base(comp, [
+            {
+                label: 'MongoDB connection',
+                fields: [
+                    { key: 'uri', label: 'Connection URI', kind: 'text', required: true, placeholder: 'mongodb://user:pass@host:27017/?replicaSet=rs0', secret: true, description: 'A replica set or a sharded cluster: a standalone server has no change streams.' },
+                    { key: 'database', label: 'Database', kind: 'text', required: true },
+                    { key: 'collection', label: 'Collection', kind: 'text', required: true },
+                ],
+            },
+            {
+                label: 'Change feed',
+                fields: [
+                    {
+                        key: 'fullDocument',
+                        label: 'For an update',
+                        kind: 'select',
+                        defaultValue: 'updateLookup',
+                        options: [
+                            { label: 'Look up the whole document', value: 'updateLookup' },
+                            { label: 'Only what changed', value: 'none' },
+                        ],
+                        description: 'Each change arrives as one row: _op, _token, _ts, _id, then document, updated and removed as JSON. The whole document is the one in the collection when the change is read.',
+                    },
+                    { key: 'maxEvents', label: 'Changes per run', kind: 'integer', defaultValue: 100000, description: 'The rest arrive on the next run.' },
+                    { key: 'waitMs', label: 'Wait for changes (ms)', kind: 'integer', defaultValue: 1000, description: 'How long a read waits for a change before the run calls it done, up to 60000.' },
+                ],
+            },
+        ]);
+    }
     if (comp.id === 'src.mongodb') {
         return base(comp, [
             {
                 label: 'MongoDB connection',
                 fields: [
-                    { key: 'uri', label: 'Connection URI', kind: 'text', required: true, placeholder: 'mongodb://user:pass@host:27017' },
+                    { key: 'uri', label: 'Connection URI', kind: 'text', required: true, placeholder: 'mongodb://user:pass@host:27017', secret: true },
                     { key: 'database', label: 'Database', kind: 'text', required: true },
                     { key: 'collection', label: 'Collection', kind: 'text', required: true },
                 ],
@@ -5893,7 +6980,7 @@ function synthNoSqlSink(comp: ComponentDef): ComponentManifest {
             {
                 label: 'MongoDB connection',
                 fields: [
-                    { key: 'uri', label: 'Connection URI', kind: 'text', required: true, placeholder: 'mongodb://user:pass@host:27017' },
+                    { key: 'uri', label: 'Connection URI', kind: 'text', required: true, placeholder: 'mongodb://user:pass@host:27017', secret: true },
                     { key: 'database', label: 'Database', kind: 'text', required: true },
                     { key: 'collection', label: 'Collection', kind: 'text', required: true },
                 ],
@@ -5930,7 +7017,7 @@ function synthNoSqlSink(comp: ComponentDef): ComponentManifest {
                         label: 'Delete flag value',
                         kind: 'text',
                         defaultValue: 'delete',
-                        description: 'The value that marks a document for deletion (default "delete").',
+                        description: 'The value that marks a document for deletion. The default, "delete", also takes "deleted", the tag xf.cdc.diff gives a removed row; a value set here matches only itself.',
                     },
                     {
                         key: 'batchSize',
@@ -6008,6 +7095,27 @@ function synthNoSqlSink(comp: ComponentDef): ComponentManifest {
 
 function synthMiscSource(comp: ComponentDef): ComponentManifest {
     const id = comp.id;
+    if (id === 'src.sql') {
+        // build_custom_sql with no input: the rows are what the query returns.
+        return base(comp, [
+            {
+                label: 'Query',
+                fields: [
+                    {
+                        key: 'sql',
+                        label: 'SQL query',
+                        kind: 'expression',
+                        rows: 10,
+                        required: true,
+                        placeholder: "SELECT * FROM read_csv('data/*.csv')",
+                        description:
+                            'The rows this query returns: read_csv, read_json, read_xlsx, read_text, or a reader from an extension loaded below. A query, not statements; to run statements as written, use Inline SQL in Pure SQL mode.',
+                    },
+                    loadExtensionsField(),
+                ],
+            },
+        ]);
+    }
     if (id === 'src.ftp') {
         return base(comp, [
             {
@@ -6065,7 +7173,50 @@ function synthMiscSource(comp: ComponentDef): ComponentManifest {
                     { key: 'host', label: 'IMAP host', kind: 'text', required: true, placeholder: 'imap.fastmail.com' },
                     { key: 'port', label: 'Port', kind: 'integer', defaultValue: 993, description: 'Defaults to 993 (IMAPS).' },
                     { key: 'user', label: 'Username', kind: 'text', required: true },
-                    { key: 'password', label: 'Password', kind: 'text', required: true, placeholder: '••••••••' },
+                    {
+                        key: 'authType',
+                        label: 'Sign in with',
+                        kind: 'select',
+                        defaultValue: 'password',
+                        options: [
+                            { label: 'Password', value: 'password' },
+                            { label: 'OAuth2 (Gmail, Microsoft 365)', value: 'oauth2' },
+                        ],
+                    },
+                    { key: 'password', label: 'Password', kind: 'text', required: true, placeholder: '••••••••', visibleWhen: [{ key: 'authType', equals: 'password' }] },
+                    {
+                        key: 'oauthProvider',
+                        label: 'Provider',
+                        kind: 'select',
+                        defaultValue: 'google',
+                        options: [
+                            { label: 'Google', value: 'google' },
+                            { label: 'Microsoft 365', value: 'microsoft' },
+                            { label: 'Other', value: 'other' },
+                        ],
+                        visibleWhen: [{ key: 'authType', equals: 'oauth2' }],
+                    },
+                    {
+                        key: 'tenantId',
+                        label: 'Tenant',
+                        kind: 'text',
+                        placeholder: 'contoso.onmicrosoft.com',
+                        description: 'Needed when an app signs in (no refresh token). Leave empty for a person.',
+                        visibleWhen: [{ key: 'authType', equals: 'oauth2' }, { key: 'oauthProvider', equals: 'microsoft' }],
+                    },
+                    { key: 'clientId', label: 'Client id', kind: 'text', required: true, visibleWhen: [{ key: 'authType', equals: 'oauth2' }] },
+                    { key: 'clientSecret', label: 'Client secret', kind: 'text', secret: true, placeholder: '••••••••', visibleWhen: [{ key: 'authType', equals: 'oauth2' }] },
+                    {
+                        key: 'refreshToken',
+                        label: 'Refresh token',
+                        kind: 'text',
+                        secret: true,
+                        placeholder: '••••••••',
+                        description: "Signs in as the person who granted it, and is traded for an access token each run. Without one, an app signs in to Microsoft 365 by its client secret.",
+                        visibleWhen: [{ key: 'authType', equals: 'oauth2' }],
+                    },
+                    { key: 'tokenUrl', label: 'Token endpoint', kind: 'text', description: "Leave empty for the provider's own. Required for Other.", visibleWhen: [{ key: 'authType', equals: 'oauth2' }] },
+                    { key: 'scope', label: 'Scope', kind: 'text', description: "Leave empty for the provider's IMAP scope.", visibleWhen: [{ key: 'authType', equals: 'oauth2' }] },
                     { key: 'mailbox', label: 'Mailbox', kind: 'text', defaultValue: 'INBOX' },
                     {
                         key: 'maxMessages',
@@ -6074,6 +7225,39 @@ function synthMiscSource(comp: ComponentDef): ComponentManifest {
                         defaultValue: 50,
                         description: 'How many messages to read from the mailbox in one run.',
                     },
+                ],
+            },
+        ]);
+    }
+    if (id === 'src.ldap') {
+        return base(comp, [
+            {
+                label: 'Directory',
+                fields: [
+                    { key: 'url', label: 'Directory URL', kind: 'text', required: true, placeholder: 'ldaps://dc1.corp.example.com', description: 'ldap:// on port 389 unless the URL names one; ldaps:// over TLS, on 636.' },
+                    { key: 'startTls', label: 'StartTLS', kind: 'bool', defaultValue: false, description: 'For ldap://: turn the connection to TLS before signing in.' },
+                    { key: 'bindDn', label: 'Bind DN', kind: 'text', placeholder: 'cn=reader,dc=example,dc=org', description: 'Who to sign in as. Active Directory also takes reader@corp.example.com. Left empty with no password, the search runs anonymously.' },
+                    { key: 'password', label: 'Password', kind: 'text', secret: true },
+                ],
+            },
+            {
+                label: 'Search',
+                fields: [
+                    { key: 'baseDn', label: 'Base DN', kind: 'text', required: true, placeholder: 'dc=example,dc=org', description: 'Where the search starts.' },
+                    {
+                        key: 'scope',
+                        label: 'Scope',
+                        kind: 'select',
+                        defaultValue: 'sub',
+                        options: [
+                            { label: 'The base and everything below it', value: 'sub' },
+                            { label: 'The entries one level below the base', value: 'one' },
+                            { label: 'The base entry alone', value: 'base' },
+                        ],
+                    },
+                    { key: 'filter', label: 'Filter', kind: 'text', defaultValue: '(objectClass=*)', placeholder: '(&(objectClass=user)(mail=*))' },
+                    { key: 'attributes', label: 'Attributes', kind: 'textarea', placeholder: 'cn, mail, memberOf', description: 'One per line or separated by commas. Each becomes a column holding a list of its values. Left empty, every attribute is read into one JSON column. Values that are not text come as base64; objectGUID and objectSid come as Windows shows them.' },
+                    { key: 'pageSize', label: 'Page size', kind: 'integer', defaultValue: 500, description: 'Entries the directory sends at a time. Active Directory sends at most 1000.' },
                 ],
             },
         ]);
@@ -8466,13 +9650,7 @@ function synthCustomCode(comp: ComponentDef): ComponentManifest {
                         defaultValue: false,
                         description: 'Load the DuckDB spatial extension so ST_* functions (ST_Point, ST_AsText, ...) work over any source, including CSV lat/lon. Auto-loads when the SQL references an ST_ function; enable this to force it.',
                     },
-                    {
-                        key: 'loadExtensions',
-                        label: 'Load extensions',
-                        kind: 'text',
-                        placeholder: 'h3, a5',
-                        description: 'Comma-separated DuckDB extensions to INSTALL + LOAD before the query runs (e.g. h3, a5), so SQL Template can use the wider DuckDB ecosystem. Names are sanitized to letters / digits / underscore.',
-                    },
+                    loadExtensionsField(),
                 ],
             },
         ], 'declared');
@@ -8770,6 +9948,49 @@ const distanceMetricField = (): Field => ({
 });
 
 function synthVectorSink(comp: ComponentDef): ComponentManifest {
+    // snk.chroma: keys mirror ChromaSinkSpec's parse in plan/mod.rs.
+    if (comp.id === 'snk.chroma') {
+        return base(comp, [
+        {
+            label: 'Chroma',
+            fields: [
+                {
+                    key: 'endpoint',
+                    label: 'Endpoint',
+                    kind: 'text',
+                    placeholder: 'http://localhost:8000',
+                    description: 'The Chroma server, or https://api.trychroma.com for Chroma Cloud. Leave empty for a local server.',
+                },
+                { key: 'collection', label: 'Collection', kind: 'text', required: true },
+                { key: 'tenant', label: 'Tenant', kind: 'text', placeholder: 'default_tenant' },
+                { key: 'database', label: 'Database', kind: 'text', placeholder: 'default_database' },
+                {
+                    key: 'apiKey',
+                    label: 'API key',
+                    kind: 'text',
+                    secret: true,
+                    placeholder: '••••••••',
+                    description: 'For Chroma Cloud. A server of your own takes none.',
+                },
+            ],
+        },
+            {
+                label: 'Records',
+                fields: [
+                    { key: 'idColumn', label: 'Id column', kind: 'column', defaultValue: 'id', description: 'Each record\'s id. A record with an id already there is replaced.' },
+                    {
+                        key: 'vectorColumn',
+                        label: 'Embedding column',
+                        kind: 'column',
+                        defaultValue: 'vector',
+                        description: 'A list of numbers. Chroma takes no record without its embedding.',
+                    },
+                    { key: 'documentColumn', label: 'Document column', kind: 'column', description: 'The text each record keeps, if any. Every other column becomes metadata.' },
+                    { key: 'batchSize', label: 'Batch size', kind: 'integer', defaultValue: 100, description: 'Records a call. Held to what the server takes.' },
+                ],
+            },
+        ], 'upstream');
+    }
     if (comp.id === 'snk.pinecone') {
         return base(comp, [
             {
@@ -9005,6 +10226,91 @@ function synthVectorSink(comp: ComponentDef): ComponentManifest {
 }
 
 function synthVectorSource(comp: ComponentDef): ComponentManifest {
+    // src.pinecone: keys mirror PineconeSourceSpec's parse in plan/mod.rs.
+    if (comp.id === 'src.pinecone') {
+        return base(comp, [
+            {
+                label: 'Pinecone',
+                fields: [
+                    {
+                        key: 'indexHost',
+                        label: 'Index host',
+                        kind: 'text',
+                        required: true,
+                        placeholder: 'idx-abc123.svc.us-east1-gcp.pinecone.io',
+                        description: 'The address the console shows for the index. A full http:// address reads a local one.',
+                    },
+                    { key: 'apiKey', label: 'API key', kind: 'text', required: true, secret: true, placeholder: '••••••••' },
+                    { key: 'namespace', label: 'Namespace', kind: 'text', description: 'Leave empty for the default namespace.' },
+                ],
+            },
+            {
+                label: 'Read',
+                fields: [
+                    { key: 'prefix', label: 'Id prefix', kind: 'text', placeholder: 'doc#', description: 'Only the records whose ids start with this.' },
+                    { key: 'withVector', label: 'Include vectors', kind: 'bool', defaultValue: false, description: 'Adds each record\'s values as a vector column.' },
+                    { key: 'pageSize', label: 'Page size', kind: 'integer', defaultValue: 100, description: 'Ids listed a page; Pinecone lists at most 100.' },
+                    {
+                        key: 'maxPages',
+                        label: 'Max pages',
+                        kind: 'integer',
+                        defaultValue: 100,
+                        description: 'A namespace with more records than this many pages hold fails the run rather than reading part of it.',
+                    },
+                ],
+            },
+        ]);
+    }
+    // src.chroma: keys mirror ChromaSourceSpec's parse in plan/mod.rs.
+    if (comp.id === 'src.chroma') {
+        return base(comp, [
+        {
+            label: 'Chroma',
+            fields: [
+                {
+                    key: 'endpoint',
+                    label: 'Endpoint',
+                    kind: 'text',
+                    placeholder: 'http://localhost:8000',
+                    description: 'The Chroma server, or https://api.trychroma.com for Chroma Cloud. Leave empty for a local server.',
+                },
+                { key: 'collection', label: 'Collection', kind: 'text', required: true },
+                { key: 'tenant', label: 'Tenant', kind: 'text', placeholder: 'default_tenant' },
+                { key: 'database', label: 'Database', kind: 'text', placeholder: 'default_database' },
+                {
+                    key: 'apiKey',
+                    label: 'API key',
+                    kind: 'text',
+                    secret: true,
+                    placeholder: '••••••••',
+                    description: 'For Chroma Cloud. A server of your own takes none.',
+                },
+            ],
+        },
+            {
+                label: 'Read',
+                fields: [
+                    {
+                        key: 'filter',
+                        label: 'Metadata filter (JSON)',
+                        kind: 'textarea',
+                        rows: 3,
+                        placeholder: '{"category": "docs"}',
+                        description: "Chroma's own where filter on the metadata. Leave empty for every record.",
+                    },
+                    { key: 'withVector', label: 'Include embeddings', kind: 'bool', defaultValue: false, description: 'Adds each record\'s embedding as a vector column.' },
+                    { key: 'pageSize', label: 'Page size', kind: 'integer', defaultValue: 100 },
+                    {
+                        key: 'maxPages',
+                        label: 'Max pages',
+                        kind: 'integer',
+                        defaultValue: 100,
+                        description: 'A collection with more records than this many pages hold fails the run rather than reading part of it.',
+                    },
+                ],
+            },
+        ]);
+    }
     if (comp.id === 'src.pgvector') {
         // pgvector tables live inside a regular Postgres server, so the
         // same connection + table form as src.postgres applies. Vector
@@ -9420,13 +10726,14 @@ function synthAiTransform(comp: ComponentDef): ComponentManifest {
                         options: [
                             { label: 'Chat model (OpenAI-compatible)', value: 'openai' },
                             { label: 'Jev evaluation model (Vercel AI Gateway)', value: 'jev' },
+                            { label: 'Kev decision model (your own server)', value: 'kev' },
                         ],
-                        description: 'A chat model is asked for the label and its prose is matched back to your list, so an off-list reply becomes UNKNOWN. Jev is asked a typed choice question whose options ARE your labels, so it cannot answer off-list, and it also writes <output column>_confidence with the probability it gave the label it picked.',
+                        description: 'A chat model is asked for the label and its prose is matched back to your list, so an off-list reply becomes UNKNOWN. Jev and Kev are asked a typed choice question whose options ARE your labels, so they cannot answer off-list, and they also write <output column>_confidence with the probability given to the label picked. Kev (github.com/jaredpalmer/kev) is a Jev-like model you run yourself: a blank Base URL means its server on http://127.0.0.1:8008.',
                     },
                     { key: 'inputColumn', label: 'Text column', kind: 'column', required: true },
                     { key: 'categories', label: 'Labels', kind: 'text', required: true, placeholder: 'positive, neutral, negative', description: 'Comma-separated candidate labels.' },
-                    { key: 'model', label: 'Model', kind: 'text', defaultValue: 'gpt-4o-mini', description: 'Left empty, a chat provider uses gpt-4o-mini and Jev uses typesafe-ai/jev.' },
-                    { key: 'apiKey', label: 'API key', kind: 'text', placeholder: '••••••••' , description: 'For Jev this is a Vercel AI Gateway API key, sent as a bearer token.' },
+                    { key: 'model', label: 'Model', kind: 'text', defaultValue: 'gpt-4o-mini', description: 'Left empty, a chat provider uses gpt-4o-mini, Jev uses typesafe-ai/jev and Kev uses kev-latest.' },
+                    { key: 'apiKey', label: 'API key', kind: 'text', placeholder: '••••••••' , description: 'For Jev this is a Vercel AI Gateway API key, sent as a bearer token. Kev needs one only when its server was started with KEV_API_KEY.' },
                     { key: 'outputColumn', label: 'Output column', kind: 'text', defaultValue: 'category' },
                     ...aiCustomEndpointFields(),
                     ...aiThroughputFields(),
@@ -10074,6 +11381,8 @@ function dispatchManifest(componentId: string): ComponentManifest | undefined {
     // Sits in the databases group, whose generic synth would give it a query
     // form; routed by id ahead of the group checks.
     if (comp.id === 'src.postgres.cdc') return synthPostgresCdc(comp);
+    if (comp.id === 'src.sqlserver.cdc') return synthSqlServerCdc(comp);
+    if (comp.id === 'src.mysql.cdc') return synthMysqlCdc(comp);
     if (comp.id === 'src.generate') return synthGenerator(comp);
     if (comp.id === 'qa.assert') return synthAssert(comp);
     if (comp.id === 'src.model') return synthModelSource(comp);
@@ -10138,6 +11447,148 @@ function dispatchManifest(componentId: string): ComponentManifest | undefined {
             },
         ]);
     }
+    // src.excel-online sits in a saas.* group, which draws the REST form, and
+    // reads none of it. Keys mirror ExcelOnlineSourceSpec's parse in plan/mod.rs.
+    // The Format section is src.excel's: the downloaded workbook is read as one.
+    if (comp.id === 'src.excel-online') {
+        return base(comp, [
+            {
+                label: 'Workbook',
+                fields: [
+                    {
+                        key: 'workbook',
+                        label: 'Workbook link',
+                        kind: 'text',
+                        required: true,
+                        placeholder: 'https://contoso.sharepoint.com/:x:/s/Finance/...',
+                        description: 'The link Share > Copy link gives in Excel, for a workbook in OneDrive or SharePoint Online.',
+                    },
+                ],
+            },
+            {
+                label: 'App registration',
+                fields: [
+                    {
+                        key: 'tenantId',
+                        label: 'Tenant',
+                        kind: 'text',
+                        required: true,
+                        placeholder: 'contoso.onmicrosoft.com',
+                        description: 'The directory (tenant) id, or one of its domains.',
+                    },
+                    { key: 'clientId', label: 'Application (client) id', kind: 'text', required: true },
+                    {
+                        key: 'clientSecret',
+                        label: 'Client secret',
+                        kind: 'text',
+                        required: true,
+                        secret: true,
+                        placeholder: '••••••••',
+                        description: "The secret's value, not its id. The app needs the Files.Read.All application permission for Microsoft Graph, with an admin's consent.",
+                    },
+                ],
+            },
+            ...fileFormatSection({ ...comp, id: 'src.excel' }),
+            {
+                label: 'Advanced',
+                fields: [
+                    {
+                        key: 'loginEndpoint',
+                        label: 'Sign-in endpoint',
+                        kind: 'text',
+                        placeholder: 'https://login.microsoftonline.com',
+                        description: "Leave empty for Microsoft's public cloud. For a national cloud, set both endpoints.",
+                    },
+                    {
+                        key: 'graphEndpoint',
+                        label: 'Graph endpoint',
+                        kind: 'text',
+                        placeholder: 'https://graph.microsoft.com',
+                        description: "Leave empty for Microsoft's public cloud. For a national cloud, set both endpoints.",
+                    },
+                ],
+            },
+        ]);
+    }
+    // src.grpc: keys mirror GrpcSourceSpec's parse in plan/mod.rs.
+    if (comp.id === 'src.grpc') {
+        return base(comp, [
+            {
+                label: 'gRPC',
+                fields: [
+                    { key: 'endpoint', label: 'Endpoint', kind: 'text', required: true, placeholder: 'http://localhost:50051', description: 'http:// or https://, then host and port. The server must offer reflection.' },
+                    { key: 'method', label: 'Method', kind: 'text', required: true, placeholder: 'grpc.health.v1.Health/Check', description: 'The service\'s full name, then a slash or a dot, then the method, as grpcurl takes it.' },
+                    { key: 'request', label: 'Request (JSON)', kind: 'textarea', rows: 4, placeholder: '{"service": ""}', description: 'The request message as JSON. Leave empty for an empty message.' },
+                    { key: 'headers', label: 'Metadata', kind: 'key-value', description: 'Sent with the call, an authorization token say.' },
+                ],
+            },
+            {
+                label: 'Limits',
+                fields: [
+                    { key: 'maxRecords', label: 'Max messages', kind: 'integer', defaultValue: 1000, description: 'For a server-streaming method: at most this many responses.' },
+                    { key: 'timeoutMs', label: 'Timeout (ms)', kind: 'integer', defaultValue: 30000, description: 'How long to wait for an answer: connecting, a unary response, or the next message of a stream. A stream that goes quiet this long ends the read.' },
+                ],
+            },
+        ]);
+    }
+    // src.gsheets sits in a saas.* group, which draws the REST form, and reads
+    // none of it. Keys mirror GSheetsSourceSpec's parse in plan/mod.rs.
+    if (comp.id === 'src.gsheets') {
+        return base(comp, [
+            {
+                label: 'Spreadsheet',
+                fields: [
+                    {
+                        key: 'spreadsheet',
+                        label: 'Spreadsheet',
+                        kind: 'text',
+                        required: true,
+                        placeholder: 'https://docs.google.com/spreadsheets/d/1AbC.../edit',
+                        description: "The link from the browser's address bar, or the id in it.",
+                    },
+                    {
+                        key: 'range',
+                        label: 'Range',
+                        kind: 'text',
+                        placeholder: 'Orders!A1:F',
+                        description: 'A sheet, a sheet and its cells, or a named range, in A1 notation. Left empty, the first sheet.',
+                    },
+                    {
+                        key: 'hasHeader',
+                        label: 'First row names the columns',
+                        kind: 'bool',
+                        defaultValue: true,
+                        description: 'Off, the columns are column1, column2, ... A row Sheets cut short is filled out with nulls, and an empty cell is null.',
+                    },
+                ],
+            },
+            {
+                label: 'Sign in',
+                fields: [
+                    {
+                        key: 'serviceAccountKey',
+                        label: 'Service account key (JSON)',
+                        kind: 'text',
+                        placeholder: '${ENV:GOOGLE_SHEETS_KEY}',
+                        description: "The key file Google Cloud gives a service account. Share the sheet with the account's email (client_email in the file) as a viewer. Use ${ENV:NAME} rather than pasting the key into the pipeline.",
+                    },
+                    {
+                        key: 'apiKey',
+                        label: 'API key',
+                        kind: 'text',
+                        description: 'For a sheet anyone with the link can view. It is sent as a header, never in a URL. Not used when a service account key is set.',
+                    },
+                    {
+                        key: 'endpoint',
+                        label: 'API endpoint',
+                        kind: 'text',
+                        placeholder: 'https://sheets.googleapis.com',
+                        description: 'Leave empty for Google. Set it for a Private Service Connect endpoint.',
+                    },
+                ],
+            },
+        ]);
+    }
     if (groupId === 'src.warehouses') return synthWarehouseSource(comp);
     if (groupId === 'src.storage') return synthStorageSource(comp);
     if (groupId === 'src.streaming') return synthStreamingSource(comp);
@@ -10147,6 +11598,75 @@ function dispatchManifest(componentId: string): ComponentManifest | undefined {
     if (groupId === 'src.vector') return synthVectorSource(comp);
 
     // Sinks
+    // snk.gsheets sits in snk.saas, which has no synthesizer of its own. Keys
+    // mirror GSheetsSinkSpec's parse in plan/mod.rs.
+    if (comp.id === 'snk.gsheets') {
+        return base(
+            comp,
+            [
+                {
+                    label: 'Spreadsheet',
+                    fields: [
+                        {
+                            key: 'spreadsheet',
+                            label: 'Spreadsheet',
+                            kind: 'text',
+                            required: true,
+                            placeholder: 'https://docs.google.com/spreadsheets/d/1AbC.../edit',
+                            description: "The link from the browser's address bar, or the id in it.",
+                        },
+                        {
+                            key: 'range',
+                            label: 'Range',
+                            kind: 'text',
+                            placeholder: 'Orders!A1',
+                            description: 'Where the rows go: a sheet, or a sheet and the cell to start at, in A1 notation. Left empty, the first sheet.',
+                        },
+                        {
+                            key: 'mode',
+                            label: 'Write mode',
+                            kind: 'select',
+                            defaultValue: 'replace',
+                            options: [
+                                { label: 'Replace the range', value: 'replace' },
+                                { label: 'Append below what is there', value: 'append' },
+                            ],
+                            description: 'Replace clears the range, then writes a header and the rows. Append adds the rows below the table already there, inserting rows so nothing under it is written over.',
+                        },
+                        {
+                            key: 'writeHeader',
+                            label: 'Write a header row',
+                            kind: 'bool',
+                            defaultValue: true,
+                            visibleWhen: [{ key: 'mode', equals: 'replace' }],
+                            description: 'The column names as the first row. Append never writes one, since the sheet has its own.',
+                        },
+                    ],
+                },
+                {
+                    label: 'Sign in',
+                    fields: [
+                        {
+                            key: 'serviceAccountKey',
+                            label: 'Service account key (JSON)',
+                            kind: 'text',
+                            required: true,
+                            placeholder: '${ENV:GOOGLE_SHEETS_KEY}',
+                            description: "The key file Google Cloud gives a service account. Share the sheet with the account's email (client_email in the file) as an editor. Use ${ENV:NAME} rather than pasting the key into the pipeline.",
+                        },
+                        {
+                            key: 'endpoint',
+                            label: 'API endpoint',
+                            kind: 'text',
+                            placeholder: 'https://sheets.googleapis.com',
+                            description: 'Leave empty for Google. Set it for a Private Service Connect endpoint.',
+                        },
+                    ],
+                },
+            ],
+            'upstream',
+        );
+    }
     if (groupId === 'snk.files') return synthFileSink(comp);
     if (comp.id === 'snk.execsource') return synthExecSource(comp);
     // snk.salesforce[.bulk] live in the new snk.saas palette group; their field

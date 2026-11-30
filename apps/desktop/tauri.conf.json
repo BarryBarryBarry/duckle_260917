@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Otter ETL agent",
-  "version": "0.7.4",
+  "version": "0.9.1",
   "identifier": "io.duckle.app",
     "build": {
     "beforeDevCommand": "npm --prefix ../frontend run dev",
@@ -37,7 +37,7 @@
     "targets": [],
     "category": "DeveloperTool",
     "shortDescription": "Embedded, ultra-fast data engineering platform.",
-    "longDescription": "Otter ETL agent is an open-source, local-first ETL/ELT/streaming platform with a drag-and-drop UI and native execution speed.",
+    "longDescription": "Otter ETL agent is open-source ETL/ELT and streaming for pipelines you own: build them on a drag-and-drop canvas, run them at native speed on DuckDB, and deploy them to your own servers or cloud.",
     "copyright": "Copyright 2026 SlothFlowLabs",
     "publisher": "SlothFlowLabs",
     "icon": [

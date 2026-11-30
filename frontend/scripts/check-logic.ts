@@ -8,7 +8,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { Edge, Node } from '@xyflow/react';
-import type { DuckleNodeData } from '../src/pipeline-types';
+import type { Column, DuckleNodeData } from '../src/pipeline-types';
 import type { RepoItem } from '../src/repo-types';
 import { livePreviewable } from '../src/live-preview';
 import { buildContextVars, discoverParams, pipelineRunFields, resolveForRun, resolveTimeBuiltin } from '../src/run-resolve';
@@ -21,8 +21,9 @@ import { annotationPatch } from '../src/catalog-annotate';
 import { CONNECTION_TYPES } from '../src/workflow-ui/editors/ConnectionEditorModal';
 import { gitActionRewritesFiles } from '../src/git-actions';
 import { validatePipeline } from '../src/validation';
+import { judge as judgeAudit } from './audit-gate.mjs';
 import { deriveNodeSubtitle } from '../src/node-subtitle';
-import { resolveOutputSchema } from '../src/schema-resolve';
+import { previewColumns, resolveOutputSchema, schemaAfterRun } from '../src/schema-resolve';
 import { layoutByDependency, NODE_WIDTH, nodesOverlap } from '../src/canvas/layout';
 import { appendEvent, consoleLines, consoleText, runPlan, TIMELINE_LIMIT, type TimelineEntry } from '../src/run-timeline';
 import type { PipelineEvent } from '../src/tauri-bridge';
@@ -44,6 +45,46 @@ import {
     totalPages,
 } from '../src/workflow-ui/run-metrics-format';
 import { placeTip } from '../src/tour-place';
+import { pipelinesUsingConnections } from '../src/connection-usage';
+import { arrange } from '../src/canvas/arrange';
+import { DEFAULT_CREW, aboutCall, applySwarmEvent, crewProblem, initialSwarmState, newAgentId, working, type SwarmEvent } from '../src/swarm/swarm-state';
+import { engineGateFor } from '../src/engine-gate';
+import { seatsOf } from '../src/swarm/SwarmConstellation';
+import { pipelineDocument } from '../src/pipeline-doc';
+import { parseWkt } from '../src/geo/wkt';
+import { linkPort, linkRows, withBreakpoint } from '../src/link-rows';
+import {
+    edgesForDisplay,
+    frameRect,
+    groupNodes,
+    hiddenSteps,
+    memberMoves,
+    pruneGroups,
+    ungroupNode,
+    type PipelineGroup,
+} from '../src/canvas/groups';
+import {
+    boundsOf,
+    collectFeatures,
+    crsOfType,
+    fitView,
+    fromMercator,
+    geometryColumns,
+    isGeographic,
+    mapPositions,
+    pathParts,
+    tileUrl,
+    tilesFor,
+    toMap,
+    toMercator,
+    toScreen,
+    usableTileUrl,
+    zoomAt,
+} from '../src/geo/map-view';
+import { getManifest } from '../src/workflow-ui/fields/component-manifests';
+import { batchesOf, describeBatch, restoredRepo, trashEntry, trashFileName } from '../src/recycle-bin';
+import { subflowPorts, subflowStepLabels } from '../src/canvas/subflow-ports';
+import { extractSubflow } from '../src/canvas/subflow-extract';
 import { caseProblem, cleaned, dummyInput, guessGenerator, listOf, newCase, newSuite } from '../src/test-cases';
 import {
     buildBundle,
@@ -51,6 +92,7 @@ import {
     engineInstall,
     mcpConnectionInfo,
     runPipeline,
+    runPipelinePartial,
     scheduleDelete,
     scheduleList,
     scheduleRunNow,
@@ -69,6 +111,7 @@ import {
     watermarkClear,
     watermarkList,
     watermarkSet,
+    type RunResult,
     type Schedule,
 } from '../src/tauri-bridge';
 
@@ -587,6 +630,33 @@ function context(name: string, vars: Record<string, string>): RepoItem {
 }
 
 // ---------------------------------------------------------------------------
+// A field the form shows only for one choice is asked for only while it is
+// shown. The email source asks for a password, or for an OAuth2 client id, by
+// how it signs in; asking for both refused every email node one way or the other.
+// ---------------------------------------------------------------------------
+{
+    const asked = (props: Record<string, unknown>) =>
+        validatePipeline([node('m', 'src.email', { host: 'imap.example.com', user: 'ops@example.com', ...props })], [])
+            .issues.filter(i => i.code === 'missing-required-field')
+            .map(i => i.message);
+    check(
+        'visibility: a password sign-in is not asked for an OAuth2 client id',
+        asked({ password: 'pw' }).length === 0,
+        `issues: ${JSON.stringify(asked({ password: 'pw' }))}`,
+    );
+    check(
+        'visibility: an OAuth2 sign-in is not asked for a password',
+        asked({ authType: 'oauth2', clientId: 'app' }).length === 0,
+        `issues: ${JSON.stringify(asked({ authType: 'oauth2', clientId: 'app' }))}`,
+    );
+    check(
+        'visibility: each sign-in is still asked for what it shows',
+        asked({}).some(m => m.includes("'Password'")) && asked({ authType: 'oauth2' }).some(m => m.includes("'Client id'")),
+        `issues: ${JSON.stringify([asked({}), asked({ authType: 'oauth2' })])}`,
+    );
+}
+
+// ---------------------------------------------------------------------------
 // SQL names that differ only in case are the same name.
 //
 // A SQL name becomes a DuckDB view, and DuckDB identifiers are case-insensitive:
@@ -728,6 +798,25 @@ function context(name: string, vars: Record<string, string>): RepoItem {
     check(
         'deploy: a schedule with no zone or calendar sends neither key',
         bare !== null && !('timezone' in bare) && !('exclude' in bare),
+        `sent ${JSON.stringify(bare)}`,
+    );
+    // #296: and its overlap, misfire and catch-up policies, which the server's
+    // schedule API takes now. A schedule with none sends none, so the server keeps
+    // what it has.
+    const policed = serverSchedule(
+        { ...cron, overlap: 'queue', misfire: 'latest', catchup: { maxCatchupRuns: 3, maxCatchupAgeDays: 2 } },
+        'nightly',
+    );
+    check(
+        '#296: a deployed schedule carries its overlap, misfire and catch-up policies',
+        policed?.overlap === 'queue' &&
+            policed?.misfire === 'latest' &&
+            JSON.stringify(policed?.catchup) === JSON.stringify({ maxCatchupRuns: 3, maxCatchupAgeDays: 2 }),
+        `sent ${JSON.stringify(policed)}`,
+    );
+    check(
+        '#296: a schedule with no policies sends none',
+        bare !== null && !('overlap' in bare) && !('misfire' in bare) && !('catchup' in bare),
         `sent ${JSON.stringify(bare)}`,
     );
 }
@@ -1583,6 +1672,34 @@ function context(name: string, vars: Record<string, string>): RepoItem {
     check('workspace: recording the same path changes nothing', withWorkspace(remembered, 'admin', '/ws/a') === remembered, 'rewrote');
 }
 
+// #296: the Schedules dialog saves its overlap choice, and a save that does not
+// mention one keeps what the schedule has.
+{
+    const loaded = {
+        id: 's1', pipeline_id: 'p', name: 'n', enabled: true,
+        kind: { type: 'interval' as const, seconds: 60 }, overlap: 'queue' as const,
+    };
+    const base = { id: 's1', pipelineId: 'p', name: 'n', enabled: true, kind: loaded.kind };
+    const kept = scheduleForSave(loaded, base);
+    check('#296: a save that does not mention the overlap policy keeps it', kept.overlap === 'queue', JSON.stringify(kept));
+    const chosen = scheduleForSave(loaded, { ...base, overlap: 'replace' });
+    check("#296: the dialog's overlap choice is saved", chosen.overlap === 'replace', JSON.stringify(chosen));
+}
+
+// #296: the desktop scheduler honours misfire now, so the dialog sets it too, and a
+// save that does not mention it keeps the one set through the server's API.
+{
+    const loaded = {
+        id: 's1', pipeline_id: 'p', name: 'n', enabled: true,
+        kind: { type: 'cron' as const, expr: '0 0 3 * * *' }, misfire: 'latest' as const,
+    };
+    const base = { id: 's1', pipelineId: 'p', name: 'n', enabled: true, kind: loaded.kind };
+    const kept = scheduleForSave(loaded, base);
+    check('#296: a save that does not mention the misfire policy keeps it', kept.misfire === 'latest', JSON.stringify(kept));
+    const chosen = scheduleForSave(loaded, { ...base, misfire: 'all' });
+    check("#296: the dialog's misfire choice is saved", chosen.misfire === 'all', JSON.stringify(chosen));
+}
+
 // #384: a tour card is as tall as its text and the font size make it, and on a first run
 // its Next button is the only way forward. A collapsed bottom panel in a 915px window, with
 // a card taller than the old fixed guess, pushed the buttons off the window.
@@ -1794,6 +1911,1150 @@ function context(name: string, vars: Record<string, string>): RepoItem {
     const removed = nodeSteps(snap, ns.filter(n => n.id !== 's'), es);
     check('steps: deleting a node leaves the others their numbers', !('s' in removed) && removed.f?.step === 2, JSON.stringify(removed));
     check('steps: a run that executed nothing leaves no numbers', Object.keys(snapshotSteps(undefined, 0, {}).steps).length === 0, 'numbers invented');
+}
+
+// ---------------------------------------------------------------------------
+// Deleting a connection says which pipelines still use it.
+//
+// The confirmation only said "This cannot be undone", so a connection several
+// pipelines read through was deleted with nothing to say they would stop
+// running. A node names its connection in any field of kind connection-ref:
+// `connectionRef`, and on REST sources the HTTP transport's `transportRef` too.
+// ---------------------------------------------------------------------------
+{
+    const restFields = (getManifest('src.rest')?.sections ?? []).flatMap(s => s.fields);
+    check(
+        'connection usage: src.rest still carries transportRef as a connection field',
+        restFields.some(f => f.key === 'transportRef' && f.kind === 'connection-ref'),
+        'the REST case below would pass for the wrong reason',
+    );
+    const item = (id: string, name: string, type: string, parentId = 'root'): RepoItem =>
+        ({ id, name, type, parentId }) as unknown as RepoItem;
+    const repo = [
+        item('conns', 'Connections', 'folder'),
+        item('pg', 'warehouse', 'connection', 'conns'),
+        item('proxy', 'corp proxy', 'connection', 'conns'),
+        item('other', 'other db', 'connection', 'conns'),
+        item('p1', 'orders_etl', 'pipeline'),
+        item('p2', 'api_pull', 'pipeline'),
+        item('p3', 'unrelated', 'pipeline'),
+        item('p4', 'nested load', 'pipeline', 'conns'),
+    ];
+    const data = {
+        p1: { nodes: [node('a', 'src.postgres', { connectionRef: 'pg', table: 'orders' })] },
+        p2: { nodes: [node('b', 'src.rest', { url: 'https://example.test', transportRef: 'proxy' })] },
+        p3: { nodes: [node('c', 'src.postgres', { connectionRef: 'other' }), node('d', 'xf.filter', { connectionRef: 'pg' })] },
+        p4: { nodes: [node('e', 'src.postgres', { connectionRef: 'pg' })] },
+    };
+    const names = (ids: string[]) => JSON.stringify(pipelinesUsingConnections(new Set(ids), repo, data));
+    check('connection usage: a pipeline reading through the connection is named', names(['pg']) === '["orders_etl","nested load"]', names(['pg']));
+    check('connection usage: an HTTP transport counts as a connection', names(['proxy']) === '["api_pull"]', names(['proxy']));
+    check('connection usage: a property that is not a connection field does not count', !names(['pg']).includes('unrelated'), names(['pg']));
+    check('connection usage: nothing uses it, nothing is named', names(['other', 'p3']) === '[]', names(['other', 'p3']));
+    check(
+        'connection usage: a pipeline deleted along with the connection is not named',
+        names(['conns', 'pg', 'proxy', 'other', 'p4']) === '["orders_etl","api_pull","unrelated"]',
+        names(['conns', 'pg', 'proxy', 'other', 'p4']),
+    );
+    check('connection usage: deleting a pipeline names nothing', names(['p1']) === '[]', names(['p1']));
+}
+
+// ---------------------------------------------------------------------------
+// Align and distribute, as Hop and Talend have them.
+//
+// Aligning lines the selection up on its outermost edge; distributing leaves the
+// outer two where they are and spaces the rest so every gap is equal. Only the
+// nodes that move are returned, so nothing else is written.
+// ---------------------------------------------------------------------------
+{
+    const box = (id: string, x: number, y: number, width: number, height: number) => ({
+        id,
+        position: { x, y },
+        measured: { width, height },
+    });
+    const a = box('a', 10, 0, 100, 50);
+    const b = box('b', 50, 30, 80, 40);
+    const c = box('c', 400, 200, 100, 60);
+    const moved = (mode: Parameters<typeof arrange>[1], nodes: ReturnType<typeof box>[]) =>
+        JSON.stringify(arrange(nodes, mode).map(m => [m.id, m.position.x, m.position.y]));
+    check('align: left lines up on the leftmost edge', moved('left', [a, b]) === '[["b",10,30]]', moved('left', [a, b]));
+    check('align: right lines up on the rightmost edge', moved('right', [a, b]) === '[["a",30,0]]', moved('right', [a, b]));
+    check('align: top lines up on the topmost edge', moved('top', [a, b]) === '[["b",50,0]]', moved('top', [a, b]));
+    check('align: bottom lines up on the lowest edge', moved('bottom', [a, b]) === '[["a",10,20]]', moved('bottom', [a, b]));
+    const m = box('m', 150, 0, 50, 10);
+    const left = box('l', 0, 0, 100, 10);
+    const right = box('r', 400, 0, 100, 10);
+    check(
+        'distribute: horizontally makes every gap equal and keeps the ends',
+        moved('distribute-x', [right, m, left]) === '[["m",225,0]]',
+        moved('distribute-x', [right, m, left]),
+    );
+    const top = box('t', 0, 0, 10, 100);
+    const mid = box('mid', 0, 120, 10, 20);
+    const low = box('low', 0, 300, 10, 100);
+    check(
+        'distribute: vertically makes every gap equal and keeps the ends',
+        moved('distribute-y', [low, top, mid]) === '[["mid",0,190]]',
+        moved('distribute-y', [low, top, mid]),
+    );
+    check('distribute: two nodes have nothing to distribute', moved('distribute-x', [a, c]) === '[]', moved('distribute-x', [a, c]));
+}
+
+// ---------------------------------------------------------------------------
+// A canvas note is part of the undo history.
+//
+// The history keeps whole snapshots and records a step only when its key changes.
+// A note left out of the key would never be a step of its own, and the next undo
+// would take it back together with whatever came before.
+// ---------------------------------------------------------------------------
+{
+    const timers = new Map<number, () => void>();
+    let nextTimer = 0;
+    const timer = (fn: () => void) => {
+        const id = nextTimer++;
+        timers.set(id, fn);
+        return () => {
+            timers.delete(id);
+        };
+    };
+    const settle = () => {
+        for (const [id, fn] of [...timers]) {
+            timers.delete(id);
+            fn();
+        }
+    };
+    const withNote = (text: string | null, x = 0): CanvasSnapshot =>
+        ({
+            nodes: [],
+            edges: [],
+            notes: text === null ? [] : [{ id: 'note1', type: 'note', position: { x, y: 0 }, data: { text } }],
+        }) as unknown as CanvasSnapshot;
+    const steps = (from: CanvasSnapshot, to: CanvasSnapshot) => {
+        timers.clear();
+        const h = new UndoHistory('a', from, timer, () => {});
+        h.observe('a', from);
+        h.observe('a', to);
+        settle();
+        return h.undo() === from;
+    };
+    check('undo: adding a note is a step', steps(withNote(null), withNote('')), 'undo did not take the note away');
+    check('undo: writing in a note is a step', steps(withNote(''), withNote('check the VAT rule')), 'undo did not restore the text');
+    check('undo: moving a note is a step', steps(withNote('x', 0), withNote('x', 200)), 'undo did not move the note back');
+}
+
+// ---------------------------------------------------------------------------
+// Generated pipeline documentation, as Talend's "Generate Doc as HTML".
+//
+// One page a person can read without Duckle: every step in the order it runs,
+// what it is set to, the columns it produces, the notes, and what it needs
+// from outside. It is meant to be shared, so nothing secret goes into it: a
+// value under a credential key, an auth header, a password inside a URL or a
+// connection string, a secret context variable or parameter, or any setting
+// of a saved connection beyond its name and kind. A secret written as a
+// reference, ${ENV:NAME}, says where it comes from and stays.
+// ---------------------------------------------------------------------------
+{
+    const step = (id: string, componentId: string, label: string, properties: Record<string, unknown>, x: number, extra: Record<string, unknown> = {}) =>
+        ({ id, position: { x, y: 0 }, data: { label, componentId, properties, ...extra } }) as unknown as Node<DuckleNodeData>;
+    const nodes = [
+        step('k1', 'snk.parquet', 'Write paid', { path: 'out/${api_token}/paid.parquet', compression: 'snappy', compressionLevel: 9 }, 900),
+        step('s1', 'src.csv', 'Read orders', { path: 'data/orders.csv' }, 0, { schema: [{ name: 'order_id', type: 'int64', nullable: false }] }),
+        step('t1', 'xf.filter', 'Keep paid', { predicate: "status = 'paid' AND note <> '<b>x</b>' AND code = '${ref_code}'", apiSecret: 'undeclared-secret-222' }, 300),
+        step('r1', 'src.rest', 'Pull rates', {
+            url: 'https://etl:s3cr3t-in-url@api.example.test/rates?day=${batch_date}',
+            authToken: 'tok-literal-123',
+            headers: [{ key: 'Authorization', value: 'Bearer hdr-secret-456' }, { key: 'Accept', value: 'application/json' }],
+            connectionRef: 'c_api',
+        }, 0),
+        step('p1', 'src.postgres', 'Load dims', {
+            connectionRef: 'c_pg',
+            password: '${ENV:PG_PASSWORD}',
+            connString: 'host=db user=etl password=connstr-pw-789',
+            tableName: 'dims',
+        }, 0, { disabled: true }),
+    ];
+    const edges = [
+        { id: 'e1', source: 's1', target: 't1', data: { connectionType: 'main' } },
+        { id: 'e2', source: 't1', target: 'k1', data: { connectionType: 'main' } },
+    ];
+    const repo = [
+        { id: 'p', name: 'orders & refunds', type: 'pipeline', parentId: 'root' },
+        { id: 'c_api', name: 'rates api', type: 'connection', parentId: 'root', payload: { kind: 'rest', token: 'conn-token-000' } },
+        { id: 'c_pg', name: 'warehouse', type: 'connection', parentId: 'root', payload: { kind: 'postgres', host: 'db.internal', password: 'conn-pass-321' } },
+        {
+            id: 'ctx',
+            name: 'prod',
+            type: 'context',
+            parentId: 'root',
+            payload: {
+                variables: [
+                    { key: 'batch_date', value: '2026-01-01' },
+                    { key: 'api_token', value: 'ctx-secret-654', secret: true },
+                    { key: 'ref_code', value: 'ctx-secret-777', secret: true },
+                ],
+            },
+        },
+    ] as unknown as RepoItem[];
+    const html = pipelineDocument({
+        name: 'orders & refunds',
+        pipeline: {
+            nodes,
+            edges,
+            notes: [{ id: 'note1', type: 'note', position: { x: 0, y: 300 }, data: { text: 'Paid orders only; ask finance first.' } }],
+            parameters: {
+                region: { type: 'string', default: 'eu', description: 'Which region to load' },
+                dbpass: { type: 'secret', default: 'param-secret-111' },
+            },
+        },
+        repo,
+        contextId: 'ctx',
+        generatedAt: new Date('2026-11-06T08:00:00Z'),
+    });
+    const has = (s: string) => html.includes(s);
+    check('doc: named in the title and the heading, escaped', has('<title>orders &amp; refunds') && has('<h1>orders &amp; refunds</h1>'), html.slice(0, 300));
+    // A step's own section: its name also appears in the links of the steps around it.
+    const section = (id: string) => {
+        const from = html.indexOf(`id="step-${id}"`);
+        const to = html.indexOf('<section', from + 1);
+        return from < 0 ? '' : html.slice(from, to < 0 ? undefined : to);
+    };
+    const at = (id: string) => html.indexOf(`id="step-${id}"`);
+    check(
+        'doc: steps are listed in the order they run',
+        at('s1') >= 0 && at('s1') < at('t1') && at('t1') < at('k1'),
+        JSON.stringify([at('s1'), at('t1'), at('k1')]),
+    );
+    const csvStep = section('s1');
+    check('doc: a setting shows under its form label', csvStep.includes('>Path<') && csvStep.includes('data/orders.csv'), csvStep.slice(0, 400));
+    check('doc: a step lists the columns it produces', csvStep.includes('order_id') && csvStep.includes('int64'), csvStep.slice(0, 400));
+    check('doc: what a pipeline says is escaped, not run', has('&lt;b&gt;x&lt;/b&gt;') && !has('<b>x</b>'), 'raw HTML from a property reached the page');
+    for (const secret of ['tok-literal-123', 'hdr-secret-456', 's3cr3t-in-url', 'connstr-pw-789', 'undeclared-secret-222', 'conn-token-000', 'conn-pass-321', 'db.internal', 'ctx-secret-654', 'ctx-secret-777', 'param-secret-111']) {
+        check(`doc: ${secret} stays out of the page`, !has(secret), 'a secret reached a page meant to be shared');
+    }
+    check('doc: a secret given as a reference says where it comes from', has('${ENV:PG_PASSWORD}'), 'the reference was hidden too');
+    check('doc: a header that is not a credential stays readable', has('application/json'), 'the Accept header was withheld');
+    check('doc: a setting the form hides is not shown', !has('Compression level'), 'a stale compressionLevel was documented under snappy');
+    check('doc: connections are named, with their kind', has('rates api') && has('warehouse') && has('postgres'), 'connection names or kinds missing');
+    check('doc: a context variable it reads is listed with its value', has('batch_date') && has('2026-01-01'), 'batch_date missing');
+    check('doc: a secret context variable is named but not shown', has('api_token'), 'api_token missing');
+    check('doc: declared parameters are described', has('region') && has('Which region to load') && has('dbpass'), 'parameters missing');
+    check('doc: the notes are on the page', has('Paid orders only; ask finance first.'), 'the note is missing');
+    const dims = section('p1');
+    check('doc: a disabled step says so', /disabled/i.test(dims), dims.slice(0, 300));
+    check('doc: an enabled step does not', !/disabled/i.test(section('s1')), section('s1').slice(0, 300));
+    check('doc: the diagram draws every step', (html.match(/<rect class="node/g) ?? []).length === 5 && has('<svg'), String((html.match(/<rect class="node/g) ?? []).length));
+    check('doc: nothing renders as undefined', !/undefined|\[object Object\]|NaN/.test(html), (html.match(/.{40}(undefined|\[object Object\]|NaN).{40}/) ?? [''])[0]);
+}
+
+// A pipeline file can be written by hand, by an agent or a script: a step with no
+// label, a note with no text. Its documentation still comes out, and still reads.
+{
+    let page = '';
+    let threw = '';
+    try {
+        page = pipelineDocument({
+            name: 'handwritten',
+            pipeline: {
+                nodes: [{ id: 'only', position: { x: 0, y: 0 }, data: { componentId: 'xf.filter', properties: {} } }],
+                edges: [],
+                notes: [{ id: 'n', type: 'note', position: { x: 0, y: 200 }, data: {} }],
+            },
+            repo: [],
+            generatedAt: new Date('2026-11-06T08:00:00Z'),
+        });
+    } catch (e) {
+        threw = String(e);
+    }
+    check('doc: a hand-written pipeline still documents', !threw && page.includes('id="step-only"'), threw || page.slice(0, 200));
+    check('doc: a step with no label goes by its id', page.includes('1. only') && !/undefined/.test(page), (page.match(/.{40}undefined.{40}/) ?? [''])[0]);
+}
+
+// ---------------------------------------------------------------------------
+// #372: the map reads each shape from a preview row as WKT, the way DuckDB
+// prints a GEOMETRY. Every form below was printed by DuckDB 2.0 itself: Z, M and
+// ZM coordinates, EMPTY, MULTIPOINT without inner parentheses, holes, and
+// collections. A value that is not a shape - a masked one, a typo - is refused
+// so the map can count it instead of drawing something wrong.
+// ---------------------------------------------------------------------------
+{
+    const cases: [string, unknown][] = [
+        ['POINT (1.5 2)', { type: 'Point', coordinates: [1.5, 2] }],
+        ['point(1 2)', { type: 'Point', coordinates: [1, 2] }],
+        ['POINT Z (1 2 3)', { type: 'Point', coordinates: [1, 2] }],
+        ['POINT ZM (1 2 3 4)', { type: 'Point', coordinates: [1, 2] }],
+        ['POINT (1e3 -2.5E-1)', { type: 'Point', coordinates: [1000, -0.25] }],
+        ['POINT (1 2 3)', { type: 'Point', coordinates: [1, 2] }],
+        ['LINESTRING M (0 0 5, 1 1 6)', { type: 'LineString', coordinates: [[0, 0], [1, 1]] }],
+        [
+            'POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 3 2, 3 3, 2 2))',
+            {
+                type: 'Polygon',
+                coordinates: [
+                    [[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]],
+                    [[2, 2], [3, 2], [3, 3], [2, 2]],
+                ],
+            },
+        ],
+        ['MULTIPOINT (1 2, 3 4)', { type: 'MultiPoint', coordinates: [[1, 2], [3, 4]] }],
+        ['MULTIPOINT ((1 2), (3 4))', { type: 'MultiPoint', coordinates: [[1, 2], [3, 4]] }],
+        [
+            'MULTILINESTRING ((0 0, 1 1), (2 2, 3 3))',
+            { type: 'MultiLineString', coordinates: [[[0, 0], [1, 1]], [[2, 2], [3, 3]]] },
+        ],
+        [
+            'MULTIPOLYGON (((0 0, 1 0, 1 1, 0 0)), ((5 5, 6 5, 6 6, 5 5)))',
+            {
+                type: 'MultiPolygon',
+                coordinates: [[[[0, 0], [1, 0], [1, 1], [0, 0]]], [[[5, 5], [6, 5], [6, 6], [5, 5]]]],
+            },
+        ],
+        [
+            'GEOMETRYCOLLECTION (POINT (1 2), LINESTRING (0 0, 1 1))',
+            {
+                type: 'GeometryCollection',
+                geometries: [
+                    { type: 'Point', coordinates: [1, 2] },
+                    { type: 'LineString', coordinates: [[0, 0], [1, 1]] },
+                ],
+            },
+        ],
+        ['POINT EMPTY', { type: 'GeometryCollection', geometries: [] }],
+        ['GEOMETRYCOLLECTION EMPTY', { type: 'GeometryCollection', geometries: [] }],
+        // DuckDB writes an empty member of a multi-shape in place, as EMPTY.
+        ['MULTIPOINT (EMPTY, 1 2)', { type: 'MultiPoint', coordinates: [[1, 2]] }],
+        ['MULTILINESTRING (EMPTY, (0 0, 1 1))', { type: 'MultiLineString', coordinates: [[[0, 0], [1, 1]]] }],
+        [
+            'MULTIPOLYGON (EMPTY, ((0 0, 1 0, 1 1, 0 0)))',
+            { type: 'MultiPolygon', coordinates: [[[[0, 0], [1, 0], [1, 1], [0, 0]]]] },
+        ],
+        [
+            'GEOMETRYCOLLECTION (POINT EMPTY, POINT (1 2))',
+            {
+                type: 'GeometryCollection',
+                geometries: [
+                    { type: 'GeometryCollection', geometries: [] },
+                    { type: 'Point', coordinates: [1, 2] },
+                ],
+            },
+        ],
+    ];
+    for (const [text, want] of cases) {
+        const got = parseWkt(text);
+        check(`wkt: ${text}`, JSON.stringify(got) === JSON.stringify(want), `read as ${JSON.stringify(got)}`);
+    }
+    const notShapes: unknown[] = [
+        '***',
+        '',
+        'POINT (1)',
+        'POINT (1 2',
+        'POINT (a b)',
+        'CIRCLE (1 2)',
+        'POINT (1 2) and more',
+        'POINT (Infinity 2)',
+        'POINT (1e400 2)',
+        42,
+        null,
+        undefined,
+        { x: 1 },
+    ];
+    for (const bad of notShapes) {
+        const got = parseWkt(bad);
+        check(`wkt: ${JSON.stringify(bad) ?? 'undefined'} is not a shape`, got === null, `read as ${JSON.stringify(got)}`);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// #372: which columns get a map, the CRS a column's DuckDB type names, and how
+// a preview's rows become features under the feature limit.
+// ---------------------------------------------------------------------------
+{
+    const offered = geometryColumns([
+        { name: 'id', type: 'int64' },
+        { name: 'geom', type: 'geometry' },
+        { name: 'wkt', type: 'string' },
+        { name: 'g2', type: 'GEOMETRY' },
+    ]);
+    check('map: only GEOMETRY columns are offered', JSON.stringify(offered) === '["geom","g2"]', JSON.stringify(offered));
+    const crs: [string | undefined, string | null][] = [
+        ["GEOMETRY('EPSG:4326')", 'EPSG:4326'],
+        ["GEOMETRY('OGC:CRS84')", 'OGC:CRS84'],
+        ['GEOMETRY', null],
+        ['VARCHAR', null],
+        [undefined, null],
+    ];
+    for (const [t, want] of crs) {
+        check(`map: the CRS of ${t}`, crsOfType(t) === want, `read ${JSON.stringify(crsOfType(t))}`);
+    }
+
+    const rows = [
+        { id: 0, g: 'POINT (1 2)' },
+        { id: 1, g: null },
+        { id: 2, g: '***' },
+        { id: 3, g: 'POINT EMPTY' },
+        { id: 4, g: 'LINESTRING (0 0, 4 3)' },
+        { id: 5, g: 'POINT (9 9)' },
+        { id: 6, g: 'POINT (8 8)' },
+    ];
+    const two = collectFeatures(rows, 'g', 2);
+    const rowsOf = (s: { features: { row: number }[] }) => JSON.stringify(s.features.map(f => f.row));
+    check('map: a feature keeps the row it came from', rowsOf(two) === '[0,4]', rowsOf(two));
+    check(
+        'map: a null, a masked value and an empty shape are each counted, not drawn',
+        two.nulls === 1 && two.unreadable === 1 && two.empty === 1,
+        JSON.stringify(two),
+    );
+    check('map: rows past the feature limit are counted as left out', two.capped === 2, JSON.stringify(two));
+    const all = collectFeatures(rows, 'g', 1000);
+    check('map: under the limit nothing is left out', all.features.length === 4 && all.capped === 0, JSON.stringify(all));
+    const box = boundsOf(all.features);
+    check(
+        'map: the extent covers every drawn coordinate',
+        JSON.stringify(box) === JSON.stringify({ minX: 0, minY: 0, maxX: 9, maxY: 9 }),
+        JSON.stringify(box),
+    );
+    check('map: nothing to draw has no extent', boundsOf([]) === null, JSON.stringify(boundsOf([])));
+}
+
+// ---------------------------------------------------------------------------
+// #372: fitting, zooming and reading coordinates back. No basemap is drawn, so
+// the shapes themselves have to come out the right way up, the right shape, and
+// in the right place under the cursor.
+// ---------------------------------------------------------------------------
+{
+    const lonLat = { minX: -10, minY: 35, maxX: 30, maxY: 60 };
+    const metres = { minX: 500000, minY: 4000000, maxX: 600000, maxY: 4100000 };
+    check('map: EPSG:4326 is geographic whatever the numbers', isGeographic('EPSG:4326', metres), 'read as projected');
+    check('map: OGC:CRS84 is geographic', isGeographic('OGC:CRS84', lonLat), 'read as projected');
+    check('map: a projected CRS is not, even over small numbers', !isGeographic('EPSG:3857', { minX: 1, minY: 1, maxX: 2, maxY: 2 }), 'read as geographic');
+    check('map: with no CRS, degree-sized numbers read as longitude/latitude', isGeographic(null, lonLat), 'read as projected');
+    check('map: with no CRS, metre-sized numbers do not', !isGeographic(null, metres), 'read as geographic');
+
+    const near = (a: number, b: number) => Math.abs(a - b) < 1e-9;
+    const v = fitView({ minX: 0, minY: 0, maxX: 4, maxY: 3 }, 100, 100, 10, false);
+    const corners = ([[0, 0], [4, 0], [4, 3], [0, 3]] as [number, number][]).map(p => toScreen(v, p));
+    const xs = corners.map(c => c[0]);
+    check(
+        'map: fitting keeps every corner inside the padding',
+        corners.every(([x, y]) => x >= 10 - 1e-9 && x <= 90 + 1e-9 && y >= 10 - 1e-9 && y <= 90 + 1e-9),
+        JSON.stringify(corners),
+    );
+    check('map: fitting fills the tighter side', near(Math.max(...xs) - Math.min(...xs), 80), JSON.stringify(corners));
+    check('map: north is up', toScreen(v, [0, 3])[1] < toScreen(v, [0, 0])[1], JSON.stringify(corners));
+    const north = fitView({ minX: 0, minY: 59, maxX: 2, maxY: 61 }, 100, 100, 10, true);
+    check(
+        'map: a degree of longitude is drawn shorter at 60 degrees north',
+        near(north.xStretch, Math.cos(Math.PI / 3)),
+        JSON.stringify(north),
+    );
+    const one = fitView({ minX: 5, minY: 5, maxX: 5, maxY: 5 }, 100, 80, 10, false);
+    const at = toScreen(one, [5, 5]);
+    check(
+        'map: a single point is centred, not divided by zero',
+        Number.isFinite(one.scale) && near(at[0], 50) && near(at[1], 40),
+        JSON.stringify({ one, at }),
+    );
+    const zoomed = zoomAt(v, 2, 30, 40);
+    const before = toMap(v, [30, 40]);
+    const after = toMap(zoomed, [30, 40]);
+    check('map: zooming keeps the point under the cursor', near(before[0], after[0]) && near(before[1], after[1]), JSON.stringify({ before, after }));
+    check('map: zooming in doubles the scale', near(zoomed.scale, v.scale * 2), JSON.stringify(zoomed));
+    const back = toMap(v, toScreen(v, [1.25, 2.5]));
+    check('map: screen and map coordinates convert back exactly', near(back[0], 1.25) && near(back[1], 2.5), JSON.stringify(back));
+
+    const mixed = parseWkt(
+        'GEOMETRYCOLLECTION (POINT (11 12), LINESTRING (10 10, 13 14), POLYGON ((10 10, 14 10, 14 13, 10 10), (11 11, 12 11, 12 12, 11 11)))',
+    );
+    const parts = mixed ? pathParts(mixed, 10, 10) : { points: '', lines: '', polygons: '' };
+    check(
+        'map: each member of a collection is drawn in the layer for its kind',
+        parts.points !== '' && parts.lines !== '' && parts.polygons !== '',
+        JSON.stringify(parts),
+    );
+    check('map: shapes are drawn relative to the origin given', parts.points.startsWith('M1 2'), parts.points);
+    check('map: each ring of a polygon is closed', (parts.polygons.match(/Z/g) ?? []).length === 2, parts.polygons);
+}
+
+// ---------------------------------------------------------------------------
+// #372: the map's Load asks run-to-here to keep more rows for the node it maps.
+// The web editor sends the number with the run; the server half is tested in
+// serve.rs and the desktop command mirrors it.
+// ---------------------------------------------------------------------------
+{
+    const g = globalThis as unknown as { fetch: typeof fetch };
+    const realFetch = g.fetch;
+    const seen: { body?: Record<string, unknown> } = {};
+    g.fetch = (async (url: string, init?: { body?: string }) => {
+        if (String(url) === '/api/run_stream') seen.body = JSON.parse(init?.body ?? '{}') as Record<string, unknown>;
+        const done = { status: 'ok', duration_ms: 1, nodes: {}, preview: [] };
+        return new Response(`event: result\ndata: ${JSON.stringify(done)}\n\n`, { status: 200 });
+    }) as unknown as typeof fetch;
+    const result = await runPipelinePartial([], [], 'f', undefined, 'p1', '/ws', 'P', { previewRows: 250 });
+    g.fetch = realFetch;
+    check(
+        'map: run-to-here sends the rows the map asked for',
+        seen.body?.previewRows === 250 && seen.body?.targetNodeId === 'f',
+        JSON.stringify(seen.body),
+    );
+    check('map: and still reads the run back', result?.status === 'ok', JSON.stringify(result));
+}
+
+// ---------------------------------------------------------------------------
+// Canvas groups, as Talend, Hop and NiFi have them: a named frame around steps
+// that moves and collapses with them. The frame is never stored, only drawn
+// around wherever the steps are, so it cannot drift from them.
+// ---------------------------------------------------------------------------
+{
+    const at = (id: string, x: number, y: number, size?: { width: number; height: number }) =>
+        ({ id, position: { x, y }, data: {}, ...(size ? { measured: size } : {}) }) as unknown as Node;
+    // A is measured; B has not been yet and is taken as 300 x 160.
+    const nodes = [at('a', 100, 100, { width: 200, height: 100 }), at('b', 400, 250), at('c', 900, 0)];
+    const g: PipelineGroup = { id: 'g', label: 'Extract', members: ['a', 'b'] };
+    check(
+        'groups: a frame holds its steps with room for its header',
+        JSON.stringify(frameRect(g, nodes)) === JSON.stringify({ x: 76, y: 40, width: 648, height: 394 }),
+        JSON.stringify(frameRect(g, nodes)),
+    );
+    check(
+        'groups: a collapsed frame keeps its corner and shrinks to a card',
+        JSON.stringify(frameRect({ ...g, collapsed: true }, nodes)) === JSON.stringify({ x: 76, y: 40, width: 240, height: 64 }),
+        JSON.stringify(frameRect({ ...g, collapsed: true }, nodes)),
+    );
+    check('groups: a group none of whose steps are on the canvas has no frame', frameRect({ ...g, members: ['gone'] }, nodes) === null, 'drew a frame');
+    check(
+        'groups: a frame fits a step at the size the canvas measured it',
+        JSON.stringify(frameRect({ ...g, members: ['a'] }, nodes)) === JSON.stringify({ x: 76, y: 40, width: 248, height: 184 }),
+        JSON.stringify(frameRect({ ...g, members: ['a'] }, nodes)),
+    );
+
+    const moved = memberMoves(g, nodes, { x: 176, y: 90 }, new Set());
+    check(
+        'groups: dragging a frame moves every step in it by the same amount',
+        JSON.stringify(moved) === JSON.stringify([{ id: 'a', position: { x: 200, y: 150 } }, { id: 'b', position: { x: 500, y: 300 } }]),
+        JSON.stringify(moved),
+    );
+    const once = memberMoves(g, nodes, { x: 176, y: 90 }, new Set(['a']));
+    check(
+        'groups: a step already being dragged with the frame is not moved twice',
+        JSON.stringify(once.map(m => m.id)) === '["b"]',
+        JSON.stringify(once),
+    );
+
+    const two: PipelineGroup[] = [g, { id: 'h', label: 'Load', color: 'blue', members: ['c'] }];
+    const regrouped = groupNodes(two, ['b', 'c'], 'Clean', 'k');
+    check(
+        'groups: grouping takes the steps out of the groups they were in',
+        JSON.stringify(regrouped.map(x => [x.id, x.members])) === JSON.stringify([['g', ['a']], ['k', ['b', 'c']]]),
+        JSON.stringify(regrouped),
+    );
+    check(
+        'groups: a new group takes a colour no other group has',
+        groupNodes([{ ...g, color: 'orange' }], ['c'], 'New', 'n').find(x => x.id === 'n')?.color === 'blue',
+        JSON.stringify(groupNodes([{ ...g, color: 'orange' }], ['c'], 'New', 'n')),
+    );
+    check('groups: grouping nothing changes nothing', groupNodes(two, [], 'x', 'y') === two, 'made a group of nothing');
+    const out = ungroupNode(two, 'c');
+    check('groups: taking out a group\'s last step drops the group', JSON.stringify(out.map(x => x.id)) === '["g"]', JSON.stringify(out));
+
+    const kept = new Set(['a', 'b', 'c']);
+    check('groups: pruning with every step there returns the same groups', pruneGroups(two, kept) === two, 'copied unchanged groups');
+    const pruned = pruneGroups(two, new Set(['a']));
+    check(
+        'groups: a deleted step leaves its group, and an emptied group goes',
+        JSON.stringify(pruned.map(x => [x.id, x.members])) === JSON.stringify([['g', ['a']]]),
+        JSON.stringify(pruned),
+    );
+
+    const folded: PipelineGroup[] = [{ ...g, collapsed: true }];
+    const hidden = hiddenSteps(folded);
+    check('groups: the steps of a collapsed group are hidden, and only those', hidden.get('a') === 'g' && hidden.get('b') === 'g' && !hidden.has('c'), JSON.stringify([...hidden]));
+    const e = (id: string, source: string, target: string) =>
+        ({ id, source, target, sourceHandle: 'main', targetHandle: 'main', data: { connectionType: 'main' } }) as Edge;
+    const shown = edgesForDisplay([e('inside', 'a', 'b'), e('out', 'b', 'c'), e('in', 'c', 'a'), e('free', 'c', 'd')], folded);
+    const byId = new Map(shown.map(x => [x.id, x]));
+    check('groups: a link inside a collapsed group is not drawn', !byId.has('inside') && !byId.has('group-edge:inside'), JSON.stringify(shown.map(x => x.id)));
+    const outward = byId.get('group-edge:out');
+    check(
+        'groups: a link leaving a collapsed group is drawn from its frame',
+        outward?.source === 'g' && outward.sourceHandle === 'group-out' && outward.target === 'c' && outward.targetHandle === 'main',
+        JSON.stringify(outward),
+    );
+    const inward = byId.get('group-edge:in');
+    check(
+        'groups: a link entering a collapsed group is drawn to its frame',
+        inward?.target === 'g' && inward.targetHandle === 'group-in' && inward.source === 'c',
+        JSON.stringify(inward),
+    );
+    check('groups: a link drawn to a frame cannot be selected or deleted as if it were the real one', outward?.selectable === false && outward?.deletable === false, JSON.stringify(outward));
+    check('groups: links outside any collapsed group are untouched', byId.get('free') !== undefined, JSON.stringify(shown.map(x => x.id)));
+    const open = [e('inside', 'a', 'b')];
+    check('groups: an expanded group changes no link', edgesForDisplay(open, [g]) === open, 'rewrote links of an open group');
+
+    // A group is a step of the undo history of its own.
+    const timers = new Map<number, () => void>();
+    let next = 0;
+    const timer = (fn: () => void) => {
+        const id = next++;
+        timers.set(id, fn);
+        return () => {
+            timers.delete(id);
+        };
+    };
+    const withGroups = (groups: PipelineGroup[]): CanvasSnapshot =>
+        ({ nodes: [], edges: [], groups }) as unknown as CanvasSnapshot;
+    const isStep = (from: CanvasSnapshot, to: CanvasSnapshot) => {
+        timers.clear();
+        const h = new UndoHistory('a', from, timer, () => {});
+        h.observe('a', from);
+        h.observe('a', to);
+        for (const [id, fn] of [...timers]) {
+            timers.delete(id);
+            fn();
+        }
+        return h.undo() === from;
+    };
+    check('groups: making a group is an undo step', isStep(withGroups([]), withGroups([g])), 'undo did not take the group away');
+    check('groups: renaming a group is an undo step', isStep(withGroups([g]), withGroups([{ ...g, label: 'Read' }])), 'undo did not restore the name');
+    check('groups: collapsing a group is an undo step', isStep(withGroups([g]), withGroups([{ ...g, collapsed: true }])), 'undo did not expand it');
+}
+
+// ---------------------------------------------------------------------------
+// After a run, a link shows the rows that went down it. A link from `main`
+// carries its step's own preview; a reject, filter or switch-case port sends
+// other rows, which the run reports per port. A breakpoint is a condition on a
+// link, and setting or clearing one must leave the rest of the link alone.
+// ---------------------------------------------------------------------------
+{
+    const own = { node_id: 'f', columns: [], rows: [{ id: 1 }] };
+    const refused = { node_id: 'f', port: 'reject', columns: [], rows: [{ id: 2 }] };
+    const result = {
+        status: 'ok',
+        duration_ms: 1,
+        nodes: {},
+        preview: [own, { node_id: 'k', columns: [], rows: [] }],
+        link_previews: [refused],
+    } as unknown as RunResult;
+    check('links: an edge with no handle leaves from main', linkPort({ sourceHandle: undefined }) === 'main' && linkPort({ sourceHandle: 'reject' }) === 'reject', 'wrong port');
+    check('links: a main link shows its step\'s own rows', linkRows(result, { source: 'f', sourceHandle: 'main' }) === own, JSON.stringify(linkRows(result, { source: 'f', sourceHandle: 'main' })));
+    check('links: a reject link shows the rows its port sent', linkRows(result, { source: 'f', sourceHandle: 'reject' }) === refused, JSON.stringify(linkRows(result, { source: 'f', sourceHandle: 'reject' })));
+    check('links: a port the run kept nothing for has no rows', linkRows(result, { source: 'f', sourceHandle: 'case_1' }) === null, 'invented rows');
+    check('links: before any run there are no rows', linkRows(null, { source: 'f', sourceHandle: 'main' }) === null, 'invented rows');
+
+    const edges = [
+        { id: 'e1', source: 'f', target: 'k', data: { connectionType: 'main', label: 'paid', condition: 'x > 1' } },
+        { id: 'e2', source: 'k', target: 'z', data: { connectionType: 'main' } },
+    ] as Edge[];
+    const set = withBreakpoint(edges, 'e1', '  amount < 0 ');
+    const data = set[0].data as Record<string, unknown>;
+    check(
+        'links: a breakpoint is set on its link, trimmed, and the rest of the link is kept',
+        data.breakpoint === 'amount < 0' && data.label === 'paid' && data.condition === 'x > 1' && data.connectionType === 'main',
+        JSON.stringify(data),
+    );
+    check('links: the other links are untouched', set[1] === edges[1], 'rewrote another link');
+    const cleared = withBreakpoint(set, 'e1', '   ');
+    check(
+        'links: a blank condition takes the breakpoint off',
+        !('breakpoint' in (cleared[0].data as Record<string, unknown>)) && (cleared[0].data as Record<string, unknown>).label === 'paid',
+        JSON.stringify(cleared[0].data),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The recycle bin: a removed item keeps its file and its place in the tree, and
+// what was removed together goes back together.
+// ---------------------------------------------------------------------------
+{
+    const at = (h: number) => `2026-11-12T${String(h).padStart(2, '0')}:00:00.000Z`;
+    const folder = { id: 'f1', name: 'Sales', type: 'folder', parentId: 'root' };
+    const pipe = { id: 'p1', name: 'Orders', type: 'pipeline', parentId: 'f1' };
+    const dive = { id: 'd1', name: 'Look', type: 'dive', parentId: 'root', payload: { big: true } };
+    const a = trashEntry(folder, '100', at(10), null, null);
+    const b = trashEntry(pipe, '100', at(10), 'pipelines/p1.json', '{"nodes":[]}');
+    const c = trashEntry(dive, '200', at(11), 'dives/d1.json', '{}');
+    check('bin: an entry keeps the tree fields, not the in-memory payload', !('payload' in c.item) && c.item.name === 'Look', JSON.stringify(c.item));
+    check('bin: an entry file is named by batch then id', trashFileName('100', 'p1') === '100__p1.json', trashFileName('100', 'p1'));
+    const batches = batchesOf([b, a, c]);
+    check('bin: the newest batch comes first', batches.map(x => x.batch).join() === '200,100', JSON.stringify(batches.map(x => x.batch)));
+    check(
+        'bin: a deleted folder heads its batch and what was in it does not',
+        batches[1]?.heads.map(h => h.id).join() === 'f1' && batches[1]?.entries.length === 2,
+        JSON.stringify(batches[1]),
+    );
+    check('bin: a batch says what it holds', describeBatch(batches[1]) === 'folder "Sales" and 1 nested item', describeBatch(batches[1]));
+    check('bin: a single item is named on its own', describeBatch(batches[0]) === 'dive "Look"', describeBatch(batches[0]));
+    const project = { id: 'root', name: 'Project', type: 'project', parentId: null };
+    const back = restoredRepo([project], [a, b]);
+    check(
+        'bin: a restored folder goes back where it was, with its contents inside it',
+        back.find(i => i.id === 'f1')?.parentId === 'root' && back.find(i => i.id === 'p1')?.parentId === 'f1',
+        JSON.stringify(back),
+    );
+    const orphan = trashEntry({ id: 'p2', name: 'X', type: 'pipeline', parentId: 'gone' }, '300', at(12), 'pipelines/p2.json', '{}');
+    check(
+        'bin: an item whose folder is gone goes back under the project',
+        restoredRepo([project], [orphan]).find(i => i.id === 'p2')?.parentId === 'root',
+        JSON.stringify(restoredRepo([project], [orphan])),
+    );
+    check('bin: restoring what is already there adds nothing', restoredRepo(back, [a, b]).length === back.length, JSON.stringify(restoredRepo(back, [a, b])));
+}
+
+// ---------------------------------------------------------------------------
+// A Sub-flow node's ports are the ports its pipeline declares, by name.
+// ---------------------------------------------------------------------------
+{
+    const sub = {
+        nodes: [
+            { data: { componentId: 'ctl.subflow.in', properties: { port: 'orders' } } },
+            { data: { componentId: 'ctl.subflow.in', properties: {} } },
+            { data: { componentId: 'xf.filter', properties: { predicate: 'x > 1' } } },
+            { data: { componentId: 'ctl.subflow.out', properties: { port: ' big ' } } },
+        ],
+    };
+    const ports = subflowPorts(sub);
+    check(
+        'subflow: an input or output is named by its port, "main" when unset, trimmed',
+        JSON.stringify(ports) === JSON.stringify({ inputs: ['orders', 'main'], outputs: ['big'] }),
+        JSON.stringify(ports),
+    );
+    check('subflow: a pipeline not loaded offers no ports', subflowPorts(undefined) === null, String(subflowPorts(undefined)));
+}
+
+// ---------------------------------------------------------------------------
+// Save as sub-flow: the selection moves out, and one Sub-flow node, wired to
+// named ports, takes its place.
+// ---------------------------------------------------------------------------
+{
+    const n = (id: string, componentId: string, x: number) => ({ id, type: 'transform', position: { x, y: 0 }, data: { label: id, componentId, properties: {} } });
+    const e = (id: string, source: string, target: string, targetHandle = 'main', kind = 'main') => ({
+        id, source, target, sourceHandle: 'main', targetHandle, data: { connectionType: kind },
+    });
+    const pipeline = {
+        nodes: [n('a', 'src.csv', 0), n('x', 'src.csv', 0), n('b', 'xf.join.inner', 300), n('c', 'xf.addcol', 600), n('d', 'snk.csv', 900), n('f', 'snk.csv', 900)],
+        edges: [e('e1', 'a', 'b'), e('e2', 'x', 'b', 'lookup', 'lookup'), e('e3', 'b', 'c'), e('e4', 'c', 'd'), e('e5', 'c', 'f')],
+    };
+    const got = extractSubflow(pipeline, ['b', 'c'], 'p_sub');
+    const sub = got?.subflow;
+    const caller = got?.caller;
+    const ports = (cid: string) => (sub?.nodes ?? []).filter(x => x.data.componentId === cid).map(x => x.data.properties?.port);
+    check('subflow-extract: one input per outside upstream, "main" first', JSON.stringify(ports('ctl.subflow.in')) === '["main","in_2"]', JSON.stringify(ports('ctl.subflow.in')));
+    check('subflow-extract: one output for a step feeding the outside, however many links', JSON.stringify(ports('ctl.subflow.out')) === '["main"]', JSON.stringify(ports('ctl.subflow.out')));
+    const lookupIn = (sub?.edges ?? []).find(x => x.target === 'b' && x.targetHandle === 'lookup');
+    check('subflow-extract: an input keeps the port it fed inside, a lookup stays a lookup', lookupIn?.data?.connectionType === 'lookup', JSON.stringify(lookupIn));
+    check('subflow-extract: the selected steps and their own link move', ['b', 'c'].every(id => sub?.nodes.some(x => x.id === id)) && (sub?.edges ?? []).some(x => x.id === 'e3'), JSON.stringify(sub?.edges));
+    const call = caller?.nodes.find(x => x.data.componentId === 'ctl.subflow');
+    check('subflow-extract: the selection leaves the caller and a Sub-flow node names the new pipeline', !!call && call.data.properties?.subflowRef === 'p_sub' && !caller?.nodes.some(x => x.id === 'b' || x.id === 'c'), JSON.stringify(caller?.nodes.map(x => x.id)));
+    const into = (caller?.edges ?? []).filter(x => x.target === call?.id).map(x => `${x.source}>${x.targetHandle}`).sort();
+    check('subflow-extract: each outside upstream is wired to its port', JSON.stringify(into) === '["a>main","x>in_2"]', JSON.stringify(into));
+    const from = (caller?.edges ?? []).filter(x => x.source === call?.id).map(x => `${x.sourceHandle}>${x.target}`).sort();
+    check('subflow-extract: every outside step the selection fed is fed from the output', JSON.stringify(from) === '["main>d","main>f"]', JSON.stringify(from));
+    check('subflow-extract: nothing selected changes nothing', extractSubflow(pipeline, [], 'p') === null, 'not null');
+}
+
+// ---------------------------------------------------------------------------
+// A run reads a sub-flow from its file, as it reads a Run Job's child: the
+// picker stores a pipeline id, and the engine reads a path.
+// ---------------------------------------------------------------------------
+{
+    const repo = [{ id: 'p_sub', name: 'Clean orders', type: 'pipeline', parentId: 'pipelines' } as RepoItem];
+    const ref = resolveForRun([node('c', 'ctl.subflow', { subflowRef: 'p_sub' })], repo, 'C:/ws')[0].data.properties?.subflowRef;
+    check("subflow: a run turns the sub-flow's id into its file, as for Run Job", ref === 'C:/ws/pipelines/p_sub.json', String(ref));
+}
+
+// ---------------------------------------------------------------------------
+// A sub-flow may read its own rows and take none in, so a Sub-flow node with
+// nothing wired into it is not flagged: the engine says which port is unwired.
+// ---------------------------------------------------------------------------
+{
+    const codes = validatePipeline([node('c', 'ctl.subflow', { subflowRef: 'p_sub' })], []).issues.map(i => i.code);
+    check('subflow: a Sub-flow node with no upstream is not flagged as missing one', !codes.includes('missing-required-input'), codes.join(','));
+}
+
+// ---------------------------------------------------------------------------
+// A run names a sub-flow's steps <node>__<step>; the run panel shows them as
+// the engine labels them, "<node> / <step>", nested sub-flows included.
+// ---------------------------------------------------------------------------
+{
+    const step = (id: string, componentId: string, label: string, properties: Record<string, unknown> = {}) => ({
+        id, data: { label, componentId, properties },
+    });
+    const pipelines: Record<string, { nodes: ReturnType<typeof step>[] }> = {
+        p_outer: { nodes: [step('in', 'ctl.subflow.in', 'In'), step('tidy', 'xf.filter', 'Tidy'),
+                           step('inner', 'ctl.subflow', 'Inner', { subflowRef: 'p_inner' }), step('out', 'ctl.subflow.out', 'Out')] },
+        p_inner: { nodes: [step('in', 'ctl.subflow.in', 'In'), step('dbl', 'xf.addcol', 'Double'), step('out', 'ctl.subflow.out', 'Out')] },
+    };
+    const labels = subflowStepLabels([step('call', 'ctl.subflow', 'Clean', { subflowRef: 'p_outer' })], id => pipelines[id]);
+    check(
+        'subflow-labels: steps, a nested call and its steps are named as the engine names them; boundaries are not steps',
+        JSON.stringify(labels) === JSON.stringify({
+            call__tidy: 'Clean / Tidy', call__inner: 'Clean / Inner', call__inner__dbl: 'Clean / Inner / Double',
+        }),
+        JSON.stringify(labels),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #256: a saved HTTP transport can be made in the editor, with every field the
+// engine flattens onto a node from it. Nodes offered a picker for one and the
+// engine merged it, but no connection type created one.
+// ---------------------------------------------------------------------------
+{
+    const secrets = readFileSync(resolve(__FRONTEND_DIR__, '../crates/duckle-secrets/src/lib.rs'), 'utf8');
+    const merge = secrets.slice(secrets.indexOf('fn resolve_transport_ref'), secrets.indexOf('fn merge_rest_connection'));
+    const read = [...merge.matchAll(/\("([A-Za-z]+)", "http[A-Za-z]+"\)/g)].map(m => m[1]).sort();
+    const offered = [...((CONNECTION_TYPES.find(t => t.kind === 'http')?.fields ?? []) as string[])].sort();
+    check('http transport: the engine merge was found', read.includes('proxy'), `read ${JSON.stringify(read)}`);
+    check(
+        'http transport: the editor makes one, offering exactly what the engine reads',
+        JSON.stringify(offered) === JSON.stringify(read),
+        `offered ${JSON.stringify(offered)}, read ${JSON.stringify(read)}`,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #364: a source's schema is filled from its first run and then kept, so one
+// taken from an earlier query or driver stayed: an ADBC node first run against
+// DuckDB kept `ID int32` after it moved to ClickHouse. Its Preview headed the
+// run's rows with that column, so every cell showed empty.
+// ---------------------------------------------------------------------------
+{
+    const col = (name: string, type: Column['type'] = 'string'): Column => ({ name, type }) as Column;
+    const ran = [col('SHOP_AREA'), col('DATE_ID', 'timestamp'), col('Daily_Order', 'int64')];
+    const names = (cs: Column[]) => JSON.stringify(cs.map(c => `${c.name}:${c.type}`));
+    check(
+        '#364: a declared schema sharing no column with the run gives way to what ran',
+        names(schemaAfterRun('src.adbc', [col('ID', 'int32')], ran)) === names(ran),
+        names(schemaAfterRun('src.adbc', [col('ID', 'int32')], ran)),
+    );
+    // Named in another case than the run's DATE_ID: DuckDB matches names that way.
+    const curated = [col('Date_Id', 'date')];
+    check(
+        '#364: a declared schema that names a column the run returned is still kept (#18)',
+        names(schemaAfterRun('src.csv', curated, ran)) === names(curated),
+        names(schemaAfterRun('src.csv', curated, ran)),
+    );
+    check(
+        '#364: a source with nothing declared takes the run',
+        names(schemaAfterRun('src.adbc', [], ran)) === names(ran) &&
+            names(schemaAfterRun('src.adbc', undefined, ran)) === names(ran),
+        names(schemaAfterRun('src.adbc', [], ran)),
+    );
+    check(
+        '#364: a transform takes the run whatever it held',
+        names(schemaAfterRun('xf.filter', curated, ran)) === names(ran),
+        names(schemaAfterRun('xf.filter', curated, ran)),
+    );
+    const heads = (hasOwnRows: boolean, declared: Column[]) =>
+        names(previewColumns({ schemaSource: 'declared', hasOwnRows, ran, output: declared, declared, upstream: [] }));
+    check('#364: the run rows are headed with the run columns', heads(true, [col('ID', 'int32')]) === names(ran), heads(true, [col('ID', 'int32')]));
+    check(
+        '#364: before a run the declared columns head the preview',
+        names(previewColumns({ schemaSource: 'declared', hasOwnRows: false, ran: undefined, output: [], declared: [col('ID')], upstream: [] })) ===
+            names([col('ID')]),
+        'declared ID expected',
+    );
+    check(
+        '#364: an upstream-schema node keeps heading its rows with its output',
+        names(previewColumns({ schemaSource: 'upstream', hasOwnRows: true, ran, output: [col('x')], declared: [], upstream: [col('y')] })) ===
+            names([col('x')]),
+        'output x expected',
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #372: tiles under a map line up with its shapes only when both are in Web
+// Mercator and each tile is the one an XYZ server numbers for that ground.
+// ---------------------------------------------------------------------------
+{
+    const near = (a: number, b: number, eps = 1e-9) => Math.abs(a - b) < eps;
+    const [x0, y0] = toMercator([0, 0]);
+    check('#372: 0°, 0° is the middle of the Mercator square', near(x0, 0.5) && near(y0, 0.5), `${x0}, ${y0}`);
+    const [xw, yn] = toMercator([-180, 89]);
+    check('#372: 180°W at a latitude past the square is its north-west corner', near(xw, 0) && near(yn, 1, 1e-9), `${xw}, ${yn}`);
+    const [lx, ly] = toMercator([-0.1278, 51.5074]);
+    const at10 = [Math.floor(lx * 1024), Math.floor((1 - ly) * 1024)];
+    check('#372: London is in tile 10/511/340, as XYZ servers number it', at10[0] === 511 && at10[1] === 340, JSON.stringify(at10));
+    const back = fromMercator(toMercator([12.5, -33.9]));
+    check('#372: fromMercator undoes toMercator', near(back[0], 12.5) && near(back[1], -33.9), JSON.stringify(back));
+
+    // The whole square fitted in 512 x 512 is zoom 1: four tiles of 256 px.
+    const square = fitView({ minX: 0, minY: 0, maxX: 1, maxY: 1 }, 512, 512, 0, false);
+    const tiles = tilesFor(square, 512, 512);
+    check('#372: the square in 512 px is four zoom-1 tiles of 256 px', tiles.length === 4 && tiles.every(t => t.z === 1 && near(t.size, 256)), JSON.stringify(tiles));
+    const nw = tiles.find(t => t.x === 0 && t.y === 0);
+    check('#372: tile 1/0/0 is the north-west one, at the top left', !!nw && near(nw.sx, 0) && near(nw.sy, 0), JSON.stringify(nw));
+    const se = tiles.find(t => t.x === 1 && t.y === 1);
+    check('#372: tile 1/1/1 is the south-east one, at 256, 256', !!se && near(se.sx, 256) && near(se.sy, 256), JSON.stringify(se));
+    // Zoomed in on the north-east quarter, only its own tiles are fetched.
+    const quarter = tilesFor(fitView({ minX: 0.5, minY: 0.5, maxX: 1, maxY: 1 }, 512, 512, 0, false), 512, 512);
+    check(
+        '#372: a view of one quarter fetches that quarter at zoom 2',
+        quarter.length === 4 && quarter.every(t => t.z === 2 && t.x >= 2 && t.y <= 1),
+        JSON.stringify(quarter.map(t => `${t.z}/${t.x}/${t.y}`)),
+    );
+
+    check(
+        '#372: a template is filled with z, x and y',
+        tileUrl('https://t.example/{z}/{x}/{y}.png', { z: 3, x: 4, y: 5, sx: 0, sy: 0, size: 256 }) === 'https://t.example/3/4/5.png',
+        tileUrl('https://t.example/{z}/{x}/{y}.png', { z: 3, x: 4, y: 5, sx: 0, sy: 0, size: 256 }),
+    );
+    check(
+        '#372: only an http(s) template naming z, x and y is used',
+        usableTileUrl('https://t.example/{z}/{x}/{y}.png') &&
+            !usableTileUrl('t.example/{z}/{x}/{y}.png') &&
+            !usableTileUrl('https://t.example/{z}/{x}.png'),
+        'usableTileUrl',
+    );
+    const moved = mapPositions(
+        { type: 'GeometryCollection', geometries: [{ type: 'Point', coordinates: [0, 0] }, { type: 'MultiPolygon', coordinates: [[[[0, 0], [1, 1]]]] }] },
+        ([x, y]) => [x + 1, y + 2],
+    );
+    check(
+        '#372: every position of a shape is moved',
+        JSON.stringify(moved) ===
+            JSON.stringify({ type: 'GeometryCollection', geometries: [{ type: 'Point', coordinates: [1, 2] }, { type: 'MultiPolygon', coordinates: [[[[1, 2], [2, 3]]]] }] }),
+        JSON.stringify(moved),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The frontend's supply-chain gate (scripts/audit-gate.mjs): npm audit at high,
+// minus an advisory skipped while it has no fix. npm audit keeps no ignore list,
+// so the gate judges its JSON. The reports are npm's own (2026-11-18), cut to
+// what the gate reads: GHSA-fc5q-39xc-vjpf against picomatch <= 4.0.7, which has
+// no patched release, and four packages flagged only for depending on it.
+// ---------------------------------------------------------------------------
+{
+    type Vuln = { name: string; severity: string; via: unknown[]; fixAvailable: unknown };
+    const advisory = {
+        source: 1247710,
+        name: 'picomatch',
+        dependency: 'picomatch',
+        title: 'picomatch vulnerable to ReDoS through single-branch repeated extglobs',
+        url: 'https://github.com/advisories/GHSA-fc5q-39xc-vjpf',
+        severity: 'high',
+        range: '<=4.0.7',
+    };
+    const toVite627 = { name: 'vite', version: '6.2.7', isSemVerMajor: true };
+    const recorded = (): { auditReportVersion: number; vulnerabilities: Record<string, Vuln> } => ({
+        auditReportVersion: 2,
+        vulnerabilities: {
+            '@vitejs/plugin-react': {
+                name: '@vitejs/plugin-react',
+                severity: 'high',
+                via: ['vite'],
+                fixAvailable: { name: '@vitejs/plugin-react', version: '5.2.0', isSemVerMajor: true },
+            },
+            fdir: { name: 'fdir', severity: 'high', via: ['picomatch'], fixAvailable: true },
+            picomatch: { name: 'picomatch', severity: 'high', via: [advisory], fixAvailable: toVite627 },
+            tinyglobby: { name: 'tinyglobby', severity: 'high', via: ['fdir', 'picomatch'], fixAvailable: true },
+            vite: { name: 'vite', severity: 'high', via: ['picomatch', 'tinyglobby'], fixAvailable: toVite627 },
+        },
+    });
+    const failed = (report: unknown): string[] => judgeAudit(report).failures;
+    const other = { ...advisory, title: 'another advisory', url: 'https://github.com/advisories/GHSA-aaaa-bbbb-cccc' };
+
+    const today = recorded();
+    check('audit: the picomatch ReDoS is skipped while it has no fix', failed(today).length === 0, `failures: ${JSON.stringify(failed(today))}`);
+    const fixed = recorded();
+    fixed.vulnerabilities.picomatch.fixAvailable = true;
+    check('audit: the skip ends once npm audit fix can fix it', failed(fixed).length === 1, `failures: ${JSON.stringify(failed(fixed))}`);
+    const minor = recorded();
+    minor.vulnerabilities.picomatch.fixAvailable = { name: 'vite', version: '8.4.0', isSemVerMajor: false };
+    check(
+        'audit: ... or once a minor update of what pulls it in can',
+        failed(minor).length === 1,
+        `failures: ${JSON.stringify(failed(minor))}`,
+    );
+    const critical = recorded();
+    critical.vulnerabilities.vite.via.push({ ...other, severity: 'critical' });
+    check('audit: any other high or critical advisory still fails', failed(critical).length === 1, `failures: ${JSON.stringify(failed(critical))}`);
+    const moderate = recorded();
+    moderate.vulnerabilities.vite.via.push({ ...other, severity: 'moderate' });
+    check(
+        'audit: a moderate advisory fails nothing, as at --audit-level=high',
+        failed(moderate).length === 0,
+        `failures: ${JSON.stringify(failed(moderate))}`,
+    );
+    const noReport = [null, { error: { code: 'ENOLOCK', summary: 'This command requires an existing lockfile.' } }];
+    check(
+        'audit: no report fails the gate, never passes it',
+        noReport.every(r => failed(r).length === 1),
+        `failures: ${JSON.stringify(noReport.map(failed))}`,
+    );
+}
+
+// The swarm view is a fold over the events duckle-mcp prints: replay a run.
+{
+    const play = (events: SwarmEvent[]) => events.reduce(applySwarmEvent, initialSwarmState());
+    const crew = [
+        { id: 'scout', name: 'Scout', stage: 'discover' as const },
+        { id: 'profiler', name: 'Profiler', stage: 'discover' as const },
+        { id: 'builder', name: 'Builder', stage: 'build' as const },
+        { id: 'tester', name: 'Tester', stage: 'test' as const },
+        { id: 'fixer', name: 'Fixer', stage: 'repair' as const },
+    ];
+    const start: SwarmEvent = { type: 'started', goal: 'g', pipelineId: 'swarm_g', model: 'm', agents: crew };
+    const run = play([
+        start,
+        { type: 'stage', stage: 'test', agents: ['tester'] },
+        { type: 'agent', agent: 'tester', state: 'working' },
+        { type: 'tool', agent: 'tester', id: 't1', name: 'run_pipeline', input: {} },
+        { type: 'toolResult', agent: 'tester', id: 't1', name: 'run_pipeline', ok: true, ms: 40, preview: '' },
+        { type: 'agent', agent: 'tester', state: 'done', summary: 'gate failed', verdict: 'fail' },
+        { type: 'stage', stage: 'repair', agents: ['fixer'] },
+        { type: 'agent', agent: 'fixer', state: 'working' },
+        { type: 'agent', agent: 'fixer', state: 'done', summary: 'fixed' },
+        { type: 'stage', stage: 'test', agents: ['tester'] },
+        { type: 'agent', agent: 'tester', state: 'working' },
+        { type: 'tool', agent: 'tester', id: 't2', name: 'run_pipeline', input: { target: 'n2' } },
+    ]);
+    check(
+        'swarm: a tester called back after a fix gets a second stint, and its call lands there',
+        run.stints.length === 3 &&
+            run.stints[0].verdict === 'fail' &&
+            run.stints[0].tools.length === 1 &&
+            run.stints[0].tools[0].state === 'ok' &&
+            run.stints[2].agent === 'tester' &&
+            run.stints[2].tools.length === 1 &&
+            run.stints[2].tools[0].about === 'to n2' &&
+            run.toolCalls === 2,
+        JSON.stringify(run.stints),
+    );
+    check(
+        'swarm: a stage that runs again is active again, and the one it follows is done',
+        run.stage === 'test' && run.stages.test === 'active' && run.stages.repair === 'done',
+        JSON.stringify(run.stages),
+    );
+
+    // Two agents of one stage work at once: each keeps its own stream.
+    const side = play([
+        start,
+        { type: 'stage', stage: 'discover', agents: ['scout', 'profiler'] },
+        { type: 'agent', agent: 'scout', state: 'working' },
+        { type: 'agent', agent: 'profiler', state: 'working' },
+        { type: 'thinking', agent: 'scout', text: 'look at ' },
+        { type: 'text', agent: 'profiler', text: 'Profiling.' },
+        { type: 'text', agent: 'scout', text: 'Lost' },
+        { type: 'retry', agent: 'scout', reason: 'overloaded' },
+        { type: 'thinking', agent: 'scout', text: 'files' },
+        { type: 'text', agent: 'scout', text: 'Reading.' },
+    ]);
+    const scout = side.stints.find(s => s.agent === 'scout');
+    const profiler = side.stints.find(s => s.agent === 'profiler');
+    check(
+        'swarm: agents working side by side keep their own streams, and a retry clears only its own',
+        scout?.thinking === 'files' && scout?.text === 'Reading.' && profiler?.text === 'Profiling.' && working(side).length === 2,
+        JSON.stringify(side.stints),
+    );
+
+    const built = play([
+        start,
+        {
+            type: 'pipeline',
+            id: 'swarm_g',
+            name: 'G',
+            doc: {
+                nodes: [
+                    { id: 'a', data: { componentId: 'src.csv' } },
+                    { id: 'b', data: { componentId: 'qa.unique' } },
+                    { id: 'c', data: { componentId: 'qa.notnull' } },
+                    { id: 'd', data: { componentId: 'snk.parquet' } },
+                ],
+                edges: [],
+            },
+        },
+        { type: 'run', status: 'ok', nodes: { a: { rows: 1200 }, b: { rows: 412 }, d: { rows: 412 } } },
+        { type: 'run', status: 'error', nodes: { a: { status: 'error' } } },
+    ]);
+    check(
+        'swarm: steps and gates are counted from the document, rows from the last good run',
+        built.nodeCount === 4 && built.gateCount === 2 && built.rows === 1200 && built.runs === 2 && built.lastRun === 'error',
+        JSON.stringify({ n: built.nodeCount, g: built.gateCount, rows: built.rows, runs: built.runs, last: built.lastRun }),
+    );
+
+    const done = play([
+        start,
+        { type: 'stage', stage: 'build', agents: ['builder'] },
+        { type: 'agent', agent: 'builder', state: 'working' },
+        { type: 'finished', ok: true, summary: 's' },
+    ]);
+    check(
+        'swarm: finishing marks the last stage done',
+        done.phase === 'finished' && done.stages.build === 'done' && done.finished?.ok === true,
+        JSON.stringify({ phase: done.phase, stages: done.stages }),
+    );
+
+    // A swarm process that dies mid-turn sends no agent event: the run's end must
+    // still settle the agent it cut off, or the view shows it working forever.
+    const died = play([
+        start,
+        { type: 'stage', stage: 'build', agents: ['builder'] },
+        { type: 'agent', agent: 'builder', state: 'working' },
+        { type: 'finished', ok: false, stopped: false, summary: 'The swarm ended without finishing.' },
+    ]);
+    check(
+        'swarm: a run that ends while an agent works leaves nobody working',
+        working(died).length === 0 &&
+            died.agents.builder === 'failed' &&
+            died.stints.every(t => t.state !== 'working'),
+        JSON.stringify({ agents: died.agents, stints: died.stints.map(t => [t.agent, t.state]) }),
+    );
+
+    check(
+        'swarm: a chip names what the call was about, without the folder',
+        aboutCall('inspect_source', { path: '${workspace}/data/raw/orders.csv' }) === 'raw/orders.csv' &&
+            aboutCall('create_pipeline', { pipeline: { nodes: [1, 2, 3] } }) === '3 nodes' &&
+            aboutCall('get_component_schema', { componentId: 'qa.unique' }) === 'qa.unique' &&
+            aboutCall('list_components', {}) === 'all',
+        aboutCall('inspect_source', { path: '${workspace}/data/raw/orders.csv' }),
+    );
+
+    // The crew: any number, but somebody must build, and ids stay unique.
+    const noBuilder = DEFAULT_CREW.filter(a => a.stage !== 'build');
+    check(
+        'swarm: a crew with no Build agent is refused before launch',
+        crewProblem(noBuilder) !== null && crewProblem(DEFAULT_CREW) === null,
+        String(crewProblem(noBuilder)),
+    );
+    const grown = [...DEFAULT_CREW, { id: 'pii-guardian', name: 'PII Guardian', stage: 'review' as const, brief: '' }];
+    check(
+        'swarm: a new agent gets an id the crew does not have yet',
+        newAgentId(grown, 'PII Guardian') === 'pii-guardian-2' && newAgentId(grown, '!!!') === 'agent',
+        newAgentId(grown, 'PII Guardian'),
+    );
+
+    // Seating: the default six sit where the first swarm view had them; a big
+    // crew shares the orbit in stage order with smaller orbs, unnamed at rest.
+    const six = seatsOf(DEFAULT_CREW);
+    check(
+        'swarm: the default crew sits at the first view’s six places, full size and named',
+        JSON.stringify(six.map(s => [s.id, s.deg])) ===
+            JSON.stringify([['scout', 180], ['architect', 240], ['builder', 300], ['tester', 0], ['fixer', 60], ['reviewer', 120]]) &&
+            six.every(s => s.scale === 1 && s.named),
+        JSON.stringify(six.map(s => [s.id, s.deg, s.scale])),
+    );
+    const many = Array.from({ length: 12 }, (_, i) => ({ id: `r${i}`, name: `Reviewer ${i}`, stage: 'review' as const }));
+    const big = seatsOf([...many, { id: 'b', name: 'Builder', stage: 'build' }]);
+    check(
+        'swarm: thirteen agents share the orbit in stage order, smaller and unnamed at rest',
+        big.length === 13 && big[0].id === 'b' && big.every(s => s.scale < 1 && !s.named) && new Set(big.map(s => s.deg)).size === 13,
+        JSON.stringify(big.slice(0, 3)),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// An outdated DuckDB blocks the app until it is upgraded, like a missing one.
+//
+// It used to open the app with a banner the user could dismiss, so an install
+// went on running the DuckDB it first downloaded (#410): 1.5.4 under a Duckle
+// built for 2.0, whose extensions it then could not find.
+// ---------------------------------------------------------------------------
+{
+    const gate = (installed: boolean, outdated: boolean) => engineGateFor({ installed, outdated });
+    check('engine gate: an outdated DuckDB opens the engine setup, not the app', gate(false, true) === 'engine-setup', gate(false, true));
+    check('engine gate: a missing DuckDB opens the engine setup', gate(false, false) === 'engine-setup' && engineGateFor(undefined) === 'engine-setup', gate(false, false));
+    // A DuckDB the user chose through DUCKLE_DUCKDB_BIN reads installed and never outdated (#373).
+    check('engine gate: the pinned DuckDB, or one the user chose, opens the app', gate(true, false) === 'ready', gate(true, false));
 }
 
 if (failures.length) {

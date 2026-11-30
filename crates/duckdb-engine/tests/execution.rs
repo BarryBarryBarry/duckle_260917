@@ -2656,6 +2656,37 @@ fn compiled_sql_redacts_secrets() {
 }
 
 #[test]
+fn compiled_sql_redacts_a_conn_string() {
+    // The same leak through another field: a PostgreSQL or MySQL node given a
+    // whole connection string. The ATTACH carried it verbatim, password and
+    // all, into the Plan tab and the exported script.
+    use duckle_duckdb_engine::compile_pipeline_sql_opts;
+    for (component, conn) in [
+        ("src.postgres", "host=db.example.com dbname=app user=admin password=c0nnstr1ngpw"),
+        ("src.mysql", "mysql://admin:c0nnstr1ngpw@db.example.com:3306/app"),
+    ] {
+        let d = doc(
+            json!([node("s", component, json!({ "connString": conn, "tableName": "orders" }))]),
+            json!([]),
+        );
+        let sql = compile_pipeline_sql_opts(&d, false)
+            .expect("compile_pipeline_sql_opts")
+            .iter()
+            .map(|s| s.sql.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !sql.contains("c0nnstr1ngpw"),
+            "{component}: the password inside connString leaked into compiled SQL: {sql}"
+        );
+        assert!(
+            sql.contains("${DUCKLE_CONN_STRING}"),
+            "{component}: expected a named placeholder in compiled SQL: {sql}"
+        );
+    }
+}
+
+#[test]
 fn run_errors_redact_secrets() {
     // Security regression: DuckDB's postgres ATTACH echoes the full connection
     // string (password included) in connect errors. That raw stderr used to be
@@ -4464,6 +4495,98 @@ fn duckdb_upsert_with_delete_propagation() {
     assert_delete_propagation_result(&out);
 }
 
+/// Seed `sink` with ids 1..3, then send it xf.cdc.diff's changes on the sink's
+/// DEFAULT delete value: 2 renamed, 3 removed (which the diff tags "deleted"),
+/// 4 added. Returns the target read back as CSV.
+fn cdc_diff_into(engine: &DuckdbEngine, dir: &Path, sink: &str, reader: &str, mode: &str) -> String {
+    let previous = write_file(dir, "previous.csv", "id,name\n1,alice\n2,bob\n3,carol\n");
+    let current = write_file(dir, "current.csv", "id,name\n1,alice\n2,BOB\n4,dave\n");
+    let tag = format!("{}-{}", sink.replace('.', "_"), mode);
+    let db = out_path(dir, &format!("target-{tag}.db"));
+    let out = out_path(dir, &format!("after-{tag}.csv"));
+    let seed = engine.execute_pipeline(&doc(
+        json!([
+            node("s", "src.csv", json!({ "path": previous, "hasHeader": true })),
+            node("w", sink, json!({ "database": db, "tableName": "people", "mode": "overwrite" })),
+        ]),
+        json!([main_edge("e", "s", "w")]),
+    ));
+    assert_eq!(seed.status, "ok", "seed {tag}: {:?}", seed.error);
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("cur", "src.csv", json!({ "path": current, "hasHeader": true })),
+            node("prev", "src.csv", json!({ "path": previous, "hasHeader": true })),
+            node("diff", "xf.cdc.diff", json!({ "naturalKey": ["id"], "compareColumns": ["name"] })),
+            node("w", sink, json!({
+                "database": db, "tableName": "people", "mode": mode,
+                "conflictColumns": ["id"], "deleteColumn": "change_type"
+            })),
+        ]),
+        json!([main_edge("e1", "cur", "diff"), lookup_edge("e2", "prev", "diff"), main_edge("e3", "diff", "w")]),
+    ));
+    assert_eq!(r.status, "ok", "{tag} from xf.cdc.diff: {:?}", r.error);
+    let read = engine.execute_pipeline(&doc(
+        json!([
+            node("r", reader, json!({ "database": db, "tableName": "people" })),
+            node("k", "snk.csv", json!({ "path": &out, "hasHeader": true })),
+        ]),
+        json!([main_edge("e", "r", "k")]),
+    ));
+    assert_eq!(read.status, "ok", "read back {tag}: {:?}", read.error);
+    out
+}
+
+#[test]
+fn a_cdc_diff_feed_deletes_through_a_local_sink_on_the_default_value() {
+    // xf.cdc.diff tags a removed row "deleted"; the sinks' default delete value
+    // was only "delete" (DuckLake CDC's tag), so the removed row was upserted as
+    // a row of NULLs instead of deleted.
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    // Upsert only: merge needs the input's columns at plan time, and the diff's
+    // output declares none (the planner says so). Merge's MERGE statement takes
+    // the same flag test, which a_delete_flag_also_matches_the_tag_cdc_diff_gives
+    // checks in the compiled SQL.
+    for (sink, reader, mode) in [("snk.duckdb", "src.duckdb", "upsert"), ("snk.sqlite", "src.sqlite", "upsert")] {
+        let out = cdc_diff_into(&engine, tmp.path(), sink, reader, mode);
+        assert_delete_propagation_result(&out);
+    }
+}
+
+#[test]
+fn diff_summary_counts_what_cdc_diff_tags() {
+    // Diff Summary counted only DuckLake's tags (insert / delete /
+    // update_postimage), so a summary of xf.cdc.diff's changes said 0.
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let previous = write_file(tmp.path(), "previous.csv", "id,name\n1,alice\n2,bob\n3,carol\n");
+    let current = write_file(tmp.path(), "current.csv", "id,name\n1,alice\n2,BOB\n4,dave\n");
+    let out = out_path(tmp.path(), "summary.jsonl");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("cur", "src.csv", json!({ "path": current, "hasHeader": true })),
+            node("prev", "src.csv", json!({ "path": previous, "hasHeader": true })),
+            node("diff", "xf.cdc.diff", json!({ "naturalKey": ["id"], "compareColumns": ["name"] })),
+            node("sum", "xf.diffsummary", json!({})),
+            node("k", "snk.jsonl", json!({ "path": &out })),
+        ]),
+        json!([
+            main_edge("e1", "cur", "diff"),
+            lookup_edge("e2", "prev", "diff"),
+            main_edge("e3", "diff", "sum"),
+            main_edge("e4", "sum", "k"),
+        ]),
+    ));
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    let text = std::fs::read_to_string(&out).unwrap();
+    let row: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    assert_eq!(
+        (row["added"].clone(), row["removed"].clone(), row["updated"].clone()),
+        (json!(1), json!(1), json!(1)),
+        "{row}"
+    );
+}
+
 #[test]
 fn duckdb_upsert_without_conflict_columns_errors() {
     // GitHub #19: selecting Upsert on a DuckDB/SQLite sink WITHOUT conflict
@@ -4490,6 +4613,69 @@ fn duckdb_upsert_without_conflict_columns_errors() {
         "error should ask for conflict columns, got: {}",
         err
     );
+}
+
+/// Merge writes one row per key, so two input rows for one key are refused
+/// whatever DuckDB does with them. DuckDB 2.0.0 refused them only when the key
+/// was already in the table; 2.0.1 applies every match instead, so which row's
+/// values won was not defined; and a NEW key arriving twice was always inserted
+/// twice. A NULL key never matches anything, so it is not "one key".
+#[test]
+fn duckdb_merge_refuses_two_input_rows_for_one_key() {
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let dbfile = out_path(tmp.path(), "out.duckdb");
+    let table = |name: &str| -> String {
+        let out = out_path(tmp.path(), &format!("{name}.csv"));
+        let r = engine.execute_pipeline(&doc(
+            json!([
+                node("r", "src.duckdb", json!({ "database": dbfile, "tableName": "people" })),
+                node("k", "snk.csv", json!({ "path": out, "hasHeader": true })),
+            ]),
+            json!([main_edge("e", "r", "k")]),
+        ));
+        assert_eq!(r.status, "ok", "read back: {:?}", r.error);
+        let mut lines: Vec<String> =
+            std::fs::read_to_string(&out).unwrap().lines().skip(1).map(String::from).collect();
+        lines.sort();
+        lines.join(" ")
+    };
+    let write = |name: &str, csv: &str, mode: &str| {
+        let input = write_file(tmp.path(), &format!("{name}.csv"), csv);
+        // Merge names the columns it updates, so the source carries its
+        // schema, as an autodetected node does in the editor.
+        let mut source = node("s", "src.csv", json!({ "path": input, "hasHeader": true }));
+        source["data"]["schema"] =
+            json!([{ "name": "id", "type": "int64" }, { "name": "name", "type": "string" }]);
+        engine.execute_pipeline(&doc(
+            json!([
+                source,
+                node("w", "snk.duckdb", json!({
+                    "database": dbfile, "tableName": "people", "mode": mode, "conflictColumns": ["id"]
+                })),
+            ]),
+            json!([main_edge("e", "s", "w")]),
+        ))
+    };
+    assert_eq!(write("seed", "id,name\n1,old\n", "overwrite").status, "ok");
+
+    // A key already in the table, twice.
+    let r = write("matched_twice", "id,name\n1,a\n1,b\n", "merge");
+    assert_eq!(r.status, "error", "two rows for key 1 must be refused");
+    let err = format!("{:?}", r.error);
+    assert!(err.contains("more than one input row") && err.contains("id=1"), "got: {err}");
+    assert_eq!(table("after_matched"), "1,old", "a refused merge must change nothing");
+
+    // A new key, twice: inserted twice before, now refused too.
+    let r = write("new_twice", "id,name\n2,a\n2,b\n", "merge");
+    assert_eq!(r.status, "error", "two rows for new key 2 must be refused");
+    assert!(format!("{:?}", r.error).contains("id=2"), "got: {:?}", r.error);
+    assert_eq!(table("after_new"), "1,old");
+
+    // One row per key merges as before, and NULL keys are each inserted.
+    let r = write("clean", "id,name\n1,new\n3,c\n,x\n,y\n", "merge");
+    assert_eq!(r.status, "ok", "a merge with one row per key: {:?}", r.error);
+    assert_eq!(table("after_clean"), ",x ,y 1,new 3,c");
 }
 
 #[test]
@@ -10705,6 +10891,412 @@ fn src_rest_sse_event_that_is_not_json_is_named() {
     assert!(err.contains("event 2") && err.contains("[DONE]"), "{err}");
 }
 
+/// #398: answer each request with the next scripted reply, so a test can
+/// redirect and then see what, if anything, followed. Every request's raw text
+/// is sent down the channel before it is answered, so once the run returns the
+/// channel holds everything it sent.
+fn serve_script(replies: Vec<String>) -> (u16, std::sync::mpsc::Receiver<String>) {
+    use std::io::{Read, Write};
+    use std::time::Duration;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let n = replies.len();
+        for (stream, reply) in incoming_bounded(&listener, n).zip(replies) {
+            let Ok(mut stream) = stream else { break };
+            stream.set_read_timeout(Some(Duration::from_millis(250))).ok();
+            let mut buf = Vec::with_capacity(8192);
+            let mut chunk = [0u8; 4096];
+            for _ in 0..16 {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let _ = tx.send(String::from_utf8_lossy(&buf).to_string());
+            let _ = stream.write_all(reply.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    (port, rx)
+}
+
+/// One raw HTTP answer for [`serve_script`]. `headers` is zero or more
+/// `Name: value\r\n` lines.
+fn http_reply(status: &str, headers: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// A src.rest node that POSTs `body` to `path` on the stub, into a JSONL sink.
+fn rest_post_doc(port: u16, path: &str, method: &str, body: &str, out: &str) -> PipelineDoc {
+    doc(
+        json!([
+            node("q", "src.rest", json!({
+                "url": format!("http://127.0.0.1:{port}{path}"),
+                "method": method,
+                "body": body,
+                "responsePath": "/data",
+            })),
+            node("k", "snk.jsonl", json!({ "path": out })),
+        ]),
+        json!([main_edge("e1", "q", "k")]),
+    )
+}
+
+/// #398: ureq follows a 301 or 302 the way a browser does, re-sending a POST as
+/// a GET with no body. The server then answered an empty request ("Report
+/// Request cannot be null"), and where the GET happened to answer 200 the run
+/// went green on rows for a request nobody made. It now stops at the redirect,
+/// sends nothing without its body, and says where to point the node.
+#[test]
+fn src_rest_does_not_follow_a_redirect_that_would_drop_its_body() {
+    let engine = engine_or_skip!();
+    let (port, rx) = serve_script(vec![
+        http_reply("302 Found", "Location: /v2/query\r\n", ""),
+        http_reply("200 OK", "", r#"{"data":[{"ok":1}]}"#),
+    ]);
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "never.jsonl");
+    let r = engine.execute_pipeline(&rest_post_doc(port, "/query", "POST", r#"{"report":{"id":7}}"#, &out));
+    let sent: Vec<String> = rx.try_iter().collect();
+    assert_eq!(r.status, "error", "a body that never arrived must not go green; sent {sent:?}");
+    let err = r.error.unwrap_or_default();
+    assert!(err.contains(&format!("http://127.0.0.1:{port}/v2/query")), "names where the server points: {err}");
+    assert!(err.contains("302") && err.contains("body"), "says what happened and why it stopped: {err}");
+    assert_eq!(sent.len(), 1, "nothing goes out without its body: {sent:?}");
+}
+
+/// #398: a 307 or 308 was handed back unfollowed and then read as the data, so
+/// the run failed on "REST response not JSON" with nothing about a redirect.
+#[test]
+fn src_rest_names_a_307_instead_of_reading_it_as_data() {
+    let engine = engine_or_skip!();
+    let (port, _rx) = serve_script(vec![http_reply("307 Temporary Redirect", "Location: /query/\r\n", "")]);
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "never.jsonl");
+    let r = engine.execute_pipeline(&rest_post_doc(port, "/query", "POST", r#"{"report":{"id":7}}"#, &out));
+    assert_eq!(r.status, "error");
+    let err = r.error.unwrap_or_default();
+    assert!(
+        err.contains("307") && err.contains(&format!("http://127.0.0.1:{port}/query/")),
+        "names the redirect and its target: {err}"
+    );
+}
+
+/// #398: a 303 is the one redirect whose answer is meant to be fetched with a
+/// GET and no body (the request was taken, the result is over there), so it is
+/// still followed, and its rows are the node's. The token stays behind, as it
+/// did when ureq followed: a redirect does not carry credentials on.
+#[test]
+fn src_rest_follows_a_303_to_its_result_with_a_get() {
+    let engine = engine_or_skip!();
+    let (port, rx) = serve_script(vec![
+        http_reply("303 See Other", "Location: /results/1\r\n", ""),
+        http_reply("200 OK", "", r#"{"data":[{"id":1},{"id":2}]}"#),
+    ]);
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "result.jsonl");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("q", "src.rest", json!({
+                "url": format!("http://127.0.0.1:{port}/jobs"),
+                "method": "POST",
+                "body": r#"{"report":{"id":7}}"#,
+                "responsePath": "/data",
+                "authType": "bearer",
+                "authToken": "t0k3n",
+            })),
+            node("k", "snk.jsonl", json!({ "path": out })),
+        ]),
+        json!([main_edge("e1", "q", "k")]),
+    ));
+    let sent: Vec<String> = rx.try_iter().collect();
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    assert_eq!(std::fs::read_to_string(&out).unwrap().lines().count(), 2);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent[0].starts_with("POST /jobs ") && sent[0].contains("Bearer t0k3n"), "{}", sent[0]);
+    assert!(sent[1].starts_with("GET /results/1 "), "{}", sent[1]);
+    assert!(sent[1].ends_with("\r\n\r\n"), "the GET carries no body: {:?}", sent[1]);
+    assert!(!sent[1].contains("t0k3n"), "nor the token: {:?}", sent[1]);
+}
+
+/// #398: the form starts on GET and most servers ignore a GET's body, so a body
+/// typed in and left on GET reached the server as an empty request. A refusal
+/// now says which method went out, and what to change.
+#[test]
+fn src_rest_says_when_a_refused_request_was_a_get_with_a_body() {
+    let engine = engine_or_skip!();
+    let (port, _rx) = serve_script(vec![http_reply(
+        "400 Bad Request",
+        "",
+        r#"{"errors":[{"code":400,"message":"Report Request cannot be null"}]}"#,
+    )]);
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "never.jsonl");
+    let r = engine.execute_pipeline(&rest_post_doc(port, "/query", "GET", r#"{"report":{"id":7}}"#, &out));
+    assert_eq!(r.status, "error");
+    let err = r.error.unwrap_or_default();
+    assert!(err.contains(&format!("from GET http://127.0.0.1:{port}/query")), "names the method: {err}");
+    assert!(err.contains("Report Request cannot be null"), "keeps the server's answer: {err}");
+    assert!(err.contains("Method to POST"), "says what to change: {err}");
+}
+
+/// A src.csv of one row into an snk.rest on the stub.
+fn rest_sink_doc(port: u16, dir: &Path) -> PipelineDoc {
+    let csv = write_file(dir, "in.csv", "id,name\n1,alice\n");
+    doc(
+        json!([
+            node("s", "src.csv", json!({ "path": csv, "hasHeader": true })),
+            node("w", "snk.rest", json!({ "url": format!("http://127.0.0.1:{port}/hook") })),
+        ]),
+        json!([main_edge("e1", "s", "w")]),
+    )
+}
+
+/// #398: the sink's rows went the same way. A 302 was followed as a GET with no
+/// body, the GET's 200 counted as delivered, and the run went green with the
+/// rows sent nowhere.
+#[test]
+fn snk_rest_fails_when_its_rows_are_redirected() {
+    let engine = engine_or_skip!();
+    let (port, rx) = serve_script(vec![
+        http_reply("302 Found", "Location: /moved\r\n", ""),
+        http_reply("200 OK", "", "{}"),
+    ]);
+    let tmp = tempfile::tempdir().unwrap();
+    let r = engine.execute_pipeline(&rest_sink_doc(port, tmp.path()));
+    let sent: Vec<String> = rx.try_iter().collect();
+    assert_eq!(r.status, "error", "rows that never arrived must not go green; sent {sent:?}");
+    let err = r.error.unwrap_or_default();
+    assert!(err.contains(&format!("http://127.0.0.1:{port}/moved")), "names where the server points: {err}");
+    assert_eq!(sent.len(), 1, "{sent:?}");
+}
+
+/// #398: a 303 after a POST says the server took it, so the rows are delivered,
+/// even when the page it points to is not there. Following it turned a delivered
+/// batch into a failed run on the 404 of a thank-you page.
+#[test]
+fn snk_rest_counts_a_303_as_delivered() {
+    let engine = engine_or_skip!();
+    let (port, rx) = serve_script(vec![
+        http_reply("303 See Other", "Location: /thanks\r\n", ""),
+        http_reply("404 Not Found", "", "{}"),
+    ]);
+    let tmp = tempfile::tempdir().unwrap();
+    let r = engine.execute_pipeline(&rest_sink_doc(port, tmp.path()));
+    let sent: Vec<String> = rx.try_iter().collect();
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    assert_eq!(sent.len(), 1, "the page it points to is not fetched: {sent:?}");
+}
+
+/// #399: one page of the shape the issue gives, rows under data.results and the
+/// API's own word on whether another page exists under data.pagination.hasMore.
+fn more_pages_reply(ids: &[u32], has_more: &str) -> String {
+    let rows: Vec<String> = ids.iter().map(|i| format!(r#"{{"id":{i}}}"#)).collect();
+    http_reply(
+        "200 OK",
+        "",
+        &format!(r#"{{"data":{{"results":[{}],"pagination":{{"hasMore":{has_more}}}}}}}"#, rows.join(",")),
+    )
+}
+
+/// A src.rest node paging with `pagination` props, reading data.results and
+/// stopping on data.pagination.hasMore, into a JSONL sink.
+fn more_pages_doc(port: u16, pagination: Value, out: &str) -> PipelineDoc {
+    let mut props = json!({
+        "url": format!("http://127.0.0.1:{port}/items"),
+        "responsePath": "/data/results",
+        "hasMorePath": "/data/pagination/hasMore",
+    });
+    props.as_object_mut().unwrap().extend(pagination.as_object().unwrap().clone());
+    doc(
+        json!([
+            node("q", "src.rest", props),
+            node("k", "snk.jsonl", json!({ "path": out })),
+        ]),
+        json!([main_edge("e1", "q", "k")]),
+    )
+}
+
+/// #399: page numbers ran until a page came back empty, one request past what
+/// the API had said was its last. That extra page is an error on some APIs and
+/// the last page again on others, which repeats rows until Max pages fails the
+/// run. A more-pages flag now ends it where the API says.
+#[test]
+fn src_rest_page_pagination_stops_where_the_api_says() {
+    let engine = engine_or_skip!();
+    let (port, rx) = serve_script(vec![
+        more_pages_reply(&[1, 2], "true"),
+        more_pages_reply(&[3], "false"),
+        more_pages_reply(&[3], "false"),
+    ]);
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "items.jsonl");
+    let r = engine.execute_pipeline(&more_pages_doc(port, json!({ "paginationType": "page" }), &out));
+    let sent: Vec<String> = rx.try_iter().collect();
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    assert_eq!(std::fs::read_to_string(&out).unwrap().lines().count(), 3);
+    assert_eq!(sent.len(), 2, "no request past the page that said it was the last: {sent:?}");
+    assert!(sent[1].starts_with("GET /items?page=2 "), "{}", sent[1]);
+}
+
+/// #399: offset paging took a page shorter than Page size as the end, so an API
+/// that caps its page below the size asked for stopped after one page, green,
+/// with the rest never read. With a more-pages flag the API's word decides, and
+/// the next offset counts the rows that came back. The pointer is written here
+/// without its leading `/`, as the total-count one may be.
+#[test]
+fn src_rest_offset_pagination_follows_the_flag_past_a_short_page() {
+    let engine = engine_or_skip!();
+    let (port, rx) = serve_script(vec![more_pages_reply(&[1, 2], "true"), more_pages_reply(&[3], "false")]);
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "items.jsonl");
+    let pagination = json!({ "paginationType": "offset", "pageSize": 100, "hasMorePath": "data/pagination/hasMore" });
+    let r = engine.execute_pipeline(&more_pages_doc(port, pagination, &out));
+    let sent: Vec<String> = rx.try_iter().collect();
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    assert_eq!(std::fs::read_to_string(&out).unwrap().lines().count(), 3, "every page was read");
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent[1].starts_with("GET /items?offset=2 "), "the next offset counts the rows returned: {}", sent[1]);
+}
+
+/// #399: a flag that is not there, or not true or false, fails the node and
+/// names the path. Guessing either way would stop early or never stop.
+#[test]
+fn src_rest_more_pages_flag_that_is_not_a_boolean_fails() {
+    let engine = engine_or_skip!();
+    let (port, _rx) = serve_script(vec![http_reply("200 OK", "", r#"{"data":{"results":[{"id":1}]}}"#)]);
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "never.jsonl");
+    let r = engine.execute_pipeline(&more_pages_doc(port, json!({ "paginationType": "page" }), &out));
+    assert_eq!(r.status, "error");
+    let err = r.error.unwrap_or_default();
+    assert!(err.contains("/data/pagination/hasMore") && err.contains("missing"), "{err}");
+}
+
+/// #407: one page of a POST API that answers `{"data": [...], "hasMore": ...}`.
+fn post_page(ids: &[u32], has_more: &str) -> String {
+    let rows: Vec<String> = ids.iter().map(|i| format!(r#"{{"id":{i}}}"#)).collect();
+    http_reply("200 OK", "", &format!(r#"{{"data":[{}],"hasMore":{has_more}}}"#, rows.join(",")))
+}
+
+/// #407: a POST to `/query` with `body`, reading `data` and following
+/// `hasMore`, into a JSONL sink.
+fn post_paged_doc(port: u16, body: &str, pagination: Value, out: &str) -> PipelineDoc {
+    let mut props = json!({
+        "url": format!("http://127.0.0.1:{port}/query"),
+        "method": "POST",
+        "body": body,
+        "responsePath": "data",
+        "hasMorePath": "hasMore",
+    });
+    props.as_object_mut().unwrap().extend(pagination.as_object().unwrap().clone());
+    doc(
+        json!([node("q", "src.rest", props), node("k", "snk.jsonl", json!({ "path": out }))]),
+        json!([main_edge("e1", "q", "k")]),
+    )
+}
+
+/// #407: an API that takes the page in its POST body could not be paged: the
+/// next page only ever went out as `?offset=` on the URL, with the first page's
+/// body again. `{offset}` and `{page_size}` in the body now carry it there.
+#[test]
+fn src_rest_offset_paging_travels_in_a_post_body() {
+    let engine = engine_or_skip!();
+    let (port, rx) = serve_script(vec![post_page(&[1, 2], "true"), post_page(&[3], "false")]);
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "items.jsonl");
+    let body = r#"{"report": "x", "start": {offset}, "size": {page_size}}"#;
+    let r = engine.execute_pipeline(&post_paged_doc(
+        port,
+        body,
+        json!({ "paginationType": "offset", "pageSize": 2 }),
+        &out,
+    ));
+    let sent: Vec<String> = rx.try_iter().collect();
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    assert_eq!(std::fs::read_to_string(&out).unwrap().lines().count(), 3, "every page was read");
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent.iter().all(|s| s.starts_with("POST /query ")), "the page is not on the URL: {sent:?}");
+    assert!(sent[0].contains(r#""start": 0, "size": 2"#), "{}", sent[0]);
+    assert!(sent[1].contains(r#""start": 2, "size": 2"#), "{}", sent[1]);
+}
+
+/// #407: the same with page numbers, which start where Start page says.
+#[test]
+fn src_rest_page_paging_travels_in_a_post_body() {
+    let engine = engine_or_skip!();
+    let (port, rx) = serve_script(vec![post_page(&[1, 2], "true"), post_page(&[3], "false")]);
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "items.jsonl");
+    let r = engine.execute_pipeline(&post_paged_doc(
+        port,
+        r#"{"page": {page}}"#,
+        json!({ "paginationType": "page", "startPage": 0 }),
+        &out,
+    ));
+    let sent: Vec<String> = rx.try_iter().collect();
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    assert_eq!(std::fs::read_to_string(&out).unwrap().lines().count(), 3);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent.iter().all(|s| s.starts_with("POST /query ")), "{sent:?}");
+    assert!(sent[0].contains(r#"{"page": 0}"#) && sent[1].contains(r#"{"page": 1}"#), "{sent:?}");
+}
+
+/// #407: the response checked against the path was the first, and the one
+/// that failed was a later page that came back without the flag. The error now
+/// names the page and the request, and shows what came back.
+#[test]
+fn src_rest_a_later_page_without_the_flag_names_the_page_and_its_answer() {
+    let engine = engine_or_skip!();
+    let (port, _rx) = serve_script(vec![
+        post_page(&[1, 2], "true"),
+        http_reply("200 OK", "", r#"{"error":"unknown parameter: offset"}"#),
+    ]);
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "never.jsonl");
+    let r = engine.execute_pipeline(&post_paged_doc(
+        port,
+        r#"{"report": "x"}"#,
+        json!({ "paginationType": "offset", "pageSize": 2 }),
+        &out,
+    ));
+    assert_eq!(r.status, "error");
+    let err = r.error.unwrap_or_default();
+    assert!(err.contains("page 2") && err.contains("/query?offset=2"), "{err}");
+    assert!(err.contains("unknown parameter: offset"), "shows what came back: {err}");
+}
+
+/// #405: with no records pointer the whole response is one row, which looked
+/// like "every record on one long line". The node now says so, and where the
+/// records are.
+#[test]
+fn src_rest_says_why_a_response_became_one_long_row() {
+    let engine = engine_or_skip!();
+    let (port, _rx) = serve_script(vec![post_page(&[1, 2, 3], "false")]);
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "one.jsonl");
+    let d = doc(
+        json!([
+            node("q", "src.rest", json!({ "url": format!("http://127.0.0.1:{port}/query") })),
+            node("k", "snk.jsonl", json!({ "path": out })),
+        ]),
+        json!([main_edge("e1", "q", "k")]),
+    );
+    let r = engine.execute_pipeline(&d);
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    assert_eq!(std::fs::read_to_string(&out).unwrap().lines().count(), 1, "one row, as before");
+    let note = r.nodes.get("q").and_then(|n| n.note.clone()).unwrap_or_default();
+    assert!(note.contains("no records pointer is set") && note.contains("/data"), "{note}");
+}
+
 #[test]
 fn src_dhis2_alias_routes_through_rest_path() {
     // DHIS2 is a thin engine alias of src.rest. This exercises the exact
@@ -11010,6 +11602,2204 @@ fn src_linear_alias_routes_through_graphql_path() {
         req.contains("query { issues { nodes { id title } } }"),
         "expected GraphQL query body in src.linear request"
     );
+}
+
+/// A GraphQL endpoint that answers each request with the next of `pages`, and
+/// keeps what each request sent.
+fn graphql_pages(
+    pages: Vec<&'static str>,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+    use std::time::Duration;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://127.0.0.1:{}/graphql", listener.local_addr().unwrap().port());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let keep = seen.clone();
+    let handle = std::thread::spawn(move || {
+        let n = pages.len();
+        for (stream, body) in incoming_bounded(&listener, n).zip(pages) {
+            let Ok(mut stream) = stream else { break };
+            stream.set_read_timeout(Some(Duration::from_millis(250))).ok();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            for _ in 0..16 {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    Err(_) => break,
+                }
+            }
+            keep.lock().unwrap().push(String::from_utf8_lossy(&buf).to_string());
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    (url, seen, handle)
+}
+
+/// The JSON body of a request `graphql_pages` kept.
+fn request_json(raw: &str) -> serde_json::Value {
+    serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap_or_default()).unwrap_or_default()
+}
+
+/// A GraphQL connection is read page by page. The next page's cursor goes into
+/// the query's variable, `after` unless another is named, the variables already
+/// given stay, and the API's hasNextPage decides when to stop. The source used to
+/// fetch the first page and say nothing about the rest.
+#[test]
+fn src_graphql_follows_the_cursor_into_its_variable_page_by_page() {
+    let engine = engine_or_skip!();
+    let (url, seen, handle) = graphql_pages(vec![
+        r#"{"data":{"issues":{"nodes":[{"id":1},{"id":2}],"pageInfo":{"hasNextPage":true,"endCursor":"c2"}}}}"#,
+        r#"{"data":{"issues":{"nodes":[{"id":3}],"pageInfo":{"hasNextPage":false,"endCursor":"c3"}}}}"#,
+    ]);
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "issues.csv");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("g", "src.graphql", json!({
+                "url": url,
+                "query": "query Q($first: Int, $after: String) { issues(first: $first, after: $after) { nodes { id } pageInfo { hasNextPage endCursor } } }",
+                "variables": "{\"first\": 2}",
+                "responsePath": "/data/issues/nodes",
+                "cursorNextPath": "/data/issues/pageInfo/endCursor",
+                "hasMorePath": "/data/issues/pageInfo/hasNextPage",
+            })),
+            node("k", "snk.csv", json!({ "path": out, "hasHeader": true })),
+        ]),
+        json!([main_edge("e1", "g", "k")]),
+    ));
+    let _ = handle.join();
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    assert_eq!(count(&format!("read_csv_auto('{}')", out)), 3, "both pages' rows");
+    let sent: Vec<serde_json::Value> = seen.lock().unwrap().iter().map(|r| request_json(r)).collect();
+    assert_eq!(sent.len(), 2, "a request per page, and none after hasNextPage said false");
+    assert_eq!(sent[0]["variables"], json!({"first": 2}), "the first page asks with no cursor");
+    assert_eq!(sent[1]["variables"], json!({"first": 2, "after": "c2"}), "the next carries the cursor");
+    assert_eq!(sent[0]["query"], sent[1]["query"], "the same query each time");
+}
+
+/// With no flag named, a missing, null or empty cursor ends it: Monday's
+/// items_page hands back `cursor: null` on its last page. The variable is named
+/// the way the query spells it, and a dotted path reads as the response path does.
+#[test]
+fn src_graphql_stops_when_the_cursor_runs_out() {
+    let engine = engine_or_skip!();
+    let (url, seen, handle) = graphql_pages(vec![
+        r#"{"data":{"boards":[{"items_page":{"cursor":"m2","items":[{"id":"a"}]}}]}}"#,
+        r#"{"data":{"boards":[{"items_page":{"cursor":null,"items":[{"id":"b"},{"id":"c"}]}}]}}"#,
+    ]);
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "items.csv");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("m", "src.monday", json!({
+                "url": url,
+                "query": "query ($cursor: String) { boards(ids: 1) { items_page(limit: 1, cursor: $cursor) { cursor items { id } } } }",
+                "responsePath": "/data/boards/0/items_page/items",
+                "cursorNextPath": "data.boards.0.items_page.cursor",
+                "cursorVariable": "$cursor",
+            })),
+            node("k", "snk.csv", json!({ "path": out, "hasHeader": true })),
+        ]),
+        json!([main_edge("e1", "m", "k")]),
+    ));
+    let _ = handle.join();
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    assert_eq!(count(&format!("read_csv_auto('{}')", out)), 3);
+    let sent: Vec<serde_json::Value> = seen.lock().unwrap().iter().map(|r| request_json(r)).collect();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1]["variables"], json!({"cursor": "m2"}));
+}
+
+/// A cursor the API gives as a number goes back as a number: a query that
+/// declares `$offset: Int` refuses the string "2".
+#[test]
+fn src_graphql_passes_a_numeric_cursor_back_as_a_number() {
+    let engine = engine_or_skip!();
+    let (url, seen, handle) = graphql_pages(vec![
+        r#"{"data":{"rows":[{"id":1}],"next":2}}"#,
+        r#"{"data":{"rows":[{"id":2}],"next":null}}"#,
+    ]);
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "rows.csv");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("g", "src.graphql", json!({
+                "url": url,
+                "query": "query ($offset: Int) { rows(offset: $offset) { id } next }",
+                "responsePath": "/data/rows",
+                "cursorNextPath": "/data/next",
+                "cursorVariable": "offset",
+            })),
+            node("k", "snk.csv", json!({ "path": out, "hasHeader": true })),
+        ]),
+        json!([main_edge("e1", "g", "k")]),
+    ));
+    let _ = handle.join();
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    let sent: Vec<serde_json::Value> = seen.lock().unwrap().iter().map(|r| request_json(r)).collect();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1]["variables"], json!({"offset": 2}));
+}
+
+/// A Kinesis endpoint on localhost that answers each PutRecords call with the
+/// next of `answers`, and keeps each call's headers and JSON body. The body is
+/// read whole by its Content-Length, since one call can run to megabytes.
+fn kinesis_endpoint(
+    answers: Vec<&'static str>,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>, std::thread::JoinHandle<()>) {
+    use std::io::{BufRead, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let keep = seen.clone();
+    let handle = std::thread::spawn(move || {
+        let n = answers.len();
+        for (stream, answer) in incoming_bounded(&listener, n).zip(answers) {
+            let Ok(stream) = stream else { break };
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).ok();
+            let mut reader = std::io::BufReader::new(stream);
+            let (mut head, mut len) = (String::new(), 0usize);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+                head.push_str(&line);
+            }
+            let mut body = vec![0u8; len];
+            let _ = reader.read_exact(&mut body);
+            keep.lock().unwrap().push((head, serde_json::from_slice(&body).unwrap_or_default()));
+            let mut stream = reader.into_inner();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/x-amz-json-1.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                answer.len(),
+                answer
+            );
+            let _ = stream.write_all(reply.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+    });
+    (url, seen, handle)
+}
+
+/// Each record of a PutRecords body: its partition key, and its Data decoded
+/// back from base64 and read as JSON.
+fn kinesis_records(body: &serde_json::Value) -> Vec<(String, serde_json::Value)> {
+    use base64::Engine as _;
+    body["Records"]
+        .as_array()
+        .map(|rs| {
+            rs.iter()
+                .map(|r| {
+                    let data = base64::engine::general_purpose::STANDARD
+                        .decode(r["Data"].as_str().unwrap_or_default())
+                        .unwrap_or_default();
+                    (
+                        r["PartitionKey"].as_str().unwrap_or_default().to_string(),
+                        serde_json::from_slice(&data).unwrap_or_default(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+const KINESIS_ALL_TAKEN: &str = r#"{"FailedRecordCount":0,"Records":[]}"#;
+
+fn kinesis_sink(endpoint: &str, extra: serde_json::Value) -> serde_json::Value {
+    let mut props = json!({
+        "region": "eu-west-1",
+        "streamName": "orders",
+        "accessKeyId": "AKIDEXAMPLE",
+        "secretAccessKey": "wJalrXUtnFEMI",
+        "endpoint": endpoint,
+    });
+    for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+        props[k] = v;
+    }
+    node("k", "snk.kinesis", props)
+}
+
+/// snk.kinesis sends each upstream row as one record, its Data the row as JSON,
+/// in PutRecords calls of at most Batch size, each signed for the stream's
+/// region. The partition key is the value of the column named for it.
+#[test]
+fn snk_kinesis_puts_each_row_as_a_record_in_signed_batches() {
+    let engine = engine_or_skip!();
+    let (endpoint, seen, handle) = kinesis_endpoint(vec![KINESIS_ALL_TAKEN, KINESIS_ALL_TAKEN]);
+    let tmp = tempfile::tempdir().unwrap();
+    let csv = write_file(tmp.path(), "in.csv", "id,name\n7,alice\n8,bob\n9,carol\n");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("s", "src.csv", json!({ "path": csv, "hasHeader": true })),
+            kinesis_sink(&endpoint, json!({ "partitionKeyColumn": "id", "batchSize": 2 })),
+        ]),
+        json!([main_edge("e1", "s", "k")]),
+    ));
+    let _ = handle.join();
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2, "three rows in batches of two");
+    for (head, body) in &calls {
+        let head = head.to_ascii_lowercase();
+        assert!(head.contains("x-amz-target: kinesis_20131202.putrecords"), "{head}");
+        assert!(
+            head.contains("content-type: application/x-amz-json-1.1"),
+            "the JSON version the Kinesis API documents: {head}"
+        );
+        assert!(
+            head.contains("credential=akidexample/") && head.contains("/eu-west-1/kinesis/aws4_request"),
+            "signed for the region's Kinesis: {head}"
+        );
+        assert_eq!(body["StreamName"], "orders");
+    }
+    let sent: Vec<(String, serde_json::Value)> = calls.iter().flat_map(|(_, b)| kinesis_records(b)).collect();
+    assert_eq!(sent.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["7", "8", "9"]);
+    assert_eq!(sent[1].1, json!({"id": 8, "name": "bob"}));
+}
+
+/// Kinesis can take part of a call and refuse the rest, a shard over its write
+/// limit say. Only the refused records are sent again. With no key column, each
+/// record's key is its position, which spreads the records over the shards.
+#[test]
+fn snk_kinesis_sends_again_only_the_records_kinesis_refused() {
+    let engine = engine_or_skip!();
+    let (endpoint, seen, handle) = kinesis_endpoint(vec![
+        r#"{"FailedRecordCount":1,"Records":[{"SequenceNumber":"1","ShardId":"shardId-000000000000"},{"ErrorCode":"ProvisionedThroughputExceededException","ErrorMessage":"Rate exceeded for shard shardId-000000000000"}]}"#,
+        KINESIS_ALL_TAKEN,
+    ]);
+    let tmp = tempfile::tempdir().unwrap();
+    let csv = write_file(tmp.path(), "in.csv", "id,name\n1,alice\n2,bob\n");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("s", "src.csv", json!({ "path": csv, "hasHeader": true })),
+            kinesis_sink(&endpoint, json!({})),
+        ]),
+        json!([main_edge("e1", "s", "k")]),
+    ));
+    let _ = handle.join();
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2);
+    let first = kinesis_records(&calls[0].1);
+    assert_eq!(first.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["0", "1"]);
+    let again = kinesis_records(&calls[1].1);
+    assert_eq!(again, vec![("1".to_string(), json!({"id": 2, "name": "bob"}))], "only the refused one, as it was");
+}
+
+/// A record Kinesis keeps refusing fails the node after the last retry, in
+/// Kinesis's own words, rather than counting as delivered.
+#[test]
+fn snk_kinesis_fails_with_what_kinesis_said_when_it_keeps_refusing() {
+    let engine = engine_or_skip!();
+    let refused = r#"{"FailedRecordCount":1,"Records":[{"ErrorCode":"InternalFailure","ErrorMessage":"Internal service failure."}]}"#;
+    let (endpoint, seen, handle) = kinesis_endpoint(vec![refused; 5]);
+    let tmp = tempfile::tempdir().unwrap();
+    let csv = write_file(tmp.path(), "in.csv", "id,name\n1,alice\n");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("s", "src.csv", json!({ "path": csv, "hasHeader": true })),
+            kinesis_sink(&endpoint, json!({})),
+        ]),
+        json!([main_edge("e1", "s", "k")]),
+    ));
+    let _ = handle.join();
+    assert_eq!(r.status, "error", "a record that never went in was not delivered");
+    let e = r.error.unwrap_or_default();
+    assert!(e.contains("InternalFailure") && e.contains("1 record"), "{e}");
+    assert_eq!(seen.lock().unwrap().len(), 5, "sent once and retried four times");
+}
+
+/// A record needs a partition key, so a row whose key column is empty fails the
+/// node before anything is sent, naming the row and the column.
+#[test]
+fn snk_kinesis_refuses_a_row_without_a_partition_key_before_sending() {
+    let engine = engine_or_skip!();
+    let (endpoint, seen, handle) = kinesis_endpoint(vec![]);
+    let tmp = tempfile::tempdir().unwrap();
+    let csv = write_file(tmp.path(), "in.csv", "id,name\n1,alice\n,bob\n");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("s", "src.csv", json!({ "path": csv, "hasHeader": true })),
+            kinesis_sink(&endpoint, json!({ "partitionKeyColumn": "id" })),
+        ]),
+        json!([main_edge("e1", "s", "k")]),
+    ));
+    let _ = handle.join();
+    assert_eq!(r.status, "error");
+    let e = r.error.unwrap_or_default();
+    assert!(e.contains("row 2") && e.contains("'id'"), "{e}");
+    assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
+}
+
+/// PutRecords takes at most 5 MiB a call and 1 MiB a record. A batch is split
+/// before a call would pass 5 MiB, and a row too big to be one record fails the
+/// node, naming it, before anything is sent.
+#[test]
+fn snk_kinesis_keeps_each_call_and_record_within_the_kinesis_limits() {
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let big = "x".repeat(900_000);
+    let rows: String = (1..=6).map(|i| format!("{i},{big}\n")).collect();
+    let csv = write_file(tmp.path(), "big.csv", &format!("id,blob\n{rows}"));
+    let (endpoint, seen, handle) = kinesis_endpoint(vec![KINESIS_ALL_TAKEN, KINESIS_ALL_TAKEN]);
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("s", "src.csv", json!({ "path": csv, "hasHeader": true })),
+            kinesis_sink(&endpoint, json!({})),
+        ]),
+        json!([main_edge("e1", "s", "k")]),
+    ));
+    let _ = handle.join();
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2, "5.4 MB of rows is over one call's 5 MiB");
+    assert_eq!(calls.iter().map(|(_, b)| kinesis_records(b).len()).sum::<usize>(), 6);
+
+    let huge = write_file(tmp.path(), "huge.csv", &format!("id,blob\n1,{}\n", "y".repeat(1_100_000)));
+    let (endpoint, seen, handle) = kinesis_endpoint(vec![]);
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("s", "src.csv", json!({ "path": huge, "hasHeader": true })),
+            kinesis_sink(&endpoint, json!({})),
+        ]),
+        json!([main_edge("e1", "s", "k")]),
+    ));
+    let _ = handle.join();
+    assert_eq!(r.status, "error", "a record over 1 MiB cannot be put");
+    let e = r.error.unwrap_or_default();
+    assert!(e.contains("row 1") && e.contains("1 MiB"), "{e}");
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+/// GetRecords' answer: these rows as records, each Data the row as base64 JSON,
+/// and the next iterator, or none once the shard is closed.
+fn kinesis_records_answer(rows: &[serde_json::Value], next: Option<&str>) -> &'static str {
+    use base64::Engine as _;
+    let records: Vec<serde_json::Value> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            json!({
+                "Data": base64::engine::general_purpose::STANDARD.encode(row.to_string()),
+                "PartitionKey": format!("k{i}"),
+                "SequenceNumber": format!("{i}"),
+            })
+        })
+        .collect();
+    let mut answer = json!({ "Records": records, "MillisBehindLatest": 0 });
+    if let Some(next) = next {
+        answer["NextShardIterator"] = json!(next);
+    }
+    Box::leak(answer.to_string().into_boxed_str())
+}
+
+fn kinesis_source(endpoint: &str, extra: serde_json::Value) -> serde_json::Value {
+    let mut props = json!({
+        "region": "eu-west-1",
+        "streamName": "orders",
+        "accessKeyId": "AKIDEXAMPLE",
+        "secretAccessKey": "wJalrXUtnFEMI",
+        "endpoint": endpoint,
+    });
+    for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+        props[k] = v;
+    }
+    node("k", "src.kinesis", props)
+}
+
+/// Each call kinesis_endpoint kept: its X-Amz-Target, lower-cased, and its body.
+fn kinesis_calls(seen: &std::sync::Mutex<Vec<(String, serde_json::Value)>>) -> Vec<(String, serde_json::Value)> {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .map(|(head, body)| {
+            let head = head.to_ascii_lowercase();
+            let target = head.lines().find_map(|l| l.strip_prefix("x-amz-target:")).unwrap_or_default();
+            (target.trim().to_string(), body.clone())
+        })
+        .collect()
+}
+
+/// src.kinesis with allShards reads every shard of the stream. The shards come
+/// in two ListShards pages, the second asked for by its token alone, as Kinesis
+/// requires. Each shard gets its iterator before any is read, then a poll per
+/// open shard in turn until each closes. Every call speaks the JSON 1.1 the
+/// Kinesis API documents.
+#[test]
+fn src_kinesis_reads_every_shard_across_listing_pages() {
+    let engine = engine_or_skip!();
+    let (endpoint, seen, handle) = kinesis_endpoint(vec![
+        r#"{"Shards":[{"ShardId":"shard-0"},{"ShardId":"shard-1"}],"NextToken":"page-2"}"#,
+        r#"{"Shards":[{"ShardId":"shard-2"}]}"#,
+        r#"{"ShardIterator":"it-0"}"#,
+        r#"{"ShardIterator":"it-1"}"#,
+        r#"{"ShardIterator":"it-2"}"#,
+        kinesis_records_answer(&[json!({"id": 1}), json!({"id": 2})], Some("it-0b")),
+        kinesis_records_answer(&[json!({"id": 3})], None),
+        kinesis_records_answer(&[json!({"id": 4})], Some("it-2b")),
+        kinesis_records_answer(&[], None),
+        kinesis_records_answer(&[json!({"id": 5})], None),
+    ]);
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "all.csv");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            kinesis_source(&endpoint, json!({ "allShards": true })),
+            node("o", "snk.csv", json!({ "path": &out, "hasHeader": true })),
+        ]),
+        json!([main_edge("e", "k", "o")]),
+    ));
+    let _ = handle.join();
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    assert_eq!(
+        duckdb_json(&format!("SELECT list(id ORDER BY id) AS ids FROM read_csv_auto('{}')", out))[0]["ids"],
+        json!([1, 2, 3, 4, 5])
+    );
+    let iterator = |shard: &str| {
+        (
+            "kinesis_20131202.getsharditerator".to_string(),
+            json!({ "StreamName": "orders", "ShardId": shard, "ShardIteratorType": "TRIM_HORIZON" }),
+        )
+    };
+    let records = |it: &str, limit: u64| {
+        ("kinesis_20131202.getrecords".to_string(), json!({ "ShardIterator": it, "Limit": limit }))
+    };
+    assert_eq!(
+        kinesis_calls(&seen),
+        vec![
+            ("kinesis_20131202.listshards".to_string(), json!({ "StreamName": "orders" })),
+            ("kinesis_20131202.listshards".to_string(), json!({ "NextToken": "page-2" })),
+            iterator("shard-0"),
+            iterator("shard-1"),
+            iterator("shard-2"),
+            records("it-0", 1000),
+            records("it-1", 998),
+            records("it-2", 997),
+            records("it-0b", 996),
+            records("it-2b", 996),
+        ]
+    );
+    for (head, _) in seen.lock().unwrap().iter() {
+        assert!(
+            head.to_ascii_lowercase().contains("content-type: application/x-amz-json-1.1"),
+            "the JSON version the Kinesis API documents: {head}"
+        );
+    }
+}
+
+/// Max records covers every shard together: each poll asks only for what is
+/// left, and once it is reached no further shard is polled.
+#[test]
+fn src_kinesis_reads_at_most_max_records_across_every_shard() {
+    let engine = engine_or_skip!();
+    let (endpoint, seen, handle) = kinesis_endpoint(vec![
+        r#"{"Shards":[{"ShardId":"shard-0"},{"ShardId":"shard-1"},{"ShardId":"shard-2"}]}"#,
+        r#"{"ShardIterator":"it-0"}"#,
+        r#"{"ShardIterator":"it-1"}"#,
+        r#"{"ShardIterator":"it-2"}"#,
+        kinesis_records_answer(&[json!({"id": 1}), json!({"id": 2})], Some("it-0b")),
+        kinesis_records_answer(&[json!({"id": 3}), json!({"id": 4})], Some("it-1b")),
+    ]);
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "three.csv");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            kinesis_source(&endpoint, json!({ "allShards": true, "maxRecords": 3 })),
+            node("o", "snk.csv", json!({ "path": &out, "hasHeader": true })),
+        ]),
+        json!([main_edge("e", "k", "o")]),
+    ));
+    let _ = handle.join();
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    assert_eq!(
+        duckdb_json(&format!("SELECT list(id ORDER BY id) AS ids FROM read_csv_auto('{}')", out))[0]["ids"],
+        json!([1, 2, 3])
+    );
+    let polls: Vec<serde_json::Value> = kinesis_calls(&seen)
+        .into_iter()
+        .filter(|(target, _)| target == "kinesis_20131202.getrecords")
+        .map(|(_, body)| body)
+        .collect();
+    assert_eq!(
+        polls,
+        vec![json!({ "ShardIterator": "it-0", "Limit": 3 }), json!({ "ShardIterator": "it-1", "Limit": 1 })],
+        "the third shard is never polled"
+    );
+}
+
+/// Without allShards, src.kinesis reads the one shard at Shard index, as it
+/// always has, found on whichever ListShards page lists it.
+#[test]
+fn src_kinesis_reads_only_the_shard_at_its_index() {
+    let engine = engine_or_skip!();
+    let (endpoint, seen, handle) = kinesis_endpoint(vec![
+        r#"{"Shards":[{"ShardId":"shard-0"},{"ShardId":"shard-1"}],"NextToken":"page-2"}"#,
+        r#"{"Shards":[{"ShardId":"shard-2"}]}"#,
+        r#"{"ShardIterator":"it-2"}"#,
+        kinesis_records_answer(&[json!({"id": 9})], None),
+    ]);
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "one.csv");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            kinesis_source(&endpoint, json!({ "shardIndex": 2 })),
+            node("o", "snk.csv", json!({ "path": &out, "hasHeader": true })),
+        ]),
+        json!([main_edge("e", "k", "o")]),
+    ));
+    let _ = handle.join();
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    assert_eq!(count(&format!("read_csv_auto('{}')", out)), 1);
+    let shards: Vec<serde_json::Value> = kinesis_calls(&seen)
+        .into_iter()
+        .filter(|(target, _)| target == "kinesis_20131202.getsharditerator")
+        .map(|(_, body)| body["ShardId"].clone())
+        .collect();
+    assert_eq!(shards, vec![json!("shard-2")]);
+}
+
+/// The shard listing stops at an empty page, even one that hands back a token,
+/// so a server that always does cannot keep src.kinesis asking.
+#[test]
+fn src_kinesis_stops_listing_shards_at_an_empty_page() {
+    let engine = engine_or_skip!();
+    let (endpoint, seen, handle) = kinesis_endpoint(vec![
+        r#"{"Shards":[{"ShardId":"shard-0"}],"NextToken":"page-2"}"#,
+        r#"{"Shards":[],"NextToken":"page-3"}"#,
+        r#"{"ShardIterator":"it-0"}"#,
+        kinesis_records_answer(&[json!({"id": 1})], None),
+    ]);
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "one.csv");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            kinesis_source(&endpoint, json!({ "allShards": true })),
+            node("o", "snk.csv", json!({ "path": &out, "hasHeader": true })),
+        ]),
+        json!([main_edge("e", "k", "o")]),
+    ));
+    let _ = handle.join();
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    assert_eq!(count(&format!("read_csv_auto('{}')", out)), 1);
+    let listings = kinesis_calls(&seen).iter().filter(|(t, _)| t == "kinesis_20131202.listshards").count();
+    assert_eq!(listings, 2);
+}
+
+/// One call to a live Kinesis API, signed in name only: kinesis-mock checks that
+/// a signature and its date are there, not what they say.
+fn kinesis_mock_call(endpoint: &str, target: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+    ureq::post(&format!("{endpoint}/"))
+        .set("Content-Type", "application/x-amz-json-1.1")
+        .set("X-Amz-Target", &format!("Kinesis_20131202.{target}"))
+        .set("X-Amz-Date", "20260101T000000Z")
+        .set(
+            "Authorization",
+            "AWS4-HMAC-SHA256 Credential=a/20260101/us-east-1/kinesis/aws4_request, SignedHeaders=host;x-amz-date, Signature=0",
+        )
+        .send_string(&body.to_string())
+        .map(|r| serde_json::from_str(&r.into_string().unwrap_or_default()).unwrap_or_default())
+        .map_err(|e| format!("{target}: {e}"))
+}
+
+/// snk.kinesis and src.kinesis against a live Kinesis API: kinesis-mock, run in
+/// Docker. Set DUCKLE_KINESIS_ENDPOINT (http://localhost:4568) to run it. A
+/// stream of three shards is written row by row, keyed by id so the rows spread
+/// over the shards, then read back whole with allShards.
+#[test]
+fn kinesis_writes_and_reads_back_every_shard_of_a_live_stream() {
+    let engine = engine_or_skip!();
+    let endpoint = match std::env::var("DUCKLE_KINESIS_ENDPOINT") {
+        Ok(e) if !e.is_empty() => e.trim_end_matches('/').to_string(),
+        _ => {
+            eprintln!("skipping: set DUCKLE_KINESIS_ENDPOINT to run live Kinesis tests");
+            return;
+        }
+    };
+    // Named by pid and time: a server that outlives the run keeps its streams.
+    let stream = format!(
+        "duckle-shards-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    );
+    let call = |target: &str, body: serde_json::Value| -> serde_json::Value {
+        kinesis_mock_call(&endpoint, target, &body).unwrap_or_else(|e| panic!("{e}"))
+    };
+    // The stream goes when the test ends, passed or failed: kinesis-mock holds
+    // 50 shards an account, and a server kept between runs would fill up.
+    struct DropStream(String, String);
+    impl Drop for DropStream {
+        fn drop(&mut self) {
+            let _ = kinesis_mock_call(&self.0, "DeleteStream", &json!({ "StreamName": self.1 }));
+        }
+    }
+    call("CreateStream", json!({ "StreamName": &stream, "ShardCount": 3 }));
+    let _drop = DropStream(endpoint.clone(), stream.clone());
+    let active = (0..40).any(|_| {
+        let ready = call("DescribeStreamSummary", json!({ "StreamName": &stream }))["StreamDescriptionSummary"]
+            ["StreamStatus"]
+            == "ACTIVE";
+        if !ready {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        ready
+    });
+    assert!(active, "the stream never became active");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let rows: String = (1..=12).map(|i| format!("{i},row{i}\n")).collect();
+    let csv = write_file(tmp.path(), "in.csv", &format!("id,name\n{rows}"));
+    let aws = |extra: serde_json::Value| {
+        let mut props = json!({
+            "region": "us-east-1", "accessKeyId": "a", "secretAccessKey": "b",
+            "endpoint": &endpoint, "streamName": &stream,
+        });
+        props.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        props
+    };
+    let put = engine.execute_pipeline(&doc(
+        json!([
+            node("s", "src.csv", json!({ "path": csv, "hasHeader": true })),
+            node("k", "snk.kinesis", aws(json!({ "partitionKeyColumn": "id" }))),
+        ]),
+        json!([main_edge("e", "s", "k")]),
+    ));
+    assert_eq!(put.status, "ok", "put failed: {:?}", put.error);
+
+    // The rows spread over the shards, so a read of one shard cannot pass this.
+    let listed = call("ListShards", json!({ "StreamName": &stream }));
+    let holding = listed["Shards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| {
+            let it = call(
+                "GetShardIterator",
+                json!({ "StreamName": &stream, "ShardId": s["ShardId"], "ShardIteratorType": "TRIM_HORIZON" }),
+            );
+            let got = call("GetRecords", json!({ "ShardIterator": it["ShardIterator"], "Limit": 100 }));
+            got["Records"].as_array().is_some_and(|r| !r.is_empty())
+        })
+        .count();
+    assert!(holding >= 2, "the rows should spread over the shards; {holding} shard(s) hold them");
+
+    let out = out_path(tmp.path(), "back.csv");
+    let read = engine.execute_pipeline(&doc(
+        json!([
+            node("k", "src.kinesis", aws(json!({ "allShards": true, "maxRecords": 12 }))),
+            node("o", "snk.csv", json!({ "path": &out, "hasHeader": true })),
+        ]),
+        json!([main_edge("e", "k", "o")]),
+    ));
+    assert_eq!(read.status, "ok", "read failed: {:?}", read.error);
+    assert_eq!(
+        duckdb_json(&format!("SELECT list(id ORDER BY id) AS ids FROM read_csv_auto('{}')", out))[0]["ids"],
+        json!((1..=12).collect::<Vec<i64>>())
+    );
+}
+
+/// A gRPC server on localhost for the src.grpc tests: the health service, with
+/// reflection, one service ("demo.Orders") not serving, and calls refused
+/// unless they carry `authorization: Bearer let-me-in`. Runs until the test ends.
+fn grpc_server() -> String {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async move {
+            let (reporter, health) = tonic_health::server::health_reporter();
+            reporter.set_service_status("demo.Orders", tonic_health::ServingStatus::NotServing).await;
+            reporter.set_service_status("demo.Unknown", tonic_health::ServingStatus::Unknown).await;
+            let reflection = tonic_reflection::server::Builder::configure()
+                .register_encoded_file_descriptor_set(tonic_health::pb::FILE_DESCRIPTOR_SET)
+                .build_v1()
+                .unwrap();
+            let gate = |req: tonic::Request<()>| match req.metadata().get("authorization") {
+                Some(v) if v == "Bearer let-me-in" => Ok(req),
+                _ => Err(tonic::Status::unauthenticated("no token")),
+            };
+            let health = tonic::service::interceptor::InterceptedService::new(health, gate);
+            let addr = format!("127.0.0.1:{port}").parse().unwrap();
+            let _ = ready_tx.send(());
+            tonic::transport::Server::builder().add_service(health).add_service(reflection).serve(addr).await.unwrap();
+        });
+    });
+    ready_rx.recv().unwrap();
+    let url = format!("http://127.0.0.1:{port}");
+    for _ in 0..50 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    url
+}
+
+fn grpc_call(endpoint: &str, extra: serde_json::Value) -> serde_json::Value {
+    let mut props = json!({
+        "endpoint": endpoint,
+        // Capitalized as an HTTP header often is; gRPC takes metadata keys in lower case.
+        "headers": [{ "key": "Authorization", "value": "Bearer let-me-in" }],
+    });
+    for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+        props[k] = v;
+    }
+    node("g", "src.grpc", props)
+}
+
+/// Runs a src.grpc node and gives back its rows, or the run's error.
+fn grpc_rows(engine: &duckle_duckdb_engine::DuckdbEngine, call: serde_json::Value) -> Result<Vec<serde_json::Value>, String> {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "rows.jsonl");
+    let r = engine.execute_pipeline(&doc(
+        json!([call, node("o", "snk.jsonl", json!({ "path": &out }))]),
+        json!([main_edge("e", "g", "o")]),
+    ));
+    if r.status != "ok" {
+        return Err(r.error.unwrap_or_default());
+    }
+    Ok(duckdb_json(&format!("SELECT * FROM read_json_auto('{}')", out)))
+}
+
+/// src.grpc asks the server's reflection for the method, builds the request
+/// from JSON, and makes the call: a unary method's one response is one row,
+/// enum values by their names and fields by their proto names.
+#[test]
+fn src_grpc_calls_a_method_the_server_reflects() {
+    let engine = engine_or_skip!();
+    let url = grpc_server();
+    let all = grpc_rows(&engine, grpc_call(&url, json!({ "method": "grpc.health.v1.Health/Check" }))).unwrap();
+    assert_eq!(all, vec![json!({ "status": "SERVING" })]);
+    let one = grpc_rows(&engine, grpc_call(&url, json!({
+        "method": "grpc.health.v1.Health.Check", "request": r#"{"service": "demo.Orders"}"#,
+    })))
+    .unwrap();
+    assert_eq!(one, vec![json!({ "status": "NOT_SERVING" })]);
+    // A field at its default value (UNKNOWN is 0) is still a column.
+    let unknown = grpc_rows(&engine, grpc_call(&url, json!({
+        "method": "grpc.health.v1.Health/Check", "request": r#"{"service": "demo.Unknown"}"#,
+    })))
+    .unwrap();
+    assert_eq!(unknown, vec![json!({ "status": "UNKNOWN" })]);
+}
+
+/// A server-streaming method's responses are rows, up to Max messages.
+#[test]
+fn src_grpc_reads_a_server_stream_up_to_its_limit() {
+    let engine = engine_or_skip!();
+    let url = grpc_server();
+    // Watch sends the status, then waits for it to change: the read ends at Max
+    // messages rather than sitting out the idle timeout.
+    let started = std::time::Instant::now();
+    let watched = grpc_rows(&engine, grpc_call(&url, json!({
+        "method": "grpc.health.v1.Health/Watch", "maxRecords": 1, "timeoutMs": 30000,
+    })))
+    .unwrap();
+    assert_eq!(watched, vec![json!({ "status": "SERVING" })]);
+    assert!(started.elapsed() < std::time::Duration::from_secs(15), "{:?}", started.elapsed());
+}
+
+/// The metadata is sent with the call: without its token the server refuses,
+/// and the error says how, in gRPC's own terms.
+#[test]
+fn src_grpc_sends_its_metadata_and_says_why_a_call_failed() {
+    let engine = engine_or_skip!();
+    let url = grpc_server();
+    let e = grpc_rows(&engine, grpc_call(&url, json!({ "method": "grpc.health.v1.Health/Check", "headers": [] }))).unwrap_err();
+    assert!(e.contains("Unauthenticated") && e.contains("no token"), "{e}");
+    let e = grpc_rows(&engine, grpc_call(&url, json!({
+        "method": "grpc.health.v1.Health/Check", "request": r#"{"service": "nowhere"}"#,
+    })))
+    .unwrap_err();
+    assert!(e.contains("NotFound"), "{e}");
+}
+
+/// A server that takes the connection and never answers fails the run within
+/// the timeout, rather than holding the pipeline for ever.
+#[test]
+fn src_grpc_gives_up_on_a_server_that_never_answers() {
+    let engine = engine_or_skip!();
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}", silent.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for conn in silent.incoming().flatten() {
+            held.push(conn); // kept open, never written to
+        }
+    });
+    let (done, finished) = std::sync::mpsc::channel();
+    let started = std::time::Instant::now();
+    std::thread::spawn(move || {
+        let _ = done.send(grpc_rows(&engine, grpc_call(&url, json!({
+            "method": "grpc.health.v1.Health/Check", "timeoutMs": 1500,
+        }))));
+    });
+    let outcome = finished.recv_timeout(std::time::Duration::from_secs(60)).expect("the run still waiting after 60 s");
+    let e = outcome.unwrap_err();
+    assert!(e.contains("no answer within 1500 ms"), "{e}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(30), "{:?}", started.elapsed());
+}
+
+/// A method the service does not have is named, with the ones it does.
+#[test]
+fn src_grpc_names_the_methods_a_service_has() {
+    let engine = engine_or_skip!();
+    let url = grpc_server();
+    let e = grpc_rows(&engine, grpc_call(&url, json!({ "method": "grpc.health.v1.Health/Ping" }))).unwrap_err();
+    assert!(e.contains("Ping") && e.contains("Check") && e.contains("Watch"), "{e}");
+}
+
+/// src.pinecone sends its key and the API version it is written for on every
+/// call, asks for ids as they are (escaped in the query), and a metadata key
+/// named id does not take the record's place.
+#[test]
+fn src_pinecone_lists_then_fetches_with_its_key() {
+    let engine = engine_or_skip!();
+    let (endpoint, seen, handle) = scripted_endpoint(vec![
+        (200, "Content-Type: application/json", br#"{"vectors":[{"id":"a#1"}],"namespace":"ns"}"#.to_vec()),
+        (
+            200,
+            "Content-Type: application/json",
+            br#"{"vectors":{"a#1":{"id":"a#1","values":[0.5],"metadata":{"id":"spoof","n":1}}},"namespace":"ns"}"#.to_vec(),
+        ),
+    ]);
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "one.jsonl");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("p", "src.pinecone", json!({
+                "indexHost": &endpoint, "apiKey": "pk-1", "namespace": "ns", "withVector": true,
+            })),
+            node("o", "snk.jsonl", json!({ "path": &out })),
+        ]),
+        json!([main_edge("e", "p", "o")]),
+    ));
+    let _ = handle.join();
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    assert_eq!(
+        duckdb_json(&format!("SELECT id, n, vector FROM read_json_auto('{}')", out)),
+        vec![json!({ "id": "a#1", "n": 1, "vector": [0.5] })]
+    );
+    let calls = seen.lock().unwrap().clone();
+    assert!(calls[0].0.starts_with("GET /vectors/list?namespace=ns&limit=100 "), "{}", calls[0].0);
+    assert!(calls[1].0.starts_with("GET /vectors/fetch?namespace=ns&ids=a%231 "), "{}", calls[1].0);
+    for (head, _) in &calls {
+        let head = head.to_ascii_lowercase();
+        assert!(head.contains("api-key: pk-1") && head.contains("x-pinecone-api-version: 2025-01"), "{head}");
+    }
+}
+
+/// Pinecone Local's control plane for the live tests: DUCKLE_PINECONE_URL
+/// (http://localhost:5080), or the test skips.
+fn pinecone_url() -> Option<String> {
+    match std::env::var("DUCKLE_PINECONE_URL") {
+        Ok(u) if !u.is_empty() => Some(u.trim_end_matches('/').to_string()),
+        _ => {
+            eprintln!("skipping: set DUCKLE_PINECONE_URL to run live Pinecone tests");
+            None
+        }
+    }
+}
+
+/// A serverless index of five two-number vectors in namespace ns1, ids doc#1 to
+/// doc#5, each with metadata; deleted when the test ends, passed or not.
+struct PineconeIndex {
+    control: String,
+    name: String,
+    host: String,
+}
+
+impl PineconeIndex {
+    fn new(control: &str) -> Self {
+        // Tests run side by side: the millisecond alone can name two the same.
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let name = format!(
+            "duckle-{}-{}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let call = |method: &str, url: &str, body: Option<serde_json::Value>| -> serde_json::Value {
+            let req = ureq::request(method, url).set("Api-Key", "pclocal").set("X-Pinecone-API-Version", "2025-01");
+            let reply = match body {
+                Some(b) => req.send_json(b),
+                None => req.call(),
+            }
+            .unwrap_or_else(|e| panic!("{method} {url}: {e}"));
+            serde_json::from_str(&reply.into_string().unwrap_or_default()).unwrap_or_default()
+        };
+        call(
+            "POST",
+            &format!("{control}/indexes"),
+            Some(json!({
+                "name": name, "dimension": 2, "metric": "cosine",
+                "spec": { "serverless": { "cloud": "aws", "region": "us-east-1" } },
+            })),
+        );
+        let mut host = String::new();
+        for _ in 0..40 {
+            let d = call("GET", &format!("{control}/indexes/{name}"), None);
+            if d["status"]["ready"] == true {
+                host = d["host"].as_str().unwrap_or_default().to_string();
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        let host = if host.starts_with("http") { host } else { format!("http://{host}") };
+        let vectors: Vec<serde_json::Value> = (1..=5)
+            .map(|i| json!({ "id": format!("doc#{i}"), "values": [0.1 * i as f64, 0.2], "metadata": { "n": i, "tag": if i % 2 == 0 { "even" } else { "odd" } } }))
+            .collect();
+        call("POST", &format!("{host}/vectors/upsert"), Some(json!({ "vectors": vectors, "namespace": "ns1" })));
+        PineconeIndex { control: control.to_string(), name, host }
+    }
+}
+
+impl Drop for PineconeIndex {
+    fn drop(&mut self) {
+        let _ = ureq::delete(&format!("{}/indexes/{}", self.control, self.name)).set("Api-Key", "pclocal").call();
+    }
+}
+
+/// src.pinecone reads every record of the namespace, a page of ids at a time,
+/// with its metadata, its vector when asked for, and only the ids a prefix
+/// names when one is given. Against Pinecone Local: set DUCKLE_PINECONE_URL.
+#[test]
+fn src_pinecone_reads_every_record_of_a_namespace() {
+    let engine = engine_or_skip!();
+    let Some(control) = pinecone_url() else { return };
+    let index = PineconeIndex::new(&control);
+    let tmp = tempfile::tempdir().unwrap();
+    let read = |extra: serde_json::Value, file: &str| -> Vec<serde_json::Value> {
+        let mut props = json!({ "indexHost": &index.host, "apiKey": "pclocal", "namespace": "ns1", "pageSize": 2 });
+        props.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let out = out_path(tmp.path(), file);
+        let r = engine.execute_pipeline(&doc(
+            json!([node("p", "src.pinecone", props), node("o", "snk.jsonl", json!({ "path": &out }))]),
+            json!([main_edge("e", "p", "o")]),
+        ));
+        assert_eq!(r.status, "ok", "read failed: {:?}", r.error);
+        duckdb_json(&format!("SELECT * FROM read_json_auto('{}') ORDER BY id", out))
+    };
+    let all = read(json!({ "withVector": true }), "all.jsonl");
+    assert_eq!(all.len(), 5, "five records, over three pages of two");
+    assert_eq!((&all[0]["id"], &all[0]["n"], &all[0]["tag"]), (&json!("doc#1"), &json!(1), &json!("odd")));
+    let v: Vec<f64> = all[1]["vector"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+    assert!((v[0] - 0.2).abs() < 1e-6 && (v[1] - 0.2).abs() < 1e-6, "{v:?}");
+    let three = read(json!({ "prefix": "doc#3" }), "three.jsonl");
+    assert_eq!(three.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["doc#3"]);
+    assert!(three[0].get("vector").is_none(), "no vector unless asked for");
+}
+
+/// A page cap that stops the read before the namespace's end fails the run;
+/// one the namespace fits exactly does not.
+#[test]
+fn src_pinecone_fails_when_max_pages_stops_it_short() {
+    let engine = engine_or_skip!();
+    let Some(control) = pinecone_url() else { return };
+    let index = PineconeIndex::new(&control);
+    let tmp = tempfile::tempdir().unwrap();
+    let run = |page_size: u64, max_pages: u64| {
+        engine.execute_pipeline(&doc(
+            json!([
+                node("p", "src.pinecone", json!({
+                    "indexHost": &index.host, "apiKey": "pclocal", "namespace": "ns1", "pageSize": page_size, "maxPages": max_pages,
+                })),
+                node("o", "snk.jsonl", json!({ "path": out_path(tmp.path(), &format!("p{page_size}x{max_pages}.jsonl")) })),
+            ]),
+            json!([main_edge("e", "p", "o")]),
+        ))
+    };
+    let short = run(2, 2);
+    assert_eq!(short.status, "error", "four of five read");
+    let e = short.error.unwrap_or_default();
+    assert!(e.contains("more remain"), "{e}");
+    let exact = run(5, 1);
+    assert_eq!(exact.status, "ok", "five records fit one page of five: {:?}", exact.error);
+}
+
+/// A Pulsar service for the live tests: DUCKLE_PULSAR_URL, the broker's HTTP
+/// address (http://localhost:8080), or the test skips.
+fn pulsar_url() -> Option<String> {
+    match std::env::var("DUCKLE_PULSAR_URL") {
+        Ok(u) if !u.is_empty() => Some(u.trim_end_matches('/').to_string()),
+        _ => {
+            eprintln!("skipping: set DUCKLE_PULSAR_URL to run live Pulsar tests");
+            None
+        }
+    }
+}
+
+/// A topic for this run alone: Windows hands a finished process's id to a new
+/// one, and a broker kept between runs keeps its topics.
+fn pulsar_topic(prefix: &str) -> String {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    format!("{prefix}-{}-{stamp}", std::process::id())
+}
+
+/// snk.pulsar produces rows as messages keyed by a column; src.pulsar reads them
+/// from the oldest, and with Resume on, a second run reads only what came after
+/// the first. Against a live Pulsar: set DUCKLE_PULSAR_URL to run it.
+#[test]
+fn pulsar_produces_and_resumes_where_the_last_run_stopped() {
+    let engine = engine_or_skip!();
+    let Some(url) = pulsar_url() else { return };
+    let topic = pulsar_topic("duckle-resume");
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::env::set_var("DUCKLE_WORKSPACE", ws.to_string_lossy().to_string());
+    let produce = |sql: &str| {
+        let r = engine.execute_pipeline(&doc(
+            json!([
+                node("s", "code.sql", json!({ "sql": sql })),
+                node("k", "snk.pulsar", json!({ "serviceUrl": &url, "topic": &topic, "keyColumn": "id" })),
+            ]),
+            json!([main_edge("e", "s", "k")]),
+        ));
+        assert_eq!(r.status, "ok", "produce failed: {:?}", r.error);
+    };
+    let consume = |file: &str| -> Vec<serde_json::Value> {
+        let out = out_path(tmp.path(), file);
+        let r = engine.execute_pipeline_named(
+            &doc(
+                json!([
+                    node("p", "src.pulsar", json!({
+                        "serviceUrl": &url, "topic": &topic, "trackOffset": true, "timeoutMs": 1500,
+                    })),
+                    node("o", "snk.jsonl", json!({ "path": &out })),
+                ]),
+                json!([main_edge("e", "p", "o")]),
+            ),
+            "pulsar_resume_demo",
+        );
+        assert_eq!(r.status, "ok", "consume failed: {:?}", r.error);
+        duckdb_json(&format!(
+            "SELECT key, json_extract_string(value, '$.name') AS name FROM read_json_auto('{}') ORDER BY key",
+            out
+        ))
+    };
+    produce("SELECT * FROM (VALUES (1, 'a'), (2, 'b'), (3, 'c')) t(id, name)");
+    assert_eq!(
+        consume("first.jsonl"),
+        vec![json!({ "key": "1", "name": "a" }), json!({ "key": "2", "name": "b" }), json!({ "key": "3", "name": "c" })]
+    );
+    produce("SELECT * FROM (VALUES (4, 'd'), (5, 'e')) t(id, name)");
+    assert_eq!(
+        consume("second.jsonl"),
+        vec![json!({ "key": "4", "name": "d" }), json!({ "key": "5", "name": "e" })],
+        "only what came after the first run"
+    );
+    let state: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(ws.join("state").join("pulsar_resume_demo").join("p.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(state["topic"], json!(format!("persistent/public/default/{topic}")));
+    assert!(state["message_id"].as_str().is_some_and(|m| !m.is_empty()), "{state}");
+}
+
+/// With Resume on, a first read from the newest message that finds nothing still
+/// keeps its place: what is produced before the next run is read by it, and what
+/// was there before the first run is not.
+#[test]
+fn src_pulsar_latest_with_resume_keeps_its_place_from_the_first_run() {
+    let engine = engine_or_skip!();
+    let Some(url) = pulsar_url() else { return };
+    let topic = pulsar_topic("duckle-latest");
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::env::set_var("DUCKLE_WORKSPACE", ws.to_string_lossy().to_string());
+    let produce = |sql: &str| {
+        let r = engine.execute_pipeline(&doc(
+            json!([
+                node("s", "code.sql", json!({ "sql": sql })),
+                node("k", "snk.pulsar", json!({ "serviceUrl": &url, "topic": &topic })),
+            ]),
+            json!([main_edge("e", "s", "k")]),
+        ));
+        assert_eq!(r.status, "ok", "produce failed: {:?}", r.error);
+    };
+    let consume = |file: &str| -> Vec<String> {
+        let out = out_path(tmp.path(), file);
+        let r = engine.execute_pipeline_named(
+            &doc(
+                json!([
+                    node("p", "src.pulsar", json!({
+                        "serviceUrl": &url, "topic": &topic, "offset": "latest", "trackOffset": true, "timeoutMs": 1500,
+                    })),
+                    node("o", "snk.csv", json!({ "path": &out, "hasHeader": true })),
+                ]),
+                json!([main_edge("e", "p", "o")]),
+            ),
+            "pulsar_latest_demo",
+        );
+        assert_eq!(r.status, "ok", "consume failed: {:?}", r.error);
+        duckdb_json(&format!(
+            "SELECT json_extract_string(value, '$.name') AS name FROM read_csv_auto('{}', all_varchar = true) ORDER BY name",
+            out
+        ))
+        .iter()
+        .map(|r| r["name"].as_str().unwrap_or_default().to_string())
+        .collect()
+    };
+    produce("SELECT 'old' AS name");
+    assert!(consume("pin.csv").is_empty(), "nothing new yet");
+    produce("SELECT * FROM (VALUES ('new1'), ('new2')) t(name)");
+    assert_eq!(consume("next.csv"), ["new1", "new2"], "what came after the first run, and only that");
+}
+
+/// The same on a topic nothing has been produced to yet, which Pulsar does not
+/// know until a reader or producer makes it: the first read keeps its place at
+/// the start, so the next reads whatever came in between.
+#[test]
+fn src_pulsar_latest_with_resume_on_a_new_topic_reads_what_comes_next() {
+    let engine = engine_or_skip!();
+    let Some(url) = pulsar_url() else { return };
+    let topic = pulsar_topic("duckle-new");
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::env::set_var("DUCKLE_WORKSPACE", ws.to_string_lossy().to_string());
+    let consume = |file: &str| -> i64 {
+        let out = out_path(tmp.path(), file);
+        let r = engine.execute_pipeline_named(
+            &doc(
+                json!([
+                    node("p", "src.pulsar", json!({
+                        "serviceUrl": &url, "topic": &topic, "offset": "latest", "trackOffset": true, "timeoutMs": 1500,
+                    })),
+                    node("o", "snk.csv", json!({ "path": &out, "hasHeader": true })),
+                ]),
+                json!([main_edge("e", "p", "o")]),
+            ),
+            "pulsar_new_topic_demo",
+        );
+        assert_eq!(r.status, "ok", "consume failed: {:?}", r.error);
+        count(&format!("read_csv_auto('{}')", out))
+    };
+    assert_eq!(consume("first.csv"), 0);
+    let put = engine.execute_pipeline(&doc(
+        json!([
+            node("s", "code.sql", json!({ "sql": "SELECT * FROM (VALUES (1), (2)) t(id)" })),
+            node("k", "snk.pulsar", json!({ "serviceUrl": &url, "topic": &topic })),
+        ]),
+        json!([main_edge("e", "s", "k")]),
+    ));
+    assert_eq!(put.status, "ok", "produce failed: {:?}", put.error);
+    assert_eq!(consume("second.csv"), 2, "what came after the first run");
+}
+
+/// The reader hands over at most its queue, 1000 messages, until those are
+/// acknowledged, so a read of more acknowledges as it goes rather than stopping
+/// short at the queue's size. The sink sends them in windows of 500.
+#[test]
+fn src_pulsar_reads_past_the_readers_queue() {
+    let engine = engine_or_skip!();
+    let Some(url) = pulsar_url() else { return };
+    let topic = pulsar_topic("duckle-queue");
+    let put = engine.execute_pipeline(&doc(
+        json!([
+            node("s", "code.sql", json!({ "sql": "SELECT range AS id FROM range(1050)" })),
+            node("k", "snk.pulsar", json!({ "serviceUrl": &url, "topic": &topic })),
+        ]),
+        json!([main_edge("e", "s", "k")]),
+    ));
+    assert_eq!(put.status, "ok", "produce failed: {:?}", put.error);
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "all.csv");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("p", "src.pulsar", json!({ "serviceUrl": &url, "topic": &topic, "maxRecords": 5000, "timeoutMs": 2000 })),
+            node("o", "snk.csv", json!({ "path": &out, "hasHeader": true })),
+        ]),
+        json!([main_edge("e", "p", "o")]),
+    ));
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    assert_eq!(count(&format!("read_csv_auto('{}')", out)), 1050);
+}
+
+/// A key column the rows do not have is refused before anything is sent.
+#[test]
+fn snk_pulsar_refuses_a_key_column_the_rows_lack() {
+    let engine = engine_or_skip!();
+    let Some(url) = pulsar_url() else { return };
+    let topic = pulsar_topic("duckle-nokey");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("s", "code.sql", json!({ "sql": "SELECT 1 AS id" })),
+            node("k", "snk.pulsar", json!({ "serviceUrl": &url, "topic": &topic, "keyColumn": "nope" })),
+        ]),
+        json!([main_edge("e", "s", "k")]),
+    ));
+    assert_eq!(r.status, "error");
+    let e = r.error.unwrap_or_default();
+    assert!(e.contains("nope"), "{e}");
+}
+
+/// A topic Pulsar will not serve says so: the refused handshake, and where.
+#[test]
+fn src_pulsar_says_why_a_topic_cannot_be_read() {
+    let engine = engine_or_skip!();
+    let Some(url) = pulsar_url() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("p", "src.pulsar", json!({ "serviceUrl": &url, "topic": "nosuchtenant/default/x", "timeoutMs": 500 })),
+            node("o", "snk.csv", json!({ "path": out_path(tmp.path(), "none.csv"), "hasHeader": true })),
+        ]),
+        json!([main_edge("e", "p", "o")]),
+    ));
+    assert_eq!(r.status, "error");
+    let e = r.error.unwrap_or_default();
+    assert!(e.contains("nosuchtenant"), "{e}");
+}
+
+/// A Chroma server for the live tests: DUCKLE_CHROMA_URL, or the test skips.
+fn chroma_url() -> Option<String> {
+    match std::env::var("DUCKLE_CHROMA_URL") {
+        Ok(u) if !u.is_empty() => Some(u.trim_end_matches('/').to_string()),
+        _ => {
+            eprintln!("skipping: set DUCKLE_CHROMA_URL to run live Chroma tests");
+            None
+        }
+    }
+}
+
+/// A collection named for this run, deleted when the test ends, passed or not.
+struct ChromaCollection {
+    url: String,
+    name: String,
+}
+
+impl ChromaCollection {
+    fn new(url: &str, prefix: &str) -> Self {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        ChromaCollection { url: url.to_string(), name: format!("{prefix}-{}-{stamp}", std::process::id()) }
+    }
+
+    fn path(&self) -> String {
+        format!("{}/api/v2/tenants/default_tenant/databases/default_database/collections/{}", self.url, self.name)
+    }
+}
+
+impl Drop for ChromaCollection {
+    fn drop(&mut self) {
+        let _ = ureq::delete(&self.path()).call();
+    }
+}
+
+/// Five records: an id, a document (one has none), a two-number embedding, and
+/// two columns to be metadata.
+const CHROMA_ROWS: &str = "SELECT * FROM (VALUES \
+    ('a', 'alpha', [0.1, 0.2]::FLOAT[], 'x', 1), \
+    ('b', 'beta', [0.3, 0.4]::FLOAT[], 'y', 2), \
+    ('c', NULL, [0.5, 0.6]::FLOAT[], 'x', 3), \
+    ('d', 'delta', [0.7, 0.8]::FLOAT[], 'y', 4), \
+    ('e', 'epsilon', [0.9, 1.0]::FLOAT[], 'x', 5)) t(id, document, vector, category, score)";
+
+/// CHROMA_ROWS upserted into the collection by snk.chroma, two a call.
+fn chroma_fill(engine: &duckle_duckdb_engine::DuckdbEngine, url: &str, collection: &str) {
+    let put = engine.execute_pipeline(&doc(
+        json!([
+            node("s", "code.sql", json!({ "sql": CHROMA_ROWS })),
+            node("k", "snk.chroma", json!({
+                "endpoint": url, "collection": collection, "documentColumn": "document", "batchSize": 2,
+            })),
+        ]),
+        json!([main_edge("e", "s", "k")]),
+    ));
+    assert_eq!(put.status, "ok", "upsert failed: {:?}", put.error);
+}
+
+/// snk.chroma upserts rows into a collection it makes: ids, documents,
+/// embeddings, and the other columns as metadata. src.chroma reads them back page
+/// by page, and a metadata filter reads only the records it matches. Against a
+/// live Chroma: set DUCKLE_CHROMA_URL (http://localhost:8000) to run it.
+#[test]
+fn chroma_writes_and_reads_back_a_collection() {
+    let engine = engine_or_skip!();
+    let Some(url) = chroma_url() else { return };
+    let collection = ChromaCollection::new(&url, "duckle-roundtrip");
+    chroma_fill(&engine, &url, &collection.name);
+    let tmp = tempfile::tempdir().unwrap();
+    let read = |extra: serde_json::Value, file: &str| -> Vec<serde_json::Value> {
+        let mut props = json!({ "endpoint": &url, "collection": &collection.name, "pageSize": 2 });
+        props.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let out = out_path(tmp.path(), file);
+        let r = engine.execute_pipeline(&doc(
+            json!([node("c", "src.chroma", props), node("o", "snk.jsonl", json!({ "path": &out }))]),
+            json!([main_edge("e", "c", "o")]),
+        ));
+        assert_eq!(r.status, "ok", "read failed: {:?}", r.error);
+        duckdb_json(&format!("SELECT * FROM read_json_auto('{}') ORDER BY id", out))
+    };
+    let all = read(json!({ "withVector": true }), "all.jsonl");
+    assert_eq!(all.len(), 5, "five records, over three pages of two");
+    assert_eq!(
+        (&all[0]["id"], &all[0]["document"], &all[0]["category"], &all[0]["score"]),
+        (&json!("a"), &json!("alpha"), &json!("x"), &json!(1))
+    );
+    assert_eq!(all[2]["document"], serde_json::Value::Null, "a record with no document");
+    let v: Vec<f64> = all[0]["vector"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+    assert!(v.len() == 2 && (v[0] - 0.1).abs() < 1e-6 && (v[1] - 0.2).abs() < 1e-6, "{v:?}");
+    let xs = read(json!({ "filter": r#"{"category": "x"}"# }), "x.jsonl");
+    assert_eq!(xs.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["a", "c", "e"]);
+    assert!(xs[0].get("vector").is_none(), "no vector unless asked for: {:?}", xs[0]);
+}
+
+/// A page cap that stops the read before the collection's end fails the run,
+/// rather than reading part of it; a cap the collection fits exactly does not.
+#[test]
+fn src_chroma_fails_when_max_pages_stops_it_short() {
+    let engine = engine_or_skip!();
+    let Some(url) = chroma_url() else { return };
+    let collection = ChromaCollection::new(&url, "duckle-pagecap");
+    chroma_fill(&engine, &url, &collection.name);
+    let tmp = tempfile::tempdir().unwrap();
+    let run = |page_size: u64, max_pages: u64| {
+        engine.execute_pipeline(&doc(
+            json!([
+                node("c", "src.chroma", json!({
+                    "endpoint": &url, "collection": &collection.name, "pageSize": page_size, "maxPages": max_pages,
+                })),
+                node("o", "snk.jsonl", json!({ "path": out_path(tmp.path(), &format!("p{page_size}x{max_pages}.jsonl")) })),
+            ]),
+            json!([main_edge("e", "c", "o")]),
+        ))
+    };
+    let short = run(2, 2);
+    assert_eq!(short.status, "error", "four of five read");
+    let e = short.error.unwrap_or_default();
+    assert!(e.contains("more remain"), "{e}");
+    let exact = run(5, 1);
+    assert_eq!(exact.status, "ok", "five records fit one page of five: {:?}", exact.error);
+}
+
+/// A row without an embedding is refused before anything is sent: Chroma takes
+/// no record without one, and no collection is made for rows it cannot hold.
+#[test]
+fn snk_chroma_refuses_a_row_without_an_embedding() {
+    let engine = engine_or_skip!();
+    let Some(url) = chroma_url() else { return };
+    let collection = ChromaCollection::new(&url, "duckle-noembedding");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("s", "code.sql", json!({
+                "sql": "SELECT * FROM (VALUES ('a', [0.1, 0.2]::FLOAT[]), ('b', NULL)) t(id, vector)",
+            })),
+            node("k", "snk.chroma", json!({ "endpoint": &url, "collection": &collection.name })),
+        ]),
+        json!([main_edge("e", "s", "k")]),
+    ));
+    assert_eq!(r.status, "error");
+    let e = r.error.unwrap_or_default();
+    assert!(e.contains("row 2") && e.contains("vector"), "{e}");
+    assert!(
+        matches!(ureq::get(&collection.path()).call(), Err(ureq::Error::Status(404, _))),
+        "no collection is made"
+    );
+}
+
+/// Reading a collection that is not there says so, in Chroma's words.
+#[test]
+fn src_chroma_says_when_the_collection_is_not_there() {
+    let engine = engine_or_skip!();
+    let Some(url) = chroma_url() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("c", "src.chroma", json!({ "endpoint": &url, "collection": "duckle-nowhere" })),
+            node("o", "snk.jsonl", json!({ "path": out_path(tmp.path(), "none.jsonl") })),
+        ]),
+        json!([main_edge("e", "c", "o")]),
+    ));
+    assert_eq!(r.status, "error");
+    let e = r.error.unwrap_or_default();
+    assert!(e.contains("does not exist"), "{e}");
+}
+
+/// src.chroma sends its API key as Chroma Cloud takes it, in x-chroma-token, on
+/// every call, under the tenant and database named; and a metadata key named
+/// like a record's own field does not take its place.
+#[test]
+fn src_chroma_signs_in_as_chroma_cloud_takes_it() {
+    let engine = engine_or_skip!();
+    let (endpoint, seen, handle) = scripted_endpoint(vec![
+        (200, "Content-Type: application/json", br#"{"id":"c-1","name":"docs"}"#.to_vec()),
+        (
+            200,
+            "Content-Type: application/json",
+            br#"{"ids":["a"],"documents":["alpha"],"metadatas":[{"id":"spoof","document":"spoof","topic":"t"}]}"#.to_vec(),
+        ),
+    ]);
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "cloud.jsonl");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("c", "src.chroma", json!({
+                "endpoint": &endpoint, "collection": "docs", "tenant": "t1", "database": "prod", "apiKey": "ck-123",
+            })),
+            node("o", "snk.jsonl", json!({ "path": &out })),
+        ]),
+        json!([main_edge("e", "c", "o")]),
+    ));
+    let _ = handle.join();
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    assert_eq!(
+        duckdb_json(&format!("SELECT id, document, topic FROM read_json_auto('{}')", out)),
+        vec![json!({ "id": "a", "document": "alpha", "topic": "t" })]
+    );
+    let calls = seen.lock().unwrap().clone();
+    assert!(calls[0].0.starts_with("GET /api/v2/tenants/t1/databases/prod/collections/docs "), "{}", calls[0].0);
+    assert!(calls[1].0.starts_with("POST /api/v2/tenants/t1/databases/prod/collections/c-1/get "), "{}", calls[1].0);
+    for (head, _) in &calls {
+        assert!(head.to_ascii_lowercase().contains("x-chroma-token: ck-123"), "{head}");
+    }
+}
+
+/// snk.chroma holds each call to the smaller of its batch size and what the
+/// server takes; a null column is left out of a record's metadata, and a list is
+/// kept as its JSON text.
+#[test]
+fn snk_chroma_batches_to_the_server_and_shapes_the_metadata() {
+    let engine = engine_or_skip!();
+    let rows = "SELECT * FROM (VALUES ('a', [0.1]::FLOAT[], 'x', [1, 2]), ('b', [0.2]::FLOAT[], NULL, NULL), \
+                ('c', [0.3]::FLOAT[], 'z', NULL)) t(id, vector, tag, nums)";
+    type Answer = (u16, &'static str, Vec<u8>);
+    let made = || -> Answer { (200, "Content-Type: application/json", br#"{"id":"c-1","name":"docs"}"#.to_vec()) };
+    let limit = || -> Answer { (200, "Content-Type: application/json", br#"{"max_batch_size":2}"#.to_vec()) };
+    let taken = || -> Answer { (200, "Content-Type: application/json", b"{}".to_vec()) };
+    let upserts = |batch: u64, answers: Vec<Answer>| -> Vec<serde_json::Value> {
+        let (endpoint, seen, handle) = scripted_endpoint(answers);
+        let r = engine.execute_pipeline(&doc(
+            json!([
+                node("s", "code.sql", json!({ "sql": rows })),
+                node("k", "snk.chroma", json!({ "endpoint": &endpoint, "collection": "docs", "batchSize": batch })),
+            ]),
+            json!([main_edge("e", "s", "k")]),
+        ));
+        let _ = handle.join();
+        assert_eq!(r.status, "ok", "{:?}", r.error);
+        let calls = seen.lock().unwrap().clone();
+        calls
+            .iter()
+            .filter(|(head, _)| head.contains("/upsert "))
+            .map(|(_, body)| serde_json::from_str(body).unwrap())
+            .collect()
+    };
+    let held = upserts(10, vec![made(), limit(), taken(), taken()]);
+    assert_eq!(held.len(), 2, "a batch of 10 held to the server's 2");
+    let kept = upserts(1, vec![made(), limit(), taken(), taken(), taken()]);
+    assert_eq!(kept.len(), 3, "a batch of 1 kept");
+    assert_eq!(held[0]["ids"], json!(["a", "b"]));
+    assert_eq!(held[0]["metadatas"], json!([{ "tag": "x", "nums": "[1,2]" }, null]));
+}
+
+/// A server on localhost (Microsoft's sign-in and Graph, or Chroma) that answers
+/// each request with the next of `answers`: a status, header lines (`{base}`
+/// stands for this server's address) and a body. Each request's head and body
+/// is kept.
+fn scripted_endpoint(
+    answers: Vec<(u16, &'static str, Vec<u8>)>,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>, std::thread::JoinHandle<()>) {
+    use std::io::{BufRead, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let keep = seen.clone();
+    let url = base.clone();
+    let handle = std::thread::spawn(move || {
+        let n = answers.len();
+        for (stream, (status, headers, body)) in incoming_bounded(&listener, n).zip(answers) {
+            let Ok(stream) = stream else { break };
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).ok();
+            let mut reader = std::io::BufReader::new(stream);
+            let (mut head, mut len) = (String::new(), 0usize);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+                head.push_str(&line);
+            }
+            let mut request_body = vec![0u8; len];
+            let _ = reader.read_exact(&mut request_body);
+            keep.lock().unwrap().push((head, String::from_utf8_lossy(&request_body).into_owned()));
+            let mut stream = reader.into_inner();
+            let mut reply =
+                format!("HTTP/1.1 {status} Answer\r\nContent-Length: {}\r\nConnection: close\r\n", body.len())
+                    .into_bytes();
+            for line in headers.lines().filter(|l| !l.is_empty()) {
+                reply.extend_from_slice(line.replace("{base}", &base).as_bytes());
+                reply.extend_from_slice(b"\r\n");
+            }
+            reply.extend_from_slice(b"\r\n");
+            reply.extend_from_slice(&body);
+            let _ = stream.write_all(&reply);
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+    });
+    (url, seen, handle)
+}
+
+const EXCEL_LINK: &str =
+    "https://contoso.sharepoint.com/:x:/s/Finance/EbWhcXUvLy9Gt0j5S5cGsd8BY0KfgR8RT2Gb6s7Wd8Uc?e=4Yk6Pq";
+/// EXCEL_LINK as Graph's /shares takes it: "u!" and the link in unpadded
+/// base64url. Worked out apart from the engine; its plain base64 has a '/' and
+/// a pad, which this form has neither of.
+const EXCEL_SHARE: &str = "u!aHR0cHM6Ly9jb250b3NvLnNoYXJlcG9pbnQuY29tLzp4Oi9zL0ZpbmFuY2UvRWJXaGNYVXZMeTlHdDBqNVM1Y0dzZDhCWTBLZmdSOFJUMkdiNnM3V2Q4VWM_ZT00WWs2UHE";
+const GRAPH_TOKEN: &str = r#"{"token_type":"Bearer","expires_in":3599,"access_token":"graph-token"}"#;
+
+fn excel_online(endpoint: &str, extra: serde_json::Value) -> serde_json::Value {
+    let mut props = json!({
+        "tenantId": "contoso.onmicrosoft.com",
+        "clientId": "app-id",
+        "clientSecret": "s3cret",
+        "workbook": EXCEL_LINK,
+        "loginEndpoint": endpoint,
+        "graphEndpoint": endpoint,
+    });
+    for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+        props[k] = v;
+    }
+    node("x", "src.excel-online", props)
+}
+
+/// A workbook of three rows on its one sheet, as the bytes Graph would hand over.
+fn excel_workbook(dir: &std::path::Path) -> Vec<u8> {
+    let xlsx = out_path(dir, "book.xlsx");
+    duckdb_exec(
+        ":memory:",
+        &format!(
+            "INSTALL excel; LOAD excel; \
+             COPY (SELECT * FROM (VALUES (1,'alice'),(2,'bob'),(3,'carol')) t(id,name)) \
+             TO '{}' (FORMAT 'xlsx', HEADER true)",
+            xlsx
+        ),
+    );
+    std::fs::read(&xlsx).unwrap()
+}
+
+/// src.excel-online signs in as the app (client credentials, for Graph's
+/// .default scope), asks Graph for the workbook by its link, follows Graph's
+/// redirect to the file without the token, and reads it as src.excel would: the
+/// range named, the header row as the names.
+#[test]
+fn src_excel_online_reads_a_workbook_by_its_link() {
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let (endpoint, seen, handle) = scripted_endpoint(vec![
+        (200, "Content-Type: application/json", GRAPH_TOKEN.as_bytes().to_vec()),
+        (302, "Location: {base}/download/book.xlsx?tempauth=pre-signed", Vec::new()),
+        (200, "Content-Type: application/octet-stream", excel_workbook(tmp.path())),
+    ]);
+    let out = out_path(tmp.path(), "rows.csv");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            excel_online(&endpoint, json!({ "range": "A1:B3", "loginEndpoint": format!("{endpoint}/login") })),
+            node("o", "snk.csv", json!({ "path": &out, "hasHeader": true })),
+        ]),
+        json!([main_edge("e", "x", "o")]),
+    ));
+    let _ = handle.join();
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    assert_eq!(
+        duckdb_json(&format!("SELECT list(name ORDER BY id) AS names FROM read_csv_auto('{}')", out))[0]["names"],
+        json!(["alice", "bob"]),
+        "the header row names the columns, and the range ends at the second row"
+    );
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 3);
+    let (sign_in, form) = &calls[0];
+    assert!(sign_in.starts_with("POST /login/contoso.onmicrosoft.com/oauth2/v2.0/token "), "{sign_in}");
+    let form: std::collections::HashMap<String, String> =
+        url::form_urlencoded::parse(form.as_bytes()).into_owned().collect();
+    assert_eq!(form.get("grant_type").map(String::as_str), Some("client_credentials"));
+    assert_eq!(form.get("client_id").map(String::as_str), Some("app-id"));
+    assert_eq!(form.get("client_secret").map(String::as_str), Some("s3cret"));
+    assert_eq!(form.get("scope"), Some(&format!("{endpoint}/.default")), "the scope is Graph's, not the sign-in host's");
+    let (graph, _) = &calls[1];
+    assert!(graph.starts_with(&format!("GET /v1.0/shares/{EXCEL_SHARE}/driveItem/content ")), "{graph}");
+    assert!(graph.to_ascii_lowercase().contains("authorization: bearer graph-token"), "{graph}");
+    let (file, _) = &calls[2];
+    assert!(file.starts_with("GET /download/book.xlsx?tempauth=pre-signed "), "{file}");
+    assert!(!file.to_ascii_lowercase().contains("authorization"), "the token stays with Graph: {file}");
+}
+
+/// The node's declared columns shape the read as they do src.excel's: every
+/// cell read as text, then cast and kept to exactly those columns.
+#[test]
+fn src_excel_online_keeps_to_the_declared_columns() {
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let (endpoint, _seen, handle) = scripted_endpoint(vec![
+        (200, "Content-Type: application/json", GRAPH_TOKEN.as_bytes().to_vec()),
+        (302, "Location: {base}/download/book.xlsx", Vec::new()),
+        (200, "Content-Type: application/octet-stream", excel_workbook(tmp.path())),
+    ]);
+    let mut source = excel_online(&endpoint, json!({}));
+    source["data"]["schema"] = json!([{ "name": "name", "type": "string" }]);
+    let out = out_path(tmp.path(), "names.csv");
+    let r = engine.execute_pipeline(&doc(
+        json!([source, node("o", "snk.csv", json!({ "path": &out, "hasHeader": true }))]),
+        json!([main_edge("e", "x", "o")]),
+    ));
+    let _ = handle.join();
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    assert_eq!(
+        duckdb_json(&format!("SELECT * FROM read_csv_auto('{}')", out)),
+        vec![json!({ "name": "alice" }), json!({ "name": "bob" }), json!({ "name": "carol" })]
+    );
+}
+
+/// Graph refusing the app says what the app needs: the Files.Read.All
+/// application permission, with an admin's consent.
+#[test]
+fn src_excel_online_names_the_permission_the_app_lacks() {
+    let engine = engine_or_skip!();
+    let (endpoint, _seen, handle) = scripted_endpoint(vec![
+        (200, "Content-Type: application/json", GRAPH_TOKEN.as_bytes().to_vec()),
+        (403, "Content-Type: application/json", br#"{"error":{"code":"accessDenied","message":"Access denied"}}"#.to_vec()),
+    ]);
+    let tmp = tempfile::tempdir().unwrap();
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            excel_online(&endpoint, json!({})),
+            node("o", "snk.csv", json!({ "path": out_path(tmp.path(), "o.csv"), "hasHeader": true })),
+        ]),
+        json!([main_edge("e", "x", "o")]),
+    ));
+    let _ = handle.join();
+    assert_eq!(r.status, "error");
+    let e = r.error.unwrap_or_default();
+    assert!(e.contains("Access denied") && e.contains("Files.Read.All"), "{e}");
+}
+
+/// A refused sign-in shows Microsoft's reason, its AADSTS line, and not the trace
+/// and correlation ids that follow it.
+#[test]
+fn src_excel_online_says_why_the_sign_in_was_refused() {
+    let engine = engine_or_skip!();
+    let (endpoint, _seen, handle) = scripted_endpoint(vec![(
+        401,
+        "Content-Type: application/json",
+        br#"{"error":"invalid_client","error_description":"AADSTS7000215: Invalid client secret provided. Ensure the secret being sent in the request is the client secret value, not the client secret ID.\r\nTrace ID: 0ab1\r\nCorrelation ID: 9cd2\r\nTimestamp: 2026-11-17 12:00:00Z"}"#.to_vec(),
+    )]);
+    let tmp = tempfile::tempdir().unwrap();
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            excel_online(&endpoint, json!({})),
+            node("o", "snk.csv", json!({ "path": out_path(tmp.path(), "o.csv"), "hasHeader": true })),
+        ]),
+        json!([main_edge("e", "x", "o")]),
+    ));
+    let _ = handle.join();
+    assert_eq!(r.status, "error");
+    let e = r.error.unwrap_or_default();
+    assert!(e.contains("AADSTS7000215") && !e.contains("Trace ID"), "{e}");
+}
+
+/// A Google endpoint on localhost (token and Sheets API alike) that answers each
+/// request with the next of `answers`, a status and a JSON body, and keeps each
+/// request's head and body.
+fn google_endpoint(
+    answers: Vec<(u16, &'static str)>,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>, std::thread::JoinHandle<()>) {
+    use std::io::{BufRead, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let keep = seen.clone();
+    let handle = std::thread::spawn(move || {
+        let n = answers.len();
+        for (stream, (status, answer)) in incoming_bounded(&listener, n).zip(answers) {
+            let Ok(stream) = stream else { break };
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).ok();
+            let mut reader = std::io::BufReader::new(stream);
+            let (mut head, mut len) = (String::new(), 0usize);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+                head.push_str(&line);
+            }
+            let mut body = vec![0u8; len];
+            let _ = reader.read_exact(&mut body);
+            keep.lock().unwrap().push((head, String::from_utf8_lossy(&body).to_string()));
+            let mut stream = reader.into_inner();
+            let reply = format!(
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                answer.len()
+            );
+            let _ = stream.write_all(reply.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+    });
+    (url, seen, handle)
+}
+
+/// A throwaway RSA key, made once per test run and never written anywhere, as
+/// (private key PEM, public key PEM).
+fn throwaway_rsa_key() -> &'static (String, String) {
+    static KEY: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        use rsa::pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding};
+        let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 1024).expect("a test key");
+        let private = key.to_pkcs8_pem(LineEnding::LF).expect("pem").to_string();
+        let public = key.to_public_key().to_public_key_pem(LineEnding::LF).expect("pem");
+        (private, public)
+    })
+}
+
+const SHEETS_READER: &str = "reader@duckle-test.iam.gserviceaccount.com";
+
+/// A service account key file as Google hands it out, its token_uri at `base`.
+fn service_account_key(base: &str) -> String {
+    json!({
+        "type": "service_account",
+        "client_email": SHEETS_READER,
+        "private_key": throwaway_rsa_key().0,
+        "token_uri": format!("{base}/token"),
+    })
+    .to_string()
+}
+
+const GOOGLE_TOKEN: &str = r#"{"access_token":"ya29.test-token","expires_in":3599,"token_type":"Bearer"}"#;
+
+/// src.gsheets reads a range as a service account: a JWT signed with the key's
+/// private key is traded at its token_uri for a token, and the range is read
+/// with it, values as they are rather than as formatted. The first row names the
+/// columns, a row Sheets cut short is filled out with nulls, and an empty cell
+/// is null. The spreadsheet can be named by the link the browser shows.
+#[test]
+fn src_gsheets_reads_a_range_as_a_service_account() {
+    let engine = engine_or_skip!();
+    let (base, seen, handle) = google_endpoint(vec![
+        (200, GOOGLE_TOKEN),
+        (200, r#"{"range":"Orders!A1:C4","majorDimension":"ROWS","values":[["id","customer","total"],[1,"alice",9.5],[2,"bob"],[3,"",12]]}"#),
+    ]);
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "orders.jsonl");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("g", "src.gsheets", json!({
+                "spreadsheet": "https://docs.google.com/spreadsheets/d/1AbC_x-9/edit#gid=0",
+                "range": "Orders!A1:C4",
+                "serviceAccountKey": service_account_key(&base),
+                "endpoint": base,
+            })),
+            node("k", "snk.jsonl", json!({ "path": out })),
+        ]),
+        json!([main_edge("e1", "g", "k")]),
+    ));
+    let _ = handle.join();
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    assert_eq!(
+        duckdb_json(&format!("SELECT * FROM read_json_auto('{}') ORDER BY id", out)),
+        vec![
+            json!({"id": 1, "customer": "alice", "total": 9.5}),
+            json!({"id": 2, "customer": "bob", "total": null}),
+            json!({"id": 3, "customer": null, "total": 12.0}),
+        ]
+    );
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2);
+    // The token request: a JWT this key signed, for this account, asking to read Sheets.
+    assert!(calls[0].0.starts_with("POST /token "), "{}", calls[0].0);
+    let assertion = url::form_urlencoded::parse(calls[0].1.as_bytes())
+        .find(|(k, _)| k == "assertion")
+        .map(|(_, v)| v.to_string())
+        .expect("a signed assertion");
+    assert!(calls[0].1.contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer"));
+    let mut check = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
+    check.set_audience(&[format!("{base}/token")]);
+    check.set_issuer(&[SHEETS_READER]);
+    let claims = jsonwebtoken::decode::<serde_json::Value>(
+        &assertion,
+        &jsonwebtoken::DecodingKey::from_rsa_pem(throwaway_rsa_key().1.as_bytes()).unwrap(),
+        &check,
+    )
+    .expect("signed by the service account's key, for its token_uri")
+    .claims;
+    assert_eq!(claims["scope"], "https://www.googleapis.com/auth/spreadsheets.readonly");
+    // The read: this sheet, this range, the values themselves, with the token.
+    let read = &calls[1].0;
+    assert!(
+        read.starts_with("GET /v4/spreadsheets/1AbC_x-9/values/Orders%21A1%3AC4?"),
+        "{read}"
+    );
+    assert!(read.contains("valueRenderOption=UNFORMATTED_VALUE"), "{read}");
+    assert!(read.to_ascii_lowercase().contains("authorization: bearer ya29.test-token"), "{read}");
+}
+
+/// A public sheet reads with an API key, sent as a header so the key is in no
+/// URL an error could print. Without a header row the columns are column1, ...
+#[test]
+fn src_gsheets_reads_a_public_sheet_with_an_api_key() {
+    let engine = engine_or_skip!();
+    let (base, seen, handle) = google_endpoint(vec![(
+        200,
+        r#"{"range":"Sheet1!A1:B2","majorDimension":"ROWS","values":[["a",1],["b",2]]}"#,
+    )]);
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "public.jsonl");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("g", "src.gsheets", json!({
+                "spreadsheet": "1PubliC",
+                "range": "Sheet1!A1:B2",
+                "apiKey": "AIzaTestKey",
+                "hasHeader": false,
+                "endpoint": base,
+            })),
+            node("k", "snk.jsonl", json!({ "path": out })),
+        ]),
+        json!([main_edge("e1", "g", "k")]),
+    ));
+    let _ = handle.join();
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    assert_eq!(
+        duckdb_json(&format!("SELECT * FROM read_json_auto('{}') ORDER BY column1", out)),
+        vec![json!({"column1": "a", "column2": 1}), json!({"column1": "b", "column2": 2})]
+    );
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1, "no token to mint");
+    let head = calls[0].0.to_ascii_lowercase();
+    assert!(head.contains("x-goog-api-key: aizatestkey"), "{head}");
+    assert!(!head.contains("key=aizatestkey") && !head.contains("authorization:"), "{head}");
+}
+
+/// With no range named, the first sheet is read, whatever it is called.
+#[test]
+fn src_gsheets_reads_the_first_sheet_when_no_range_is_named() {
+    let engine = engine_or_skip!();
+    let (base, seen, handle) = google_endpoint(vec![
+        (200, r#"{"sheets":[{"properties":{"title":"Q3 Orders"}},{"properties":{"title":"Notes"}}]}"#),
+        (200, r#"{"range":"'Q3 Orders'!A1:A2","majorDimension":"ROWS","values":[["id"],[7]]}"#),
+    ]);
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "first.jsonl");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("g", "src.gsheets", json!({ "spreadsheet": "1Book", "apiKey": "k", "endpoint": base })),
+            node("k", "snk.jsonl", json!({ "path": out })),
+        ]),
+        json!([main_edge("e1", "g", "k")]),
+    ));
+    let _ = handle.join();
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    assert_eq!(duckdb_json(&format!("SELECT * FROM read_json_auto('{}')", out)), vec![json!({"id": 7})]);
+    let calls = seen.lock().unwrap().clone();
+    // Quoted as A1 notation quotes a sheet name, so the space stays part of it.
+    assert!(calls[1].0.starts_with("GET /v4/spreadsheets/1Book/values/%27Q3%20Orders%27?"), "{}", calls[1].0);
+}
+
+/// Every column gets a name, once: an empty header cell is columnN, and a
+/// repeated one gets _2.
+#[test]
+fn src_gsheets_names_every_column_once() {
+    let engine = engine_or_skip!();
+    let (base, _seen, handle) = google_endpoint(vec![(
+        200,
+        r#"{"range":"Sheet1!A1:C2","majorDimension":"ROWS","values":[["id","","id"],[1,2,3]]}"#,
+    )]);
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "names.jsonl");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("g", "src.gsheets", json!({ "spreadsheet": "1Names", "range": "Sheet1", "apiKey": "k", "endpoint": base })),
+            node("k", "snk.jsonl", json!({ "path": out })),
+        ]),
+        json!([main_edge("e1", "g", "k")]),
+    ));
+    let _ = handle.join();
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    assert_eq!(
+        duckdb_json(&format!("SELECT * FROM read_json_auto('{}')", out)),
+        vec![json!({"id": 1, "column2": 2, "id_2": 3})]
+    );
+}
+
+/// The claims of the JWT a token request carried, checked as signed by the test
+/// service account's key for its token endpoint at `base`.
+fn google_assertion_claims(form_body: &str, base: &str) -> serde_json::Value {
+    let assertion = url::form_urlencoded::parse(form_body.as_bytes())
+        .find(|(k, _)| k == "assertion")
+        .map(|(_, v)| v.to_string())
+        .expect("a signed assertion");
+    let mut check = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
+    check.set_audience(&[format!("{base}/token")]);
+    check.set_issuer(&[SHEETS_READER]);
+    jsonwebtoken::decode::<serde_json::Value>(
+        &assertion,
+        &jsonwebtoken::DecodingKey::from_rsa_pem(throwaway_rsa_key().1.as_bytes()).unwrap(),
+        &check,
+    )
+    .expect("signed by the service account's key, for its token_uri")
+    .claims
+}
+
+/// snk.gsheets replaces a range: it clears it, then writes a header and the rows
+/// as they are (RAW, so a value that looks like a formula stays text). A null is
+/// an empty cell, and the token asks to write spreadsheets.
+#[test]
+fn snk_gsheets_replaces_a_range_with_a_header_and_the_rows() {
+    let engine = engine_or_skip!();
+    let (base, seen, handle) =
+        google_endpoint(vec![(200, GOOGLE_TOKEN), (200, "{}"), (200, r#"{"updates":{"updatedRows":4}}"#)]);
+    let tmp = tempfile::tempdir().unwrap();
+    let csv = write_file(tmp.path(), "in.csv", "id,name,amount\n1,alice,9.5\n2,=1+1,\n3,carol,12\n");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("s", "src.csv", json!({ "path": csv, "hasHeader": true })),
+            node("k", "snk.gsheets", json!({
+                "spreadsheet": "https://docs.google.com/spreadsheets/d/1Out/edit",
+                "range": "Orders!A1",
+                "serviceAccountKey": service_account_key(&base),
+                "endpoint": base,
+            })),
+        ]),
+        json!([main_edge("e1", "s", "k")]),
+    ));
+    let _ = handle.join();
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 3, "a token, a clear and one write");
+    assert_eq!(
+        google_assertion_claims(&calls[0].1, &base)["scope"],
+        "https://www.googleapis.com/auth/spreadsheets"
+    );
+    assert!(calls[1].0.starts_with("POST /v4/spreadsheets/1Out/values/Orders%21A1:clear "), "{}", calls[1].0);
+    assert!(
+        calls[2].0.starts_with(
+            "POST /v4/spreadsheets/1Out/values/Orders%21A1:append?valueInputOption=RAW&insertDataOption=OVERWRITE "
+        ),
+        "{}",
+        calls[2].0
+    );
+    let body: serde_json::Value = serde_json::from_str(&calls[2].1).unwrap();
+    assert_eq!(
+        body["values"],
+        json!([["id", "name", "amount"], [1, "alice", 9.5], [2, "=1+1", ""], [3, "carol", 12.0]])
+    );
+}
+
+/// Append adds the rows below what the sheet holds: nothing cleared, no header,
+/// and rows inserted so nothing under the table is written over.
+#[test]
+fn snk_gsheets_appends_below_what_is_there() {
+    let engine = engine_or_skip!();
+    let (base, seen, handle) = google_endpoint(vec![(200, GOOGLE_TOKEN), (200, r#"{"updates":{"updatedRows":2}}"#)]);
+    let tmp = tempfile::tempdir().unwrap();
+    let csv = write_file(tmp.path(), "in.csv", "id,event\n1,a\n2,b\n");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("s", "src.csv", json!({ "path": csv, "hasHeader": true })),
+            node("k", "snk.gsheets", json!({
+                "spreadsheet": "1Log", "range": "Log", "mode": "append",
+                "serviceAccountKey": service_account_key(&base), "endpoint": base,
+            })),
+        ]),
+        json!([main_edge("e1", "s", "k")]),
+    ));
+    let _ = handle.join();
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2, "a token and one write, nothing cleared");
+    assert!(
+        calls[1].0.starts_with("POST /v4/spreadsheets/1Log/values/Log:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS "),
+        "{}",
+        calls[1].0
+    );
+    let body: serde_json::Value = serde_json::from_str(&calls[1].1).unwrap();
+    assert_eq!(body["values"], json!([[1, "a"], [2, "b"]]));
+}
+
+/// The rows go in calls of at most 2 MiB, the header in the first.
+#[test]
+fn snk_gsheets_writes_in_calls_of_bounded_size() {
+    let engine = engine_or_skip!();
+    let (base, seen, handle) = google_endpoint(vec![(200, GOOGLE_TOKEN), (200, "{}"), (200, "{}"), (200, "{}")]);
+    let tmp = tempfile::tempdir().unwrap();
+    let blob = "x".repeat(900_000);
+    let csv = write_file(tmp.path(), "big.csv", &format!("id,blob\n1,{blob}\n2,{blob}\n3,{blob}\n"));
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("s", "src.csv", json!({ "path": csv, "hasHeader": true })),
+            node("k", "snk.gsheets", json!({
+                "spreadsheet": "1Big", "range": "Sheet1",
+                "serviceAccountKey": service_account_key(&base), "endpoint": base,
+            })),
+        ]),
+        json!([main_edge("e1", "s", "k")]),
+    ));
+    let _ = handle.join();
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 4, "a token, a clear and two writes");
+    let sizes: Vec<usize> = calls[2..]
+        .iter()
+        .map(|(_, b)| serde_json::from_str::<serde_json::Value>(b).unwrap()["values"].as_array().unwrap().len())
+        .collect();
+    assert_eq!(sizes, [3, 1], "the header and two rows, then the third");
+}
+
+/// Google's refusal to write names the account the sheet has to be shared with,
+/// as an editor this time.
+#[test]
+fn snk_gsheets_names_the_account_to_share_with_as_an_editor() {
+    let engine = engine_or_skip!();
+    let (base, _seen, handle) = google_endpoint(vec![
+        (200, GOOGLE_TOKEN),
+        (403, r#"{"error":{"code":403,"message":"The caller does not have permission","status":"PERMISSION_DENIED"}}"#),
+    ]);
+    let tmp = tempfile::tempdir().unwrap();
+    let csv = write_file(tmp.path(), "in.csv", "id\n1\n");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("s", "src.csv", json!({ "path": csv, "hasHeader": true })),
+            node("k", "snk.gsheets", json!({
+                "spreadsheet": "1Locked", "range": "Sheet1",
+                "serviceAccountKey": service_account_key(&base), "endpoint": base,
+            })),
+        ]),
+        json!([main_edge("e1", "s", "k")]),
+    ));
+    let _ = handle.join();
+    assert_eq!(r.status, "error");
+    let e = r.error.unwrap_or_default();
+    assert!(e.contains(SHEETS_READER) && e.contains("editor"), "{e}");
+}
+
+/// A sheet with a header and no rows yet reads as an empty table with its
+/// columns, not as an error.
+#[test]
+fn src_gsheets_reads_a_header_only_sheet_as_an_empty_table() {
+    let engine = engine_or_skip!();
+    let (base, _seen, handle) = google_endpoint(vec![(
+        200,
+        r#"{"range":"Sheet1!A1:B1","majorDimension":"ROWS","values":[["id","name"]]}"#,
+    )]);
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "empty.csv");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("g", "src.gsheets", json!({ "spreadsheet": "1Empty", "range": "Sheet1", "apiKey": "k", "endpoint": base })),
+            node("k", "snk.csv", json!({ "path": out, "hasHeader": true })),
+        ]),
+        json!([main_edge("e1", "g", "k")]),
+    ));
+    let _ = handle.join();
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    let written = std::fs::read_to_string(&out).unwrap_or_default();
+    assert_eq!(written.lines().next(), Some("id,name"), "{written}");
+}
+
+/// Google's refusal comes back in its own words, and a service account's names
+/// the account the sheet has to be shared with.
+#[test]
+fn src_gsheets_names_the_account_to_share_with_when_google_refuses() {
+    let engine = engine_or_skip!();
+    let (base, _seen, handle) = google_endpoint(vec![
+        (200, GOOGLE_TOKEN),
+        (403, r#"{"error":{"code":403,"message":"The caller does not have permission","status":"PERMISSION_DENIED"}}"#),
+    ]);
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "denied.jsonl");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("g", "src.gsheets", json!({
+                "spreadsheet": "1Private", "range": "A1:B2",
+                "serviceAccountKey": service_account_key(&base), "endpoint": base,
+            })),
+            node("k", "snk.jsonl", json!({ "path": out })),
+        ]),
+        json!([main_edge("e1", "g", "k")]),
+    ));
+    let _ = handle.join();
+    assert_eq!(r.status, "error");
+    let e = r.error.unwrap_or_default();
+    assert!(e.contains(SHEETS_READER) && e.contains("The caller does not have permission"), "{e}");
+    assert!(!e.contains("BEGIN PRIVATE KEY"), "the key never reaches a message");
+}
+
+/// An API that says another page exists and gives no cursor for it fails the
+/// node and names the path, rather than stopping as if the data had ended.
+#[test]
+fn src_graphql_fails_when_the_api_says_more_but_gives_no_cursor() {
+    let engine = engine_or_skip!();
+    let (url, _seen, handle) = graphql_pages(vec![
+        r#"{"data":{"items":{"nodes":[{"id":1}],"pageInfo":{"hasNextPage":true}}}}"#,
+    ]);
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "items.csv");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("g", "src.graphql", json!({
+                "url": url,
+                "query": "query ($after: String) { items(after: $after) { nodes { id } pageInfo { hasNextPage endCursor } } }",
+                "responsePath": "/data/items/nodes",
+                "cursorNextPath": "/data/items/pageInfo/endCursor",
+                "hasMorePath": "/data/items/pageInfo/hasNextPage",
+            })),
+            node("k", "snk.csv", json!({ "path": out, "hasHeader": true })),
+        ]),
+        json!([main_edge("e1", "g", "k")]),
+    ));
+    let _ = handle.join();
+    assert_eq!(r.status, "error", "a page it was told exists was never fetched");
+    let e = r.error.unwrap_or_default();
+    assert!(e.contains("/data/items/pageInfo/endCursor"), "names the path: {e}");
+}
+
+/// Max pages caps the walk, and reaching it with pages left fails the node
+/// rather than returning part of the connection as if it were all of it.
+#[test]
+fn src_graphql_fails_at_max_pages_with_pages_left() {
+    let engine = engine_or_skip!();
+    let (url, seen, handle) = graphql_pages(vec![
+        r#"{"data":{"items":{"nodes":[{"id":1}],"pageInfo":{"hasNextPage":true,"endCursor":"n2"}}}}"#,
+    ]);
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "items.csv");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("g", "src.graphql", json!({
+                "url": url,
+                "query": "query ($after: String) { items(after: $after) { nodes { id } pageInfo { hasNextPage endCursor } } }",
+                "responsePath": "/data/items/nodes",
+                "cursorNextPath": "/data/items/pageInfo/endCursor",
+                "hasMorePath": "/data/items/pageInfo/hasNextPage",
+                "maxPages": 1,
+            })),
+            node("k", "snk.csv", json!({ "path": out, "hasHeader": true })),
+        ]),
+        json!([main_edge("e1", "g", "k")]),
+    ));
+    let _ = handle.join();
+    assert_eq!(r.status, "error", "a capped walk is not the whole connection");
+    assert!(r.error.unwrap_or_default().contains("maxPages=1"));
+    assert_eq!(seen.lock().unwrap().len(), 1, "no request past the cap");
 }
 
 #[test]
@@ -11963,6 +14753,251 @@ fn snk_avro_writes_container_file_with_inferred_schema() {
         out_csv
     ));
     assert_eq!(alpha, "alpha");
+}
+
+/// fixture.orc was written by pyarrow 23 (Apache ORC C++) with zstd, so the
+/// reader is checked against a file it did not write: three rows, one column of
+/// every ORC type, nulls in most of them.
+fn orc_fixture() -> String {
+    norm(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixture.orc"))
+}
+
+/// An ORC file's columns and codec, as its footer records them.
+fn orc_footer(
+    path: &str,
+) -> (Vec<(String, arrow_schema::DataType)>, Option<orc_rust::compression::CompressionType>) {
+    let file = std::fs::File::open(path).expect("the ORC file");
+    let builder = orc_rust::ArrowReaderBuilder::try_new(file).expect("an ORC footer");
+    let columns = builder
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| (f.name().clone(), f.data_type().clone()))
+        .collect();
+    (columns, builder.file_metadata().compression().map(|c| c.compression_type()))
+}
+
+fn orc_to_parquet(engine: &DuckdbEngine, path: &str, out: &str) -> duckle_duckdb_engine::RunResult {
+    engine.execute_pipeline(&doc(
+        json!([
+            node("o", "src.orc", json!({ "path": path })),
+            node("k", "snk.parquet", json!({ "path": out })),
+        ]),
+        json!([main_edge("e1", "o", "k")]),
+    ))
+}
+
+#[test]
+fn src_orc_reads_every_type_an_apache_orc_file_holds() {
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "out.parquet");
+    let r = orc_to_parquet(&engine, &orc_fixture(), &out);
+    assert_eq!(r.status, "ok", "src.orc failed: {:?}", r.error);
+    let types: Vec<String> = duckdb_json(&format!("DESCRIBE SELECT * FROM read_parquet('{out}')"))
+        .iter()
+        .map(|c| format!("{} {}", c["column_name"].as_str().unwrap(), c["column_type"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        types,
+        [
+            "id BIGINT", "tiny TINYINT", "n INTEGER", "flag BOOLEAN", "price DECIMAL(10,2)",
+            "score DOUBLE", "ratio FLOAT", "name VARCHAR", "day DATE", "ts TIMESTAMP",
+            "ts_utc TIMESTAMP WITH TIME ZONE", "bin BLOB", "tags VARCHAR[]",
+            "attrs STRUCT(a INTEGER, b VARCHAR)", "kv MAP(VARCHAR, INTEGER)",
+        ]
+    );
+    let rows = duckdb_json(&format!(
+        "SELECT id, tiny, n, flag, price::VARCHAR AS price, score, ratio, name, day::VARCHAR AS day, \
+         ts::VARCHAR AS ts, epoch(ts_utc)::BIGINT AS ts_utc, hex(bin) AS bin, tags, attrs, kv \
+         FROM read_parquet('{out}') ORDER BY id"
+    ));
+    assert_eq!(
+        rows,
+        vec![
+            json!({"id": 1, "tiny": 1, "n": 10, "flag": true, "price": "12.50", "score": 1.5,
+                   "ratio": 0.5, "name": "alpha", "day": "2024-01-15", "ts": "2024-01-15 10:30:00.123456",
+                   "ts_utc": 1705314600, "bin": "0001", "tags": ["a", "b"], "attrs": {"a": 1, "b": "x"},
+                   "kv": {"x": 1}}),
+            // 1600 is outside what a count of nanoseconds holds, so it is read
+            // to the microsecond, as DuckDB's TIMESTAMP is.
+            json!({"id": 2, "tiny": -2, "n": 20, "flag": false, "price": "0.99", "score": 2.25,
+                   "ratio": 0.25, "name": "beta", "day": "2024-02-29", "ts": "1600-03-01 00:00:00",
+                   "ts_utc": null, "bin": "", "tags": [], "attrs": {"a": null, "b": "y"}, "kv": {}}),
+            json!({"id": 3, "tiny": 3, "n": null, "flag": true, "price": "100.00", "score": null,
+                   "ratio": 0.125, "name": null, "day": "1999-12-31", "ts": null, "ts_utc": 959860800,
+                   "bin": null, "tags": null, "attrs": null, "kv": null}),
+        ]
+    );
+}
+
+#[test]
+fn src_orc_reads_every_file_a_pattern_matches() {
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let parts = tmp.path().join("parts");
+    std::fs::create_dir(&parts).unwrap();
+    for name in ["part-0.orc", "part-1.orc"] {
+        std::fs::copy(orc_fixture(), parts.join(name)).unwrap();
+    }
+    std::fs::write(parts.join("notes.txt"), "not an ORC file").unwrap();
+    let out = out_path(tmp.path(), "out.parquet");
+    let pattern = format!("{}/*.orc", norm(&parts.to_string_lossy()));
+    let r = orc_to_parquet(&engine, &pattern, &out);
+    assert_eq!(r.status, "ok", "src.orc over a pattern failed: {:?}", r.error);
+    assert_eq!(count(&format!("read_parquet('{out}')")), 6, "three rows from each file");
+
+    // A pattern nothing matches is a mistake, not an empty table.
+    let none = format!("{}/*.orc", norm(&tmp.path().join("none").to_string_lossy()));
+    let r = orc_to_parquet(&engine, &none, &out);
+    assert_eq!(r.status, "error");
+    assert!(format!("{:?}", r.error).contains("no file matches"), "{:?}", r.error);
+}
+
+#[test]
+fn src_orc_names_the_file_whose_columns_differ() {
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let parts = tmp.path().join("mixed");
+    std::fs::create_dir(&parts).unwrap();
+    std::fs::copy(orc_fixture(), parts.join("a.orc")).unwrap();
+    let csv = write_file(tmp.path(), "in.csv", "id,city\n1,Oslo\n");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("s", "src.csv", json!({ "path": csv, "hasHeader": true })),
+            node("w", "snk.orc", json!({ "path": norm(&parts.join("b.orc").to_string_lossy()) })),
+        ]),
+        json!([main_edge("e1", "s", "w")]),
+    ));
+    assert_eq!(r.status, "ok", "snk.orc failed: {:?}", r.error);
+    let out = out_path(tmp.path(), "out.parquet");
+    let r = orc_to_parquet(&engine, &format!("{}/*.orc", norm(&parts.to_string_lossy())), &out);
+    assert_eq!(r.status, "error", "two files with different columns are not one table");
+    let err = format!("{:?}", r.error);
+    assert!(err.contains("a.orc") && err.contains("b.orc"), "name both files: {err}");
+}
+
+#[test]
+fn snk_orc_writes_a_typed_file_that_reads_back() {
+    use arrow_schema::{DataType, TimeUnit};
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let csv = write_file(tmp.path(), "kick.csv", "k\n1\n");
+    let orc = out_path(tmp.path(), "out.orc");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("s", "src.csv", json!({ "path": csv, "hasHeader": true })),
+            node("q", "code.sql", json!({ "sql": concat!(
+                "SELECT v.* FROM input, (VALUES ",
+                "(1::BIGINT, 2::INTEGER, 3::SMALLINT, 4::TINYINT, 1.5::DOUBLE, 0.5::FLOAT, 'alpha', true, ",
+                "DATE '2024-01-15', TIMESTAMP '2024-01-15 10:30:00.123456', TIMESTAMPTZ '2024-01-15 10:30:00+00', ",
+                "'\\x00\\x01'::BLOB, 255::UTINYINT, 65535::USMALLINT, 4294967295::UINTEGER, ",
+                "'b9a4c8de-0000-4000-8000-000000000001'::UUID, '{\"a\": 1}'::JSON), ",
+                "(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+                ") v(big, int, small, tiny, dbl, flt, txt, flag, day, ts, ts_utc, bin, u8, u16, u32, id, doc)"
+            ) })),
+            node("w", "snk.orc", json!({ "path": orc, "compression": "zstd" })),
+        ]),
+        json!([main_edge("e1", "s", "q"), main_edge("e2", "q", "w")]),
+    ));
+    assert_eq!(r.status, "ok", "snk.orc failed: {:?}", r.error);
+
+    let (columns, codec) = orc_footer(&orc);
+    assert_eq!(format!("{codec:?}"), "Some(Zstd)");
+    let ns = TimeUnit::Nanosecond;
+    let want: Vec<(String, DataType)> = [
+        ("big", DataType::Int64), ("int", DataType::Int32), ("small", DataType::Int16),
+        ("tiny", DataType::Int8), ("dbl", DataType::Float64), ("flt", DataType::Float32),
+        ("txt", DataType::Utf8), ("flag", DataType::Boolean), ("day", DataType::Date32),
+        ("ts", DataType::Timestamp(ns, None)), ("ts_utc", DataType::Timestamp(ns, Some("UTC".into()))),
+        ("bin", DataType::Binary),
+        // ORC has no unsigned integers: each widens to the signed type that holds all its values.
+        ("u8", DataType::Int16), ("u16", DataType::Int32), ("u32", DataType::Int64),
+        // ORC has no UUID or JSON type: both go as their text.
+        ("id", DataType::Utf8), ("doc", DataType::Utf8),
+    ]
+    .into_iter()
+    .map(|(n, t)| (n.to_string(), t))
+    .collect();
+    assert_eq!(columns, want);
+
+    let back = out_path(tmp.path(), "back.parquet");
+    let r = orc_to_parquet(&engine, &orc, &back);
+    assert_eq!(r.status, "ok", "src.orc on what snk.orc wrote: {:?}", r.error);
+    let rows = duckdb_json(&format!(
+        "SELECT big, int, small, tiny, dbl, flt, txt, flag, day::VARCHAR AS day, ts::VARCHAR AS ts, \
+         epoch(ts_utc)::BIGINT AS ts_utc, hex(bin) AS bin, u8, u16, u32, id, doc \
+         FROM read_parquet('{back}') ORDER BY big NULLS LAST"
+    ));
+    assert_eq!(
+        rows[0],
+        json!({"big": 1, "int": 2, "small": 3, "tiny": 4, "dbl": 1.5, "flt": 0.5, "txt": "alpha",
+               "flag": true, "day": "2024-01-15", "ts": "2024-01-15 10:30:00.123456",
+               "ts_utc": 1705314600, "bin": "0001", "u8": 255, "u16": 65535, "u32": 4294967295_u64,
+               "id": "b9a4c8de-0000-4000-8000-000000000001", "doc": "{\"a\": 1}"})
+    );
+    assert!(rows[1].as_object().unwrap().values().all(Value::is_null), "{}", rows[1]);
+}
+
+#[test]
+fn snk_orc_names_the_columns_it_cannot_write() {
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let csv = write_file(tmp.path(), "kick.csv", "k\n1\n");
+    let orc = out_path(tmp.path(), "out.orc");
+    std::fs::write(&orc, "the file from the last run").unwrap();
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("s", "src.csv", json!({ "path": csv, "hasHeader": true })),
+            node("q", "code.sql", json!({ "sql": concat!(
+                "SELECT k, CAST(12.50 AS DECIMAL(5,2)) AS amount, TIME '10:00' AS at, ",
+                "[1, 2] AS tags FROM input"
+            ) })),
+            node("w", "snk.orc", json!({ "path": orc })),
+        ]),
+        json!([main_edge("e1", "s", "q"), main_edge("e2", "q", "w")]),
+    ));
+    assert_eq!(r.status, "error", "a DECIMAL, a TIME and a list cannot be written to ORC here");
+    let err = format!("{:?}", r.error);
+    for named in ["amount (DECIMAL(5,2))", "at (TIME)", "tags (INTEGER[])"] {
+        assert!(err.contains(named), "name {named}: {err}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(&orc).unwrap(),
+        "the file from the last run",
+        "a refused write leaves the old file alone"
+    );
+}
+
+#[test]
+fn snk_orc_writes_the_columns_of_an_empty_result() {
+    use arrow_schema::DataType;
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let csv = write_file(tmp.path(), "kick.csv", "k\n1\n");
+    let orc = out_path(tmp.path(), "empty.orc");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("s", "src.csv", json!({ "path": csv, "hasHeader": true })),
+            node("q", "code.sql", json!({ "sql": "SELECT k AS id, 'x' AS name FROM input WHERE k > 5" })),
+            node("w", "snk.orc", json!({ "path": orc })),
+        ]),
+        json!([main_edge("e1", "s", "q"), main_edge("e2", "q", "w")]),
+    ));
+    assert_eq!(r.status, "ok", "snk.orc on no rows: {:?}", r.error);
+    let (columns, codec) = orc_footer(&orc);
+    assert_eq!(columns, vec![("id".to_string(), DataType::Int64), ("name".to_string(), DataType::Utf8)]);
+    assert_eq!(format!("{codec:?}"), "Some(Snappy)", "Snappy unless told otherwise");
+
+    let back = out_path(tmp.path(), "back.parquet");
+    let r = orc_to_parquet(&engine, &orc, &back);
+    assert_eq!(r.status, "ok", "src.orc on an empty file: {:?}", r.error);
+    assert_eq!(count(&format!("read_parquet('{back}')")), 0);
+    let types: Vec<String> = duckdb_json(&format!("DESCRIBE SELECT * FROM read_parquet('{back}')"))
+        .iter()
+        .map(|c| format!("{} {}", c["column_name"].as_str().unwrap(), c["column_type"].as_str().unwrap()))
+        .collect();
+    assert_eq!(types, ["id BIGINT", "name VARCHAR"]);
 }
 
 #[test]
@@ -13944,6 +16979,135 @@ fn ai_classify_through_jev_answers_in_set_and_reports_its_probability() {
         vec!["negative", "positive"],
         "the criteria ARE the categories - that is what makes the answer in-set"
     );
+}
+
+/// xf.ai.classify through Kev, a Jev-like decision model that runs on your own
+/// machine. Kev serves TypeSafe's System One API: the same typed `choice`
+/// question as Jev on the gateway, posted to /v1/systemone, and an answer that
+/// carries the probability of every option. Its server is open unless it was
+/// started with KEV_API_KEY, so the node needs no key and sends none.
+///
+/// Kev's answer also has a `confidence`, which is chance-corrected rather than
+/// the probability of the label it picked. The column stays that probability,
+/// as it is for Jev, so the two engines mean the same thing by it.
+#[test]
+fn ai_classify_through_kev_needs_no_key_and_reports_its_probability() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let engine = engine_or_skip!();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let cap = captured.clone();
+    let handle = std::thread::spawn(move || {
+        // One request per row, answering in the shape kev.serve returns:
+        // (choice, probability of it, Kev's chance-corrected confidence).
+        let replies = [("positive", 0.91_f64, 0.82_f64), ("negative", 0.77_f64, 0.54_f64)];
+        for (idx, stream) in incoming_bounded(&listener, 2).enumerate() {
+            let Ok(mut stream) = stream else { break };
+            stream.set_read_timeout(Some(Duration::from_millis(500))).ok();
+            stream.set_nodelay(true).ok();
+            let mut buf = Vec::with_capacity(8192);
+            let mut chunk = [0u8; 4096];
+            for _ in 0..16 {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    Err(_) => break,
+                }
+            }
+            cap.lock().unwrap().push(String::from_utf8_lossy(&buf).to_string());
+            let (choice, p, confidence) = replies[idx.min(replies.len() - 1)];
+            let other = if choice == "positive" { "negative" } else { "positive" };
+            let body = format!(
+                r#"{{"model":"kev-latest","answers":{{"category":{{"type":"choice","choice":"{}","confidence":{},"probabilities":{{"{}":{},"{}":{}}}}}}},"usage":{{"input_tokens":12,"output_tokens":31}},"latency_ms":41}}"#,
+                choice,
+                confidence,
+                choice,
+                p,
+                other,
+                1.0 - p
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(body.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let in_csv = write_file(tmp.path(), "in.csv", "id,text\n1,loved it\n2,hated it\n");
+    let out = out_path(tmp.path(), "out.csv");
+    let base = format!("http://127.0.0.1:{port}");
+    // No apiKey and no model: a local Kev server takes neither.
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("s", "src.csv", json!({ "path": in_csv, "hasHeader": true })),
+            node("c", "xf.ai.classify", json!({
+                "provider": "kev",
+                "inputColumn": "text",
+                "categories": "positive, negative",
+                "outputColumn": "category",
+                "baseUrl": base,
+            })),
+            node("k", "snk.csv", json!({ "path": out, "hasHeader": true })),
+        ]),
+        json!([main_edge("e1", "s", "c"), main_edge("e2", "c", "k")]),
+    ));
+    let _ = handle.join();
+    assert_eq!(r.status, "ok", "kev classify failed: {:?}", r.error);
+
+    let cat1 = scalar_string(&format!(
+        "SELECT category FROM read_csv_auto('{}') WHERE id = 1",
+        out
+    ));
+    assert_eq!(cat1, "positive");
+    let conf1 = scalar_string(&format!(
+        "SELECT CAST(category_confidence AS VARCHAR) FROM read_csv_auto('{}') WHERE id = 1",
+        out
+    ));
+    assert!(
+        conf1.starts_with("0.91"),
+        "the chosen label's probability, not Kev's confidence: {conf1}"
+    );
+    let cat2 = scalar_string(&format!(
+        "SELECT category FROM read_csv_auto('{}') WHERE id = 2",
+        out
+    ));
+    assert_eq!(cat2, "negative");
+
+    // The request is the System One contract, with no key to send.
+    let reqs = captured.lock().unwrap();
+    let first = reqs.first().expect("a request reached the stub").clone();
+    assert!(
+        first.starts_with("POST /v1/systemone "),
+        "wrong route: {}",
+        first.lines().next().unwrap_or("")
+    );
+    assert!(
+        !first.to_ascii_lowercase().contains("\r\nauthorization:"),
+        "no key was set, so no Authorization header should be sent"
+    );
+    let body_start = first.find("\r\n\r\n").map(|i| i + 4).unwrap_or(0);
+    let body: serde_json::Value =
+        serde_json::from_str(&first[body_start..]).expect("the body is JSON");
+    assert_eq!(body["model"], "kev-latest");
+    assert_eq!(body["state"], "loved it", "the row's text is the state");
+    assert_eq!(body["questions"]["category"]["type"], "choice");
+    let criteria = body["questions"]["category"]["criteria"]
+        .as_object()
+        .expect("a choice question's criteria carry the options");
+    let mut options: Vec<&String> = criteria.keys().collect();
+    options.sort();
+    assert_eq!(options, vec!["negative", "positive"]);
+    assert!(criteria.values().all(|v| v.is_null()), "options without descriptions");
 }
 
 /// xf.ai.dedupe: pre-stage rows with embedding column, run dedupe at
@@ -16300,6 +19464,387 @@ fn partial_run_returns_preview_rows_for_the_target_node() {
         "target preview should have the 2 filtered rows, got {}",
         target.rows.len()
     );
+}
+
+/// How many preview rows a run returned for one node, if it returned a preview.
+fn preview_rows_of(r: &duckle_duckdb_engine::RunResult, id: &str) -> Option<usize> {
+    r.preview.iter().find(|p| p.node_id == id).map(|p| p.rows.len())
+}
+
+#[test]
+fn a_partial_run_keeps_the_rows_asked_for_its_target_and_the_usual_100_elsewhere() {
+    // #372: a map of a node's geometry draws the rows its preview holds. Every
+    // step keeps 100, which is a sample, not a map. Run-to-here may ask for more
+    // for the ONE node being mapped; the steps above it must not grow with it,
+    // or every upstream preview would cross the wire at the larger size too.
+    let _env = env_guard();
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    let mut body = String::from("id\n");
+    for i in 0..400 {
+        body.push_str(&format!("{i}\n"));
+    }
+    let csv = write_file(ws, "in.csv", &body);
+    let pipeline = json!([
+        node("s", "src.csv", json!({ "path": csv, "hasHeader": true })),
+        node("f", "xf.filter", json!({ "predicate": "id >= 0" })),
+    ]);
+    let edges = json!([main_edge("e1", "s", "f")]);
+
+    let asked = engine.clone().with_target_preview_rows(250).execute_pipeline_with_events(
+        &doc(pipeline.clone(), edges.clone()),
+        Some("f"),
+        Some("MapRows"),
+        |_| {},
+    );
+    assert_eq!(asked.status, "ok", "partial run failed: {:?}", asked.error);
+    assert_eq!(preview_rows_of(&asked, "f"), Some(250), "the target keeps the rows asked for");
+    assert_eq!(preview_rows_of(&asked, "s"), Some(100), "the step above it keeps the usual 100");
+
+    let plain = engine.execute_pipeline_with_events(&doc(pipeline, edges), Some("f"), Some("MapRows"), |_| {});
+    assert_eq!(plain.status, "ok", "partial run failed: {:?}", plain.error);
+    assert_eq!(preview_rows_of(&plain, "f"), Some(100), "unasked, the target keeps 100 like every step");
+}
+
+#[test]
+fn a_geometry_previews_as_wkt_with_its_crs_on_both_execution_paths() {
+    // #372: the map reads each shape from the preview row as WKT and the CRS from
+    // the column's DuckDB type. A run-to-here takes the per-stage path and a full
+    // run of two batchable steps the batched one, and the two write previews with
+    // different serialisers (-json output versus COPY ... FORMAT json), so both
+    // are held to the same contract.
+    let _env = env_guard();
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    let csv = write_file(
+        ws,
+        "shapes.csv",
+        "id|wkt\n1|POINT (1.5 2)\n2|POLYGON ((0 0, 4 0, 4 3, 0 0))\n",
+    );
+    let pipeline = json!([
+        node("s", "src.csv", json!({ "path": csv, "hasHeader": true, "delimiter": "|" })),
+        node(
+            "g",
+            "xf.geo.create",
+            json!({ "source": "wkt", "wktColumn": "wkt", "crs": "EPSG:4326", "outputColumn": "geom" }),
+        ),
+    ]);
+    let edges = json!([main_edge("e1", "s", "g")]);
+    for target in [Some("g"), None] {
+        let r = engine.execute_pipeline_with_events(&doc(pipeline.clone(), edges.clone()), target, Some("Geo"), |_| {});
+        assert_eq!(r.status, "ok", "run (target {target:?}) failed: {:?}", r.error);
+        let p = r
+            .preview
+            .iter()
+            .find(|p| p.node_id == "g")
+            .unwrap_or_else(|| panic!("no preview for the geometry step (target {target:?})"));
+        let at = p.columns.iter().position(|c| c.name == "geom").expect("a geom column");
+        assert_eq!(
+            p.sql_types.get(at).map(String::as_str),
+            Some("GEOMETRY('EPSG:4326')"),
+            "the CRS travels in the column type (target {target:?})"
+        );
+        let shapes: Vec<&str> = p.rows.iter().filter_map(|r| r.get("geom").and_then(Value::as_str)).collect();
+        assert_eq!(
+            shapes,
+            vec!["POINT (1.5 2)", "POLYGON ((0 0, 4 0, 4 3, 0 0))"],
+            "each shape arrives as WKT (target {target:?})"
+        );
+    }
+}
+
+/// The rows a run reports for one link that leaves `source` from `port`.
+fn link_rows<'a>(r: &'a duckle_duckdb_engine::RunResult, source: &str, port: &str) -> Option<&'a Vec<Value>> {
+    r.link_previews
+        .iter()
+        .find(|l| l.preview.node_id == source && l.port == port)
+        .map(|l| &l.preview.rows)
+}
+
+#[test]
+fn a_reject_link_carries_the_rows_its_step_refused_on_both_paths() {
+    // After a run a link shows the rows that went down it. A main-port link
+    // carries its source step's own preview; a reject port sends DIFFERENT rows,
+    // which no preview held. A full run of these steps batches and a run-to-here
+    // goes a stage at a time, so both paths are held to the same answer.
+    let _env = env_guard();
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    let csv = write_file(ws, "orders.csv", "id,status\n1,paid\n2,pending\n3,paid\n4,refunded\n");
+    let pipeline = json!([
+        node("s", "src.csv", json!({ "path": csv, "hasHeader": true })),
+        node("f", "xf.filter", json!({ "predicate": "status = 'paid'" })),
+        node("ok", "snk.csv", json!({ "path": out_path(ws, "paid.csv"), "hasHeader": true })),
+        node("bad", "snk.csv", json!({ "path": out_path(ws, "refused.csv"), "hasHeader": true })),
+    ]);
+    let edges = json!([
+        main_edge("e1", "s", "f"),
+        main_edge("e2", "f", "ok"),
+        port_edge("e3", "f", "reject", "bad"),
+    ]);
+    for target in [None, Some("bad")] {
+        let r = engine.execute_pipeline_with_events(&doc(pipeline.clone(), edges.clone()), target, Some("Links"), |_| {});
+        assert_eq!(r.status, "ok", "run (target {target:?}) failed: {:?}", r.error);
+        let ids: Vec<i64> = link_rows(&r, "f", "reject")
+            .unwrap_or_else(|| panic!("no rows for the reject link (target {target:?})"))
+            .iter()
+            .filter_map(|row| row["id"].as_i64())
+            .collect();
+        assert_eq!(ids, vec![2, 4], "the reject link carries the rows the filter refused (target {target:?})");
+        assert!(
+            link_rows(&r, "f", "main").is_none(),
+            "a main link is its step's own preview, not a second copy (target {target:?})"
+        );
+    }
+}
+
+#[test]
+fn a_switch_case_link_carries_the_rows_of_its_case() {
+    let _env = env_guard();
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    let csv = write_file(ws, "amounts.csv", "id,amount\n1,50\n2,150\n3,250\n4,80\n");
+    let pipeline = json!([
+        node("s", "src.csv", json!({ "path": csv, "hasHeader": true })),
+        node("sw", "ctl.switch", json!({ "branches": { "high": "amount > 100", "low": "amount <= 100" } })),
+        node("kh", "snk.csv", json!({ "path": out_path(ws, "high.csv"), "hasHeader": true })),
+        node("kl", "snk.csv", json!({ "path": out_path(ws, "low.csv"), "hasHeader": true })),
+    ]);
+    let edges = json!([
+        main_edge("e1", "s", "sw"),
+        port_edge("e2", "sw", "case_1", "kh"),
+        port_edge("e3", "sw", "case_2", "kl"),
+    ]);
+    for target in [None, Some("kh")] {
+        let r = engine.execute_pipeline_with_events(&doc(pipeline.clone(), edges.clone()), target, Some("Cases"), |_| {});
+        assert_eq!(r.status, "ok", "run (target {target:?}) failed: {:?}", r.error);
+        let ids: Vec<i64> = link_rows(&r, "sw", "case_1")
+            .unwrap_or_else(|| panic!("no rows for the case_1 link (target {target:?})"))
+            .iter()
+            .filter_map(|row| row["id"].as_i64())
+            .collect();
+        assert_eq!(ids, vec![2, 3], "case_1 carries the high amounts (target {target:?})");
+    }
+}
+
+#[test]
+fn a_tagged_column_is_masked_on_a_link_too() {
+    // #301: every inspection surface is masked, and a link's rows are one. They
+    // are masked by the tags of the step the link leaves, as its own preview is.
+    let _env = env_guard();
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    let csv = write_file(ws, "people.csv", "id,token\n1,sk-live-1\n2,sk-live-2\n");
+    let mut f = node("f", "xf.filter", json!({ "predicate": "id = 1" }));
+    f["data"]["schema"] = json!([
+        { "name": "id", "type": "int64" },
+        { "name": "token", "type": "string", "tags": ["secret"] }
+    ]);
+    let pipeline = json!([
+        node("s", "src.csv", json!({ "path": csv, "hasHeader": true })),
+        f,
+        node("bad", "snk.csv", json!({ "path": out_path(ws, "refused.csv"), "hasHeader": true })),
+    ]);
+    let edges = json!([main_edge("e1", "s", "f"), port_edge("e2", "f", "reject", "bad")]);
+    let r = engine.execute_pipeline_with_events(&doc(pipeline, edges), None, Some("Masked"), |_| {});
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    let rows = link_rows(&r, "f", "reject").expect("rows for the reject link");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["token"], "***", "a secret must never reach a link's rows: {}", rows[0]);
+    assert_eq!(rows[0]["id"], 2, "an untagged column is untouched: {}", rows[0]);
+}
+
+/// s -> f -> k, with `condition` as the breakpoint on the link from f to k.
+fn breakpoint_pipeline(ws: &Path, condition: &str) -> PipelineDoc {
+    let csv = write_file(ws, "amounts.csv", "id,amount\n1,50\n2,-5\n3,70\n4,-1\n");
+    doc(
+        json!([
+            node("s", "src.csv", json!({ "path": csv, "hasHeader": true })),
+            node("f", "xf.filter", json!({ "predicate": "amount <> 0" })),
+            node("k", "snk.csv", json!({ "path": out_path(ws, "out.csv"), "hasHeader": true })),
+        ]),
+        json!([
+            main_edge("e1", "s", "f"),
+            { "id": "e2", "source": "f", "target": "k", "sourceHandle": "main", "targetHandle": "main",
+              "data": { "connectionType": "main", "breakpoint": condition } }
+        ]),
+    )
+}
+
+#[test]
+fn a_breakpoint_stops_an_editor_run_at_the_link_whose_rows_match() {
+    // Talend's trace debug: a condition on a link stops the run when a row that
+    // went down it matches, and shows those rows, before any step downstream
+    // reads them. The step past the link never runs, so its file is not written.
+    let _env = env_guard();
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    let r = engine.clone().with_breakpoints().execute_pipeline_with_events(
+        &breakpoint_pipeline(ws, "amount < 0"),
+        None,
+        Some("Stops"),
+        |_| {},
+    );
+    assert_eq!(r.status, "stopped", "{:?}", r.error);
+    let hit = r.stopped_at.as_ref().expect("where it stopped");
+    assert_eq!((hit.edge_id.as_str(), hit.source.as_str(), hit.target.as_str()), ("e2", "f", "k"));
+    assert_eq!(hit.matched, 2, "two rows went down the link with a negative amount");
+    let ids: Vec<i64> = hit.preview.rows.iter().filter_map(|row| row["id"].as_i64()).collect();
+    assert_eq!(ids, vec![2, 4], "the rows that matched are the ones shown");
+    assert_eq!(r.nodes.get("f").map(|s| s.status.as_str()), Some("ok"), "the step before the link ran");
+    // Its count is normally taken by the sink below it, which a stopped run never
+    // reaches; the run report must still say how many rows the step produced.
+    assert_eq!(r.nodes.get("f").and_then(|s| s.rows), Some(4), "the stopped-after step has its row count");
+    assert_eq!(r.nodes.get("k").map(|s| s.status.as_str()), Some("skipped"), "the step past the link did not");
+    assert!(!ws.join("out.csv").exists(), "a stopped run wrote the sink past its breakpoint");
+}
+
+#[test]
+fn the_rows_a_breakpoint_stopped_on_are_masked() {
+    // #301: they are one more inspection surface, masked by the tags of the step
+    // the link leaves, as that step's own preview is.
+    let _env = env_guard();
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    let csv = write_file(ws, "people.csv", "id,token\n1,sk-live-1\n2,sk-live-2\n");
+    let mut f = node("f", "xf.filter", json!({ "predicate": "id > 0" }));
+    f["data"]["schema"] = json!([
+        { "name": "id", "type": "int64" },
+        { "name": "token", "type": "string", "tags": ["secret"] }
+    ]);
+    let pipeline = json!([
+        node("s", "src.csv", json!({ "path": csv, "hasHeader": true })),
+        f,
+        node("k", "snk.csv", json!({ "path": out_path(ws, "out.csv"), "hasHeader": true })),
+    ]);
+    let edges = json!([
+        main_edge("e1", "s", "f"),
+        { "id": "e2", "source": "f", "target": "k", "data": { "connectionType": "main", "breakpoint": "id = 2" } }
+    ]);
+    let r = engine.with_breakpoints().execute_pipeline_with_events(&doc(pipeline, edges), None, Some("MaskedStop"), |_| {});
+    assert_eq!(r.status, "stopped", "{:?}", r.error);
+    let rows = &r.stopped_at.as_ref().expect("where it stopped").preview.rows;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["token"], "***", "a secret must never reach the rows a breakpoint shows: {}", rows[0]);
+}
+
+/// #292: s -> snk.wsserver on 127.0.0.1:`port`/rows.
+fn broadcast_pipeline(ws: &Path, port: u16) -> PipelineDoc {
+    let csv = write_file(ws, "ticks.csv", "id,price\n1,10.5\n2,11\n");
+    doc(
+        json!([
+            node("s", "src.csv", json!({ "path": csv, "hasHeader": true })),
+            node("b", "snk.wsserver", json!({ "host": "127.0.0.1", "port": port, "path": "/rows" })),
+        ]),
+        json!([main_edge("e1", "s", "b")]),
+    )
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+#[test]
+fn a_follow_loop_broadcasts_each_pass_to_the_consumers_attached() {
+    // The loop owns the listener (a broadcast hub), so a consumer that attaches
+    // between passes stays attached and is sent each later pass's rows, one JSON
+    // object per message. The first pass opens the port with nobody there,
+    // which is still a successful pass.
+    use tokio_tungstenite::tungstenite::{self, Message};
+    let _env = env_guard();
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let pipeline = broadcast_pipeline(tmp.path(), port);
+    let looped = engine.with_broadcast_hub(duckle_duckdb_engine::broadcast::Hub::new());
+
+    let first = looped.execute_pipeline(&pipeline);
+    assert_eq!(first.status, "ok", "{:?}", first.error);
+    let (mut consumer, _) = tungstenite::connect(format!("ws://127.0.0.1:{port}/rows")).expect("a consumer attaches");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let second = looped.execute_pipeline(&pipeline);
+    assert_eq!(second.status, "ok", "{:?}", second.error);
+    let note = second.nodes.get("b").and_then(|s| s.note.clone()).unwrap_or_default();
+    assert!(note.contains("2 row(s)") && note.contains("1 consumer(s)"), "the pass reports what it broadcast: {note}");
+    let rows: Vec<Value> = (0..2)
+        .map(|_| match consumer.read().expect("a message") {
+            Message::Text(t) => serde_json::from_str(&t).expect("each message is a JSON row"),
+            other => panic!("expected text, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(rows[0]["id"], 1);
+    assert_eq!(rows[1]["price"], 11.0);
+}
+
+#[test]
+fn a_run_outside_a_follow_loop_refuses_the_server_sink() {
+    // A single run would open the port and close it again with nobody attached,
+    // which looks like a broadcast and is not one.
+    let _env = env_guard();
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let r = engine.execute_pipeline(&broadcast_pipeline(tmp.path(), free_port()));
+    assert_eq!(r.status, "error");
+    let error = r.error.unwrap_or_default();
+    assert!(error.contains("duckle-runner follow"), "{error}");
+}
+
+#[test]
+fn a_run_that_did_not_ask_for_breakpoints_runs_straight_through_them() {
+    // The same file, scheduled or run headless, must not stop: a breakpoint is
+    // for the person debugging in the editor, not for the run that ships data.
+    let _env = env_guard();
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    let r = engine.execute_pipeline_with_events(&breakpoint_pipeline(ws, "amount < 0"), None, Some("Through"), |_| {});
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    assert!(r.stopped_at.is_none());
+    assert!(ws.join("out.csv").exists(), "the sink was not written");
+}
+
+#[test]
+fn a_breakpoint_that_matches_nothing_lets_the_run_finish() {
+    let _env = env_guard();
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    let r = engine.with_breakpoints().execute_pipeline_with_events(
+        &breakpoint_pipeline(ws, "amount > 1000"),
+        None,
+        Some("Nothing"),
+        |_| {},
+    );
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    assert!(r.stopped_at.is_none());
+    assert!(ws.join("out.csv").exists(), "the sink was not written");
+}
+
+#[test]
+fn a_breakpoint_that_cannot_be_checked_fails_the_run_and_says_which() {
+    // A condition with a mistake in it must not pass silently: a breakpoint that
+    // can never fire looks exactly like one that found nothing.
+    let _env = env_guard();
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    let r = engine.with_breakpoints().execute_pipeline_with_events(
+        &breakpoint_pipeline(ws, "no_such_column < 0"),
+        None,
+        Some("Broken"),
+        |_| {},
+    );
+    assert_eq!(r.status, "error");
+    let error = r.error.unwrap_or_default();
+    assert!(error.contains("breakpoint") && error.contains("f") && error.contains("k"), "{error}");
+    assert!(!ws.join("out.csv").exists(), "a run that could not check its breakpoint went on to write");
 }
 
 #[test]
@@ -20523,7 +24068,9 @@ fn src_kafka_resumes_where_the_last_successful_run_stopped() {
         }
     };
     // A fresh topic per run, so a previous run's records cannot make this pass.
-    let topic = format!("duckle-resume-{}", std::process::id());
+    // The pid alone is not enough: Windows gives a finished process's id to a new
+    // one, and a broker that outlives the run still holds that topic.
+    let topic = format!("duckle-resume-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
 
     let tmp = tempfile::tempdir().unwrap();
     let ws = tmp.path().join("ws");
@@ -20591,6 +24138,107 @@ fn src_kafka_resumes_where_the_last_successful_run_stopped() {
     assert_eq!(v.get("next_offset").and_then(|x| x.as_i64()), Some(6));
 }
 
+/// Reading every partition of a topic: the records of all of them, each with its
+/// partition, and with Resume on, the next run reads only what came after in
+/// each. Turned on for a node that read one partition, it keeps that place.
+/// Env-gated like the tests above (DUCKLE_KAFKA_BROKERS).
+#[test]
+fn src_kafka_reads_every_partition_and_resumes_each() {
+    let engine = engine_or_skip!();
+    let brokers = match std::env::var("DUCKLE_KAFKA_BROKERS").ok() {
+        Some(b) if !b.is_empty() => b,
+        _ => {
+            eprintln!("skipping: set DUCKLE_KAFKA_BROKERS to run Kafka tests");
+            return;
+        }
+    };
+    // Three partitions, made here: on a one-partition topic this would pass
+    // without reading more than one.
+    let topic = format!("duckle-allparts-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let client = rskafka::client::ClientBuilder::new(brokers.split(',').map(str::to_string).collect())
+            .build()
+            .await
+            .expect("a broker");
+        client.controller_client().unwrap().create_topic(&topic, 3, 1, 5_000).await.expect("a topic");
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::env::set_var("DUCKLE_WORKSPACE", ws.to_string_lossy().to_string());
+
+    // The same rows into each partition, one sink per partition.
+    let produce = |csv_text: &str, name: &str| {
+        let csv = write_file(tmp.path(), name, csv_text);
+        let sink = |id: &str, p: i64| {
+            node(id, "snk.kafka", json!({ "brokers": &brokers, "topic": &topic, "partitionId": p }))
+        };
+        let r = engine.execute_pipeline(&doc(
+            json!([
+                node("s", "src.csv", json!({ "path": csv, "hasHeader": true })),
+                sink("k0", 0),
+                sink("k1", 1),
+                sink("k2", 2),
+            ]),
+            json!([main_edge("e0", "s", "k0"), main_edge("e1", "s", "k1"), main_edge("e2", "s", "k2")]),
+        ));
+        assert_eq!(r.status, "ok", "produce failed: {:?}", r.error);
+    };
+    // What one read took, as (partition, name) pairs, sorted. A one-partition
+    // read has no partition column; its records read as partition -1. Each value
+    // is the produced row as JSON, and its name says which row it was.
+    let consume = |out: &str, every: bool| -> Vec<(i64, String)> {
+        let which = if every { json!({ "allPartitions": true }) } else { json!({ "partitionId": 0 }) };
+        let mut props = json!({
+            "brokers": &brokers, "topic": &topic, "startOffset": -1, "maxRecords": 100, "trackOffset": true,
+        });
+        props.as_object_mut().unwrap().extend(which.as_object().unwrap().clone());
+        let r = engine.execute_pipeline_named(
+            &doc(
+                json!([node("k", "src.kafka", props), node("o", "snk.jsonl", json!({ "path": out }))]),
+                json!([main_edge("e", "k", "o")]),
+            ),
+            "all_partitions_demo",
+        );
+        assert_eq!(r.status, "ok", "consume failed: {:?}", r.error);
+        let mut seen: Vec<(i64, String)> = std::fs::read_to_string(out)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| {
+                let row: serde_json::Value = serde_json::from_str(line).unwrap();
+                let value: serde_json::Value = serde_json::from_str(row["value"].as_str().unwrap()).unwrap();
+                (row["partition"].as_i64().unwrap_or(-1), value["name"].as_str().unwrap().to_string())
+            })
+            .collect();
+        seen.sort();
+        seen
+    };
+    let pairs = |want: &[(i64, &str)]| -> Vec<(i64, String)> { want.iter().map(|(p, v)| (*p, v.to_string())).collect() };
+
+    produce("id,name\n1,a\n2,b\n", "first.csv");
+    assert_eq!(consume(&out_path(tmp.path(), "one.jsonl"), false), pairs(&[(-1, "a"), (-1, "b")]), "partition 0 alone");
+    // Turned on for a node that already read partition 0: that partition keeps
+    // its place, and the other two are read from the start.
+    assert_eq!(
+        consume(&out_path(tmp.path(), "all.jsonl"), true),
+        pairs(&[(1, "a"), (1, "b"), (2, "a"), (2, "b")]),
+        "the two other partitions, and partition 0 not again"
+    );
+
+    produce("id,name\n3,c\n", "second.csv");
+    assert_eq!(
+        consume(&out_path(tmp.path(), "next.jsonl"), true),
+        pairs(&[(0, "c"), (1, "c"), (2, "c")]),
+        "only what came after, in each partition"
+    );
+    let state: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(ws.join("state").join("all_partitions_demo").join("k.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(state["partitions"], json!({ "0": 3, "1": 3, "2": 3 }), "where each partition resumes");
+}
+
 /// #253 follow-up, reported after the first implementation shipped: a run that
 /// could not write its deferred state still reported "ok".
 ///
@@ -20639,6 +24287,255 @@ fn a_run_that_cannot_record_its_state_does_not_report_ok() {
         "the error should name the path it could not write: {}",
         err
     );
+}
+
+/// What a #406 test needs: an incremental load appending to a CSV, run under
+/// one name in a workspace of its own.
+struct CarryCase {
+    ws: tempfile::TempDir,
+    name: &'static str,
+}
+
+impl CarryCase {
+    fn new(name: &'static str) -> Self {
+        let ws = tempfile::tempdir().unwrap();
+        std::env::set_var("DUCKLE_WORKSPACE", ws.path());
+        CarryCase { ws, name }
+    }
+    fn input(&self) -> String {
+        out_path(self.ws.path(), "in.csv")
+    }
+    fn output(&self) -> String {
+        out_path(self.ws.path(), "out.csv")
+    }
+    fn pipeline(&self) -> PipelineDoc {
+        doc(
+            json!([
+                node("s", "src.csv", json!({ "path": self.input(), "hasHeader": true })),
+                node("inc", "xf.incremental", json!({ "column": "sequence" })),
+                node("k", "snk.csv", json!({ "path": self.output(), "hasHeader": true, "mode": "append" })),
+            ]),
+            json!([main_edge("e1", "s", "inc"), main_edge("e2", "inc", "k")]),
+        )
+    }
+    fn state_dir(&self) -> std::path::PathBuf {
+        self.ws.path().join("state").join(self.name)
+    }
+    fn state(&self) -> String {
+        std::fs::read_to_string(self.state_dir().join("inc.json")).unwrap_or_default()
+    }
+    fn kept(&self) -> std::path::PathBuf {
+        self.state_dir().join("inc.json.unrecorded")
+    }
+    fn rows(&self, upto: i64) {
+        let mut csv = String::from("sequence,id\n");
+        for s in 1..=upto {
+            csv.push_str(&format!("{},{}\n", s, 100 + s));
+        }
+        std::fs::write(self.input(), csv).unwrap();
+    }
+    /// Every id in the output, in order, duplicates included.
+    fn ids(&self) -> String {
+        scalar_string(&format!(
+            "SELECT string_agg(id::VARCHAR, ',' ORDER BY id) FROM read_csv_auto('{}')",
+            self.output()
+        ))
+    }
+    fn run(&self, engine: &DuckdbEngine) -> duckle_duckdb_engine::RunResult {
+        engine.execute_pipeline_named(&self.pipeline(), self.name)
+    }
+    /// Runs A and B of the report: three rows saved at mark 3, then two more
+    /// whose mark cannot be saved because a DIRECTORY sits where the flush puts
+    /// its temp file. That fails on every platform without permission games and
+    /// leaves the state file readable, as the reporter's lock did.
+    fn run_until_the_save_fails(&self, engine: &DuckdbEngine) -> (duckle_duckdb_engine::RunResult, std::path::PathBuf) {
+        self.rows(3);
+        let a = self.run(engine);
+        assert_eq!(a.status, "ok", "run A: {:?}", a.error);
+        self.rows(5);
+        let blocker = self.state_dir().join("inc.json.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        let b = self.run(engine);
+        assert_eq!(b.status, "error", "a run whose mark was not saved must not report ok");
+        assert_eq!(self.ids(), "101,102,103,104,105", "run B wrote its rows before the save failed");
+        assert!(self.state().contains("\"3\""), "the saved mark is still 3: {}", self.state());
+        (b, blocker)
+    }
+}
+
+/// #406: a run whose rows were written but whose watermark could not be saved
+/// must not make the next run write those rows again.
+///
+/// The deferred flush saves the mark after every sink has written, so when that
+/// save fails the output already holds the rows. The next run started from the
+/// old mark and appended them a second time, and the error left the reader to
+/// assume a re-run was safe. Now the position the run reached is kept beside
+/// the state file and put in place before the next run reads anything; while
+/// it still cannot be put in place, a run refuses to start rather than read
+/// those rows again.
+#[test]
+fn a_position_that_could_not_be_saved_is_carried_to_the_next_run() {
+    let _env = env_guard();
+    let engine = engine_or_skip!();
+    let case = CarryCase::new("carry");
+    let (b, blocker) = case.run_until_the_save_fails(&engine);
+    let err = b.error.unwrap_or_default();
+    assert!(err.contains("wrote its output"), "the error must say the rows are written: {err}");
+    assert!(err.contains("inc.json.unrecorded"), "the error must say where the position waits: {err}");
+    assert!(case.kept().exists(), "the position run B reached is kept");
+
+    // Still blocked. Starting from mark 3 would append 104 and 105 again.
+    let c = case.run(&engine);
+    let err = c.error.unwrap_or_default();
+    assert_eq!(c.status, "error", "a run that cannot put the kept position in place must not run");
+    assert!(err.contains("still not recorded"), "{err}");
+    assert_eq!(case.ids(), "101,102,103,104,105", "the refused run read and wrote nothing");
+    assert!(case.kept().exists(), "the kept position waits for a run that can use it");
+
+    // The cause is gone, and nothing else changed.
+    std::fs::remove_dir(&blocker).unwrap();
+    let d = case.run(&engine);
+    std::env::remove_var("DUCKLE_WORKSPACE");
+    assert_eq!(d.status, "ok", "run D: {:?}", d.error);
+    assert_eq!(case.ids(), "101,102,103,104,105", "104 and 105 were appended a second time");
+    assert!(case.state().contains("\"5\""), "the mark run B reached is in place: {}", case.state());
+    assert!(!case.kept().exists(), "a kept position is used once");
+}
+
+/// #406: a change made to a position after a run failed to save its own wins
+/// over the position that run kept, as an edit made during a run wins over
+/// that run's flush. Made here by writing the file, not through the backfill
+/// tools, which drop a kept position themselves.
+#[test]
+fn a_change_made_after_the_failed_save_wins_over_the_kept_position() {
+    let _env = env_guard();
+    let engine = engine_or_skip!();
+    let case = CarryCase::new("carry_edit");
+    let (_, blocker) = case.run_until_the_save_fails(&engine);
+    std::fs::remove_dir(&blocker).unwrap();
+    std::fs::write(
+        case.state_dir().join("inc.json"),
+        r#"{"column":"sequence","value":"3","type":"BIGINT","note":"moved by hand"}"#,
+    )
+    .unwrap();
+
+    let c = case.run(&engine);
+    std::env::remove_var("DUCKLE_WORKSPACE");
+    assert_eq!(c.status, "ok", "run C: {:?}", c.error);
+    assert_eq!(
+        case.ids(),
+        "101,102,103,104,104,105,105",
+        "the run resumes from the position set after the failure, not from the kept one"
+    );
+    assert!(!case.kept().exists(), "a kept position that lost to a change is dropped, not left to apply later");
+}
+
+/// #406: when not even the side file can be written - a full disk, a folder
+/// that refuses every write - nothing can stop the next run reading the rows
+/// again, so the error has to say so rather than leave a re-run looking safe.
+#[test]
+fn when_the_position_cannot_be_kept_the_error_says_the_rows_will_be_read_again() {
+    let _env = env_guard();
+    let engine = engine_or_skip!();
+    let case = CarryCase::new("carry_none");
+    std::fs::create_dir_all(case.state_dir().join("inc.json.unrecorded.tmp")).unwrap();
+    let (b, _) = case.run_until_the_save_fails(&engine);
+    std::env::remove_var("DUCKLE_WORKSPACE");
+    let err = b.error.unwrap_or_default();
+    assert!(err.contains("wrote its output"), "{err}");
+    assert!(
+        err.contains("reads these rows again") && err.contains("twice"),
+        "the error must say the next run repeats these rows: {err}"
+    );
+    assert!(!case.kept().exists());
+}
+
+/// #406: a "Run from here" records no state, so it neither puts a kept position
+/// in place nor fails because it cannot. The next full run does that.
+#[test]
+fn a_partial_run_leaves_a_kept_position_for_the_next_full_run() {
+    let _env = env_guard();
+    let engine = engine_or_skip!();
+    let case = CarryCase::new("carry_partial");
+    let (_, _blocker) = case.run_until_the_save_fails(&engine);
+    let partial = engine.execute_pipeline_with_events(&case.pipeline(), Some("inc"), Some(case.name), |_| {});
+    std::env::remove_var("DUCKLE_WORKSPACE");
+    assert_eq!(
+        partial.status, "ok",
+        "a partial run failed over a position it does not record: {:?}",
+        partial.error
+    );
+    assert!(case.kept().exists(), "a partial run must leave the kept position for a full run");
+    assert!(case.state().contains("\"3\""), "a partial run must not put it in place: {}", case.state());
+}
+
+/// #406 as reported: the state file held open for reading by another process,
+/// sharing read access only, so it reads but cannot be replaced - the .NET
+/// `FileShare.Read` handle the report used. Windows only, because elsewhere an
+/// open file does not stop a rename.
+#[cfg(windows)]
+#[test]
+fn issue_406_a_locked_watermark_file_does_not_lead_to_duplicate_rows() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 0x1;
+    let _env = env_guard();
+    let engine = engine_or_skip!();
+    let case = CarryCase::new("lab_csv_pilot");
+    case.rows(3);
+    let a = case.run(&engine);
+    assert_eq!(a.status, "ok", "run A: {:?}", a.error);
+
+    case.rows(5);
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(case.state_dir().join("inc.json"))
+        .unwrap();
+    let b = case.run(&engine);
+    let err = b.error.unwrap_or_default();
+    assert_eq!(b.status, "error");
+    assert!(err.contains("rename into place"), "{err}");
+    assert_eq!(case.ids(), "101,102,103,104,105");
+    drop(lock);
+
+    let c = case.run(&engine);
+    std::env::remove_var("DUCKLE_WORKSPACE");
+    assert_eq!(c.status, "ok", "run C: {:?}", c.error);
+    assert_eq!(case.ids(), "101,102,103,104,105", "the retry appended 104 and 105 again");
+    assert!(case.state().contains("\"5\""), "{}", case.state());
+}
+
+/// #406: a state file that exists but cannot be READ is not a changed one. Read
+/// as missing, it would drop the kept position as overruled, and the node,
+/// unable to read its mark either, would read every row again. The run stops.
+/// Windows only, for the lock that refuses even a read.
+#[cfg(windows)]
+#[test]
+fn an_unreadable_state_file_stops_the_run_rather_than_drop_the_kept_position() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let _env = env_guard();
+    let engine = engine_or_skip!();
+    let case = CarryCase::new("carry_unreadable");
+    let (_, blocker) = case.run_until_the_save_fails(&engine);
+    std::fs::remove_dir(&blocker).unwrap();
+
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(case.state_dir().join("inc.json"))
+        .unwrap();
+    let c = case.run(&engine);
+    drop(lock);
+    let err = c.error.unwrap_or_default();
+    assert_eq!(c.status, "error", "a run that could not check the kept position must not run");
+    assert!(err.contains("still not recorded"), "{err}");
+    assert_eq!(case.ids(), "101,102,103,104,105", "the run read the rows again");
+    assert!(case.kept().exists(), "the kept position was dropped as though it had been overruled");
+
+    let d = case.run(&engine);
+    std::env::remove_var("DUCKLE_WORKSPACE");
+    assert_eq!(d.status, "ok", "run D: {:?}", d.error);
+    assert_eq!(case.ids(), "101,102,103,104,105");
 }
 
 /// #10 follow-up: a declared date format is part of the source contract, so
@@ -26617,6 +30514,1004 @@ fn snk_manticore_splits_rows_into_batches() {
 }
 
 // ---------------------------------------------------------------------------
+// src.druid / snk.druid (#23): Apache Druid. The source runs Druid SQL and
+// reads the arrayLines result, whose header rows carry each column's SQL type
+// and whose blank trailer line is how a cut-off result is told from a whole
+// one. The sink submits a native batch (index_parallel) task with the rows
+// inline, then follows the task's status until it succeeds or fails.
+// ---------------------------------------------------------------------------
+
+/// Serve `responses` (status, body) in order on 127.0.0.1, one connection
+/// each. Each request is read whole (head, then Content-Length bytes) and
+/// forwarded down the channel as text. Returns (port, receiver).
+fn druid_stub(responses: Vec<(u16, String)>) -> (u16, std::sync::mpsc::Receiver<String>) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind druid stub");
+    let port = listener.local_addr().unwrap().port();
+    let count = responses.len();
+    std::thread::spawn(move || {
+        for (i, stream) in incoming_bounded(&listener, count).enumerate() {
+            let Ok(mut stream) = stream else { break };
+            stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            let head_end = loop {
+                if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break Some(p + 4);
+                }
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break None,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            };
+            if let Some(head_end) = head_end {
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_lowercase();
+                let len = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while buf.len() < head_end + len {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+            }
+            let _ = tx.send(String::from_utf8_lossy(&buf).to_string());
+            let (status, body) = &responses[i];
+            let resp = format!(
+                "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status,
+                if *status == 200 { "OK" } else { "Error" },
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+    });
+    (port, rx)
+}
+
+/// The JSON body of a raw HTTP request.
+fn druid_request_json(req: &str) -> Value {
+    serde_json::from_str(req.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap_or(Value::Null)
+}
+
+/// (name, type) of every column in a Parquet file, in order.
+fn parquet_columns(path: &str) -> Vec<(String, String)> {
+    duckdb_json(&format!("DESCRIBE SELECT * FROM read_parquet('{}')", path))
+        .iter()
+        .map(|d| {
+            (
+                d["column_name"].as_str().unwrap_or_default().to_string(),
+                d["column_type"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// An arrayLines answer: the three header rows (names, Druid types, SQL
+/// types), the rows, then the blank trailer line Druid ends a whole result
+/// with.
+fn druid_array_lines(header: [&str; 3], rows: &[&str]) -> String {
+    let mut lines: Vec<&str> = header.to_vec();
+    lines.extend_from_slice(rows);
+    format!("{}\n\n", lines.join("\n"))
+}
+
+const WIKI_HEADER: [&str; 3] = [
+    r#"["__time","channel","added","ratio","is_robot"]"#,
+    r#"["LONG","STRING","LONG","DOUBLE","LONG"]"#,
+    r#"["TIMESTAMP","VARCHAR","BIGINT","DOUBLE","BOOLEAN"]"#,
+];
+
+/// Run src.druid against `body` into a Parquet file; returns the result, the
+/// file and the request Druid was sent.
+fn run_druid_source(
+    engine: &DuckdbEngine,
+    status: u16,
+    body: String,
+    extra: Value,
+) -> (duckle_duckdb_engine::RunResult, String, tempfile::TempDir, Option<String>) {
+    let (port, rx) = druid_stub(vec![(status, body)]);
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "out.parquet");
+    let mut props = json!({
+        "endpoint": format!("http://127.0.0.1:{}", port),
+        "query": "SELECT __time, channel, added, ratio, is_robot FROM wikipedia",
+    });
+    for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+        props[k] = v;
+    }
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("d", "src.druid", props),
+            node("k", "snk.parquet", json!({ "path": out })),
+        ]),
+        json!([main_edge("e1", "d", "k")]),
+    ));
+    let req = rx.recv_timeout(std::time::Duration::from_secs(5)).ok();
+    (r, out, tmp, req)
+}
+
+#[test]
+fn src_druid_types_columns_from_the_sql_header_in_query_order() {
+    let engine = engine_or_skip!();
+    let body = druid_array_lines(
+        WIKI_HEADER,
+        &[
+            r##"["2016-06-27T00:00:11.080Z","#sv.wikipedia",31,0.5,true]"##,
+            r##"["2016-06-27T00:00:17.457Z","#ja.wikipedia",125,1.25,false]"##,
+        ],
+    );
+    let (r, out, _tmp, req) = run_druid_source(
+        &engine,
+        200,
+        body,
+        json!({ "username": "reader", "password": "s3cret", "context": "{\"sqlTimeZone\": \"UTC\"}" }),
+    );
+    assert_eq!(r.status, "ok", "druid source failed: {:?}", r.error);
+
+    let req = req.expect("the SQL request");
+    assert!(req.starts_with("POST /druid/v2/sql "), "expected POST /druid/v2/sql: {}", req);
+    // base64("reader:s3cret")
+    assert!(
+        req.contains("Authorization: Basic cmVhZGVyOnMzY3JldA=="),
+        "expected HTTP Basic credentials: {}",
+        req
+    );
+    let sent = druid_request_json(&req);
+    assert_eq!(sent["query"], "SELECT __time, channel, added, ratio, is_robot FROM wikipedia");
+    assert_eq!(sent["resultFormat"], "arrayLines");
+    assert_eq!(sent["header"], true);
+    assert_eq!(sent["typesHeader"], true);
+    assert_eq!(sent["sqlTypesHeader"], true);
+    assert_eq!(sent["context"]["sqlTimeZone"], "UTC", "the query context goes as an object: {sent}");
+
+    assert_eq!(
+        parquet_columns(&out),
+        vec![
+            ("__time".to_string(), "TIMESTAMP".to_string()),
+            ("channel".to_string(), "VARCHAR".to_string()),
+            ("added".to_string(), "BIGINT".to_string()),
+            ("ratio".to_string(), "DOUBLE".to_string()),
+            ("is_robot".to_string(), "BOOLEAN".to_string()),
+        ],
+        "SQL types from the header, in the query's own column order"
+    );
+    let rows = duckdb_json(&format!(
+        "SELECT CAST(__time AS VARCHAR) AS t, channel, added, ratio, is_robot FROM read_parquet('{}') ORDER BY added",
+        out
+    ));
+    assert_eq!(rows[0]["t"], "2016-06-27 00:00:11.08");
+    assert_eq!(rows[0]["channel"], "#sv.wikipedia");
+    assert_eq!(rows[1]["added"], 125);
+    assert_eq!(rows[1]["ratio"], 1.25);
+    assert_eq!(rows[1]["is_robot"], false);
+}
+
+#[test]
+fn src_druid_types_an_empty_result_from_its_header() {
+    // No rows, but Druid still sent the header: the table is typed from it
+    // rather than refused for having nothing to infer types from.
+    let engine = engine_or_skip!();
+    let (r, out, _tmp, _req) =
+        run_druid_source(&engine, 200, druid_array_lines(WIKI_HEADER, &[]), json!({}));
+    assert_eq!(r.status, "ok", "an empty Druid result should load: {:?}", r.error);
+    assert_eq!(count(&format!("read_parquet('{}')", out)), 0);
+    assert_eq!(parquet_columns(&out).len(), 5);
+    assert_eq!(parquet_columns(&out)[0], ("__time".to_string(), "TIMESTAMP".to_string()));
+}
+
+#[test]
+fn src_druid_reports_the_error_druid_gives() {
+    let engine = engine_or_skip!();
+    let body = r#"{"error":"druidException","errorCode":"invalidInput","persona":"USER","category":"INVALID_INPUT","errorMessage":"Object 'nope' not found within 'druid'","context":{}}"#;
+    let (r, _out, _tmp, _req) = run_druid_source(&engine, 400, body.to_string(), json!({}));
+    assert_eq!(r.status, "error");
+    let err = r.error.unwrap_or_default();
+    assert!(
+        err.contains("Object 'nope' not found within 'druid'"),
+        "the run should say what Druid said: {}",
+        err
+    );
+}
+
+#[test]
+fn src_druid_fails_a_result_cut_off_before_its_trailer() {
+    // arrayLines ends a whole result with a blank line. A stream that stops
+    // without it was cut off (Druid cannot change the status once rows have
+    // gone out), so the rows that did arrive must not load as if complete.
+    let engine = engine_or_skip!();
+    let mut body = WIKI_HEADER.join("\n");
+    body.push('\n');
+    body.push_str(r##"["2016-06-27T00:00:11.080Z","#sv.wikipedia",31,0.5,true]"##);
+    body.push('\n');
+    let (r, _out, _tmp, _req) = run_druid_source(&engine, 200, body, json!({}));
+    assert_eq!(r.status, "error", "a cut-off result must fail the run");
+    let err = r.error.unwrap_or_default();
+    assert!(err.contains("cut off"), "the error should say the result was cut off: {}", err);
+}
+
+#[test]
+fn src_druid_reads_dates_and_arrays_as_their_own_types() {
+    // As Druid 38 answers: a DATE comes as a full ISO timestamp, and an array
+    // column's SQL type is only ARRAY - its element type is in the Druid-type
+    // row. Arrays come as arrays only when the query sets sqlStringifyArrays
+    // to false; otherwise Druid sends each one as its JSON text.
+    let engine = engine_or_skip!();
+    let body = druid_array_lines(
+        [
+            r#"["day","tags","counts","ratios"]"#,
+            r#"["LONG","ARRAY<STRING>","ARRAY<LONG>","ARRAY<DOUBLE>"]"#,
+            r#"["DATE","ARRAY","ARRAY","ARRAY"]"#,
+        ],
+        &[r#"["2016-06-27T00:00:00.000Z",["a","b"],[1,2],[1.5]]"#],
+    );
+    let context = json!({ "context": r#"{"sqlTimeZone":"Etc/UTC","sqlStringifyArrays":true}"# });
+    let (r, out, _tmp, req) = run_druid_source(&engine, 200, body, context);
+    assert_eq!(r.status, "ok", "druid source failed: {:?}", r.error);
+    let sent = druid_request_json(&req.expect("the stub saw the query"));
+    assert_eq!(sent["context"]["sqlStringifyArrays"], json!(false), "ask for arrays as arrays: {sent}");
+    assert_eq!(sent["context"]["sqlTimeZone"], "Etc/UTC", "the pipeline's own context is kept: {sent}");
+    assert_eq!(
+        parquet_columns(&out),
+        vec![
+            ("day".to_string(), "DATE".to_string()),
+            ("tags".to_string(), "VARCHAR[]".to_string()),
+            ("counts".to_string(), "BIGINT[]".to_string()),
+            ("ratios".to_string(), "DOUBLE[]".to_string()),
+        ]
+    );
+    let rows = duckdb_json(&format!(
+        "SELECT CAST(day AS VARCHAR) AS day, tags, counts, ratios FROM read_parquet('{}')",
+        out
+    ));
+    assert_eq!(rows[0]["day"], "2016-06-27");
+    assert_eq!(rows[0]["tags"], json!(["a", "b"]));
+    assert_eq!(rows[0]["counts"], json!([1, 2]));
+    assert_eq!(rows[0]["ratios"], json!([1.5]));
+}
+
+#[test]
+fn src_druid_reads_a_nested_column_as_json() {
+    // As Druid 38 answers: a nested column's SQL type is OTHER and its Druid
+    // type COMPLEX<json>, and each value comes as JSON text.
+    let engine = engine_or_skip!();
+    let body = druid_array_lines(
+        [r#"["obj"]"#, r#"["COMPLEX<json>"]"#, r#"["OTHER"]"#],
+        &[r#"["{\"a\":1,\"b\":\"x\"}"]"#],
+    );
+    let (r, out, _tmp, _req) = run_druid_source(&engine, 200, body, json!({}));
+    assert_eq!(r.status, "ok", "druid source failed: {:?}", r.error);
+    assert_eq!(parquet_columns(&out), vec![("obj".to_string(), "JSON".to_string())]);
+    let rows = duckdb_json(&format!("SELECT json_type(obj) AS t, obj->>'b' AS b FROM read_parquet('{}')", out));
+    assert_eq!(rows[0]["t"], "OBJECT", "the object itself, not a string holding it: {:?}", rows);
+    assert_eq!(rows[0]["b"], "x");
+}
+
+#[test]
+fn src_druid_refuses_a_context_that_is_not_a_json_object() {
+    // Checked when the pipeline is planned, so `validate` catches it too.
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "out.parquet");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("d", "src.druid", json!({
+                "endpoint": "http://127.0.0.1:9",
+                "query": "SELECT 1",
+                "context": "[\"sqlTimeZone\"]",
+            })),
+            node("k", "snk.parquet", json!({ "path": out })),
+        ]),
+        json!([main_edge("e1", "d", "k")]),
+    ));
+    assert_eq!(r.status, "error");
+    let err = r.error.unwrap_or_default();
+    assert!(err.contains("context must be a JSON object"), "{}", err);
+}
+
+const DRUID_CSV: &str = "ts,name,n,x,flag\n2024-01-02 03:04:05,alpha,42,1.5,true\n2024-01-03 04:05:06,beta,7,2.25,false\n";
+
+fn druid_task(id: &str) -> String {
+    format!(r#"{{"task":"{}"}}"#, id)
+}
+
+fn druid_status(id: &str, status: &str, error: Option<&str>) -> String {
+    let error = error.map(|e| format!(r#""{}""#, e)).unwrap_or_else(|| "null".into());
+    format!(
+        r#"{{"task":"{id}","status":{{"id":"{id}","status":"{status}","statusCode":"{status}","errorMsg":{error}}}}}"#
+    )
+}
+
+/// Run the CSV above into snk.druid with `props` against `responses`;
+/// returns the result and every request the stub saw, in order.
+fn run_druid_sink(
+    engine: &DuckdbEngine,
+    responses: Vec<(u16, String)>,
+    props: Value,
+) -> (duckle_duckdb_engine::RunResult, Vec<String>) {
+    let expected = responses.len();
+    let (port, rx) = druid_stub(responses);
+    let tmp = tempfile::tempdir().unwrap();
+    let csv = write_file(tmp.path(), "events.csv", DRUID_CSV);
+    let mut sink = json!({ "endpoint": format!("http://127.0.0.1:{}", port), "dataSource": "events" });
+    for (k, v) in props.as_object().cloned().unwrap_or_default() {
+        sink[k] = v;
+    }
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("s", "src.csv", json!({ "path": csv, "hasHeader": true })),
+            node("d", "snk.druid", sink),
+        ]),
+        json!([main_edge("e1", "s", "d")]),
+    ));
+    let mut seen = Vec::new();
+    for _ in 0..expected {
+        match rx.recv_timeout(std::time::Duration::from_millis(500)) {
+            Ok(req) => seen.push(req),
+            Err(_) => break,
+        }
+    }
+    (r, seen)
+}
+
+/// The rows a task carried inline, one JSON object per line.
+fn druid_inline_rows(task: &Value) -> Vec<Value> {
+    task["spec"]["ioConfig"]["inputSource"]["data"]
+        .as_str()
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("an inline row is JSON"))
+        .collect()
+}
+
+#[test]
+fn snk_druid_submits_a_typed_inline_task_and_waits_for_it() {
+    let engine = engine_or_skip!();
+    let id = "index_parallel_events_x1";
+    let (r, reqs) = run_druid_sink(
+        &engine,
+        vec![
+            (200, druid_task(id)),
+            (200, druid_status(id, "RUNNING", None)),
+            (200, druid_status(id, "SUCCESS", None)),
+        ],
+        json!({ "timestampColumn": "ts" }),
+    );
+    assert_eq!(r.status, "ok", "druid sink failed: {:?}", r.error);
+    assert_eq!(reqs.len(), 3, "submit, then poll until SUCCESS: {:?}", reqs);
+    assert!(reqs[0].starts_with("POST /druid/indexer/v1/task "), "{}", reqs[0]);
+    assert!(
+        reqs[1].starts_with(&format!("GET /druid/indexer/v1/task/{}/status ", id)),
+        "{}",
+        reqs[1]
+    );
+    assert!(reqs[2].starts_with("GET "), "still polling after RUNNING: {}", reqs[2]);
+
+    let task = druid_request_json(&reqs[0]);
+    assert_eq!(task["type"], "index_parallel");
+    let schema = &task["spec"]["dataSchema"];
+    assert_eq!(schema["dataSource"], "events");
+    assert_eq!(
+        schema["timestampSpec"],
+        json!({ "column": "ts", "format": "millis" }),
+        "a TIMESTAMP time column goes as epoch milliseconds"
+    );
+    assert_eq!(
+        schema["dimensionsSpec"]["dimensions"],
+        json!([
+            { "type": "string", "name": "name" },
+            { "type": "long", "name": "n" },
+            { "type": "double", "name": "x" },
+            { "type": "long", "name": "flag" },
+        ]),
+        "every other column is a dimension typed from its DuckDB type"
+    );
+    assert_eq!(schema["granularitySpec"]["segmentGranularity"], "day");
+    assert_eq!(schema["granularitySpec"]["rollup"], false);
+    let io = &task["spec"]["ioConfig"];
+    assert_eq!(io["appendToExisting"], true);
+    assert_eq!(io["inputSource"]["type"], "inline");
+    assert_eq!(io["inputFormat"]["type"], "json");
+    let rows = druid_inline_rows(&task);
+    assert_eq!(rows.len(), 2);
+    // 2024-01-02T03:04:05Z
+    assert_eq!(rows[0]["ts"], 1_704_164_645_000_i64);
+    assert_eq!(rows[0]["name"], "alpha");
+    assert_eq!(rows[0]["flag"], 1, "a boolean goes as a long");
+    assert_eq!(rows[1]["flag"], 0);
+}
+
+#[test]
+fn snk_druid_fails_the_run_with_the_reason_druid_gives() {
+    let engine = engine_or_skip!();
+    let id = "index_parallel_events_x2";
+    let (r, _reqs) = run_druid_sink(
+        &engine,
+        vec![
+            (200, druid_task(id)),
+            (200, druid_status(id, "FAILED", Some("Cannot parse timestamp [banana]"))),
+        ],
+        json!({ "timestampColumn": "ts" }),
+    );
+    assert_eq!(r.status, "error", "a failed task must fail the run");
+    let err = r.error.unwrap_or_default();
+    assert!(err.contains("Cannot parse timestamp [banana]"), "Druid's reason: {}", err);
+    assert!(err.contains(id), "the task id, to find its log: {}", err);
+}
+
+#[test]
+fn snk_druid_splits_append_rows_across_tasks() {
+    let engine = engine_or_skip!();
+    let (r, reqs) = run_druid_sink(
+        &engine,
+        vec![
+            (200, druid_task("t1")),
+            (200, druid_status("t1", "SUCCESS", None)),
+            (200, druid_task("t2")),
+            (200, druid_status("t2", "SUCCESS", None)),
+        ],
+        json!({ "timestampColumn": "ts", "rowsPerTask": 1, "segmentGranularity": "hour" }),
+    );
+    assert_eq!(r.status, "ok", "druid sink failed: {:?}", r.error);
+    assert_eq!(reqs.len(), 4, "two tasks, each followed to SUCCESS: {:?}", reqs);
+    let first = druid_inline_rows(&druid_request_json(&reqs[0]));
+    let second = druid_inline_rows(&druid_request_json(&reqs[2]));
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["name"], "alpha");
+    assert_eq!(
+        druid_request_json(&reqs[0])["spec"]["dataSchema"]["granularitySpec"]["segmentGranularity"],
+        "hour"
+    );
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0]["name"], "beta");
+    assert!(reqs[1].contains("/task/t1/status"), "{}", reqs[1]);
+    assert!(reqs[3].contains("/task/t2/status"), "{}", reqs[3]);
+}
+
+#[test]
+fn snk_druid_replace_sends_every_row_in_one_overwriting_task() {
+    // Replace overwrites the time chunks a task's rows cover, so a second
+    // task would overwrite what the first one wrote: one task carries all.
+    let engine = engine_or_skip!();
+    let (r, reqs) = run_druid_sink(
+        &engine,
+        vec![
+            (200, druid_task("r1")),
+            (200, druid_status("r1", "SUCCESS", None)),
+            (200, druid_task("r2")),
+        ],
+        json!({ "timestampColumn": "ts", "writeMode": "replace", "rowsPerTask": 1 }),
+    );
+    assert_eq!(r.status, "ok", "druid sink failed: {:?}", r.error);
+    assert_eq!(reqs.len(), 2, "one task, followed to SUCCESS, and no second: {:?}", reqs);
+    let task = druid_request_json(&reqs[0]);
+    assert_eq!(task["spec"]["ioConfig"]["appendToExisting"], false);
+    assert_eq!(druid_inline_rows(&task).len(), 2);
+}
+
+#[test]
+fn snk_druid_without_a_time_column_stamps_every_row_with_the_epoch() {
+    let engine = engine_or_skip!();
+    let (r, reqs) = run_druid_sink(
+        &engine,
+        vec![(200, druid_task("e1")), (200, druid_status("e1", "SUCCESS", None))],
+        json!({}),
+    );
+    assert_eq!(r.status, "ok", "druid sink failed: {:?}", r.error);
+    let task = druid_request_json(&reqs[0]);
+    let schema = &task["spec"]["dataSchema"];
+    assert_eq!(
+        schema["timestampSpec"],
+        json!({ "column": "!!!_no_such_column_!!!", "format": "auto", "missingValue": "1970-01-01T00:00:00Z" })
+    );
+    assert_eq!(
+        schema["dimensionsSpec"]["dimensions"][0],
+        json!({ "type": "string", "name": "ts" }),
+        "with no time column, a timestamp is an ordinary dimension"
+    );
+    assert_eq!(druid_inline_rows(&task)[0]["ts"], "2024-01-02 03:04:05");
+}
+
+#[test]
+fn snk_druid_refuses_a_time_column_the_input_does_not_have() {
+    let engine = engine_or_skip!();
+    let (r, reqs) = run_druid_sink(&engine, vec![], json!({ "timestampColumn": "when" }));
+    assert_eq!(r.status, "error");
+    let err = r.error.unwrap_or_default();
+    assert!(err.contains("`when`"), "name the missing column: {}", err);
+    assert!(reqs.is_empty(), "nothing is sent to Druid: {:?}", reqs);
+}
+
+#[test]
+fn snk_druid_points_at_the_overlord_when_the_endpoint_has_no_task_api() {
+    // A Router without its management proxy answers the task API with 404.
+    let engine = engine_or_skip!();
+    let (r, _reqs) = run_druid_sink(&engine, vec![(404, String::new())], json!({ "timestampColumn": "ts" }));
+    assert_eq!(r.status, "error");
+    let err = r.error.unwrap_or_default();
+    assert!(err.contains("Overlord"), "say where the task API lives: {}", err);
+}
+
+#[test]
+fn snk_druid_sends_zoned_wide_and_nested_values_without_bending_them() {
+    // A zoned time goes as UTC wall-clock text, whatever zone this host is
+    // in; a list as a json dimension; a DECIMAL as a double; and an integer
+    // wider than Druid's long as text rather than narrowed into one.
+    let engine = engine_or_skip!();
+    let (port, rx) = druid_stub(vec![(200, druid_task("w1")), (200, druid_status("w1", "SUCCESS", None))]);
+    let tmp = tempfile::tempdir().unwrap();
+    let csv = write_file(tmp.path(), "kick.csv", "k\n1\n");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("s", "src.csv", json!({ "path": csv, "hasHeader": true })),
+            node("q", "code.sql", json!({ "sql": concat!(
+                "SELECT TIMESTAMPTZ '2024-01-02 03:04:05+02' AS zoned, [1, 2] AS tags, ",
+                "CAST(12.50 AS DECIMAL(5,2)) AS amount, ",
+                "CAST('170141183460469231731687303715884105727' AS HUGEINT) AS big FROM input"
+            ) })),
+            node("d", "snk.druid", json!({ "endpoint": format!("http://127.0.0.1:{}", port), "dataSource": "wide" })),
+        ]),
+        json!([main_edge("e1", "s", "q"), main_edge("e2", "q", "d")]),
+    ));
+    assert_eq!(r.status, "ok", "druid sink failed: {:?}", r.error);
+    let task = druid_request_json(&rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the task"));
+    assert_eq!(
+        task["spec"]["dataSchema"]["dimensionsSpec"]["dimensions"],
+        json!([
+            { "type": "string", "name": "zoned" },
+            { "type": "json", "name": "tags" },
+            { "type": "double", "name": "amount" },
+            { "type": "string", "name": "big" },
+        ])
+    );
+    let row = &druid_inline_rows(&task)[0];
+    assert_eq!(row["zoned"], "2024-01-02 01:04:05", "03:04:05+02 is 01:04:05 UTC");
+    assert_eq!(row["tags"], json!([1, 2]));
+    assert_eq!(row["amount"], 12.5);
+    assert_eq!(row["big"], "170141183460469231731687303715884105727");
+}
+
+// ---------------------------------------------------------------------------
+// ctl.subflow: a pipeline used as one node in another (Talend joblet, Hop
+// mapping). Its rows come in through ctl.subflow.in and leave through
+// ctl.subflow.out; before planning, each call is replaced by the sub-flow's
+// own nodes, so the plan and every run surface see one ordinary graph.
+// ---------------------------------------------------------------------------
+
+/// An edge between named ports; a port called lookup* is a lookup link.
+fn wire(id: &str, source: &str, source_handle: &str, target: &str, target_handle: &str) -> Value {
+    let kind = if target_handle.starts_with("lookup") { "lookup" } else { "main" };
+    json!({
+        "id": id, "source": source, "target": target,
+        "sourceHandle": source_handle, "targetHandle": target_handle,
+        "data": { "connectionType": kind }
+    })
+}
+
+/// Write a pipeline file; returns its path.
+fn pipeline_file(dir: &Path, name: &str, nodes: Value, edges: Value) -> String {
+    write_file(dir, name, &serde_json::to_string(&json!({ "nodes": nodes, "edges": edges })).unwrap())
+}
+
+/// A sub-flow that keeps rows with amount >= 10 and adds `doubled`.
+fn doubling_subflow(dir: &Path, sample: Option<&str>) -> String {
+    let mut input = json!({ "port": "main" });
+    if let Some(s) = sample {
+        input["samplePath"] = json!(s);
+    }
+    pipeline_file(
+        dir,
+        "double.json",
+        json!([
+            node("in", "ctl.subflow.in", input),
+            node("keep", "xf.filter", json!({ "predicate": "amount >= 10" })),
+            node("dbl", "xf.addcol", json!({ "name": "doubled", "type": "int64", "expression": "amount * 2" })),
+            node("out", "ctl.subflow.out", json!({ "port": "main" })),
+        ]),
+        json!([main_edge("a", "in", "keep"), main_edge("b", "keep", "dbl"), main_edge("c", "dbl", "out")]),
+    )
+}
+
+/// src.csv (id, amount: 5, 10, 20) -> `call` (a ctl.subflow of `subflow`) -> snk.csv.
+fn call_subflow(engine: &DuckdbEngine, dir: &Path, subflow: &str) -> (duckle_duckdb_engine::RunResult, String) {
+    let csv = write_file(dir, "in.csv", "id,amount\n1,5\n2,10\n3,20\n");
+    let out = out_path(dir, "out.csv");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("s", "src.csv", json!({ "path": csv, "hasHeader": true })),
+            node("call", "ctl.subflow", json!({ "subflowRef": subflow })),
+            node("k", "snk.csv", json!({ "path": out, "hasHeader": true })),
+        ]),
+        json!([main_edge("e1", "s", "call"), main_edge("e2", "call", "k")]),
+    ));
+    (r, out)
+}
+
+#[test]
+fn a_subflow_runs_inline_between_the_callers_nodes() {
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let sub = doubling_subflow(tmp.path(), None);
+    let (r, out) = call_subflow(&engine, tmp.path(), &sub);
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    let rows = duckdb_json(&format!("SELECT id, doubled FROM read_csv_auto('{}') ORDER BY id", out));
+    assert_eq!(rows, vec![json!({ "id": 2, "doubled": 20 }), json!({ "id": 3, "doubled": 40 })]);
+}
+
+#[test]
+fn a_subflow_routes_each_named_port() {
+    // Two ways in (orders, and regions as a lookup) and two ways out (every
+    // joined row, and only the big ones), each wired by its port's name.
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let sub = pipeline_file(
+        tmp.path(),
+        "enrich.json",
+        json!([
+            node("orders", "ctl.subflow.in", json!({ "port": "orders" })),
+            node("regions", "ctl.subflow.in", json!({ "port": "regions" })),
+            node("j", "xf.join.inner", json!({ "leftKey": "region", "rightKey": "region" })),
+            node("big", "xf.filter", json!({ "predicate": "amount >= 100" })),
+            node("all_out", "ctl.subflow.out", json!({ "port": "joined" })),
+            node("big_out", "ctl.subflow.out", json!({ "port": "big" })),
+        ]),
+        json!([
+            main_edge("a", "orders", "j"),
+            lookup_edge("b", "regions", "j"),
+            main_edge("c", "j", "all_out"),
+            main_edge("d", "j", "big"),
+            main_edge("e", "big", "big_out"),
+        ]),
+    );
+    let orders = write_file(tmp.path(), "orders.csv", "id,region,amount\n1,N,50\n2,S,150\n3,N,70\n");
+    let regions = write_file(tmp.path(), "regions.csv", "region,name\nN,North\nS,South\n");
+    let all = out_path(tmp.path(), "all.csv");
+    let big = out_path(tmp.path(), "big.csv");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("so", "src.csv", json!({ "path": orders, "hasHeader": true })),
+            node("sr", "src.csv", json!({ "path": regions, "hasHeader": true })),
+            node("call", "ctl.subflow", json!({ "subflowRef": sub })),
+            node("k_all", "snk.csv", json!({ "path": all, "hasHeader": true })),
+            node("k_big", "snk.csv", json!({ "path": big, "hasHeader": true })),
+        ]),
+        json!([
+            wire("e1", "so", "main", "call", "orders"),
+            wire("e2", "sr", "main", "call", "regions"),
+            wire("e3", "call", "joined", "k_all", "main"),
+            wire("e4", "call", "big", "k_big", "main"),
+        ]),
+    ));
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    assert_eq!(count(&format!("read_csv_auto('{}')", all)), 3);
+    assert_eq!(
+        scalar_string(&format!("SELECT name FROM read_csv_auto('{}') WHERE id = 2", all)),
+        "South"
+    );
+    assert_eq!(count(&format!("read_csv_auto('{}')", big)), 1);
+}
+
+#[test]
+fn a_subflow_can_call_a_subflow() {
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let inner = doubling_subflow(tmp.path(), None);
+    let outer = pipeline_file(
+        tmp.path(),
+        "outer.json",
+        json!([
+            node("in", "ctl.subflow.in", json!({})),
+            node("inner", "ctl.subflow", json!({ "subflowRef": inner })),
+            node("out", "ctl.subflow.out", json!({})),
+        ]),
+        json!([main_edge("a", "in", "inner"), main_edge("b", "inner", "out")]),
+    );
+    let (r, out) = call_subflow(&engine, tmp.path(), &outer);
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    assert_eq!(count(&format!("read_csv_auto('{}')", out)), 2);
+}
+
+#[test]
+fn a_subflow_that_calls_itself_is_refused() {
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let path = out_path(tmp.path(), "loop.json");
+    pipeline_file(
+        tmp.path(),
+        "loop.json",
+        json!([
+            node("in", "ctl.subflow.in", json!({})),
+            node("again", "ctl.subflow", json!({ "subflowRef": path })),
+            node("out", "ctl.subflow.out", json!({})),
+        ]),
+        json!([main_edge("a", "in", "again"), main_edge("b", "again", "out")]),
+    );
+    let (r, _) = call_subflow(&engine, tmp.path(), &path);
+    assert_eq!(r.status, "error");
+    let err = r.error.unwrap_or_default();
+    assert!(err.contains("calls itself"), "say it loops: {}", err);
+    assert!(err.contains("loop.json"), "name the sub-flow: {}", err);
+}
+
+#[test]
+fn a_subflow_call_with_no_subflow_is_refused() {
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let (r, _) = call_subflow(&engine, tmp.path(), "");
+    assert_eq!(r.status, "error");
+    assert!(r.error.unwrap_or_default().contains("pick the sub-flow"));
+    let missing = out_path(tmp.path(), "nowhere.json");
+    let (r, _) = call_subflow(&engine, tmp.path(), &missing);
+    assert_eq!(r.status, "error");
+    assert!(r.error.unwrap_or_default().contains("nowhere.json"));
+}
+
+#[test]
+fn a_subflow_input_with_nothing_wired_into_it_is_refused() {
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let sub = doubling_subflow(tmp.path(), None);
+    let out = out_path(tmp.path(), "out.csv");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("call", "ctl.subflow", json!({ "subflowRef": sub })),
+            node("k", "snk.csv", json!({ "path": out, "hasHeader": true })),
+        ]),
+        json!([main_edge("e1", "call", "k")]),
+    ));
+    assert_eq!(r.status, "error");
+    let err = r.error.unwrap_or_default();
+    assert!(err.contains("nothing is wired into its input \"main\""), "{}", err);
+}
+
+#[test]
+fn a_subflow_that_only_passes_rows_through_hands_them_on() {
+    // Its input wired straight to its output: what the caller sends in comes
+    // out unchanged.
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let sub = pipeline_file(
+        tmp.path(),
+        "through.json",
+        json!([node("in", "ctl.subflow.in", json!({})), node("out", "ctl.subflow.out", json!({}))]),
+        json!([main_edge("a", "in", "out")]),
+    );
+    let (r, out) = call_subflow(&engine, tmp.path(), &sub);
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    assert_eq!(count(&format!("read_csv_auto('{}')", out)), 3);
+}
+
+#[test]
+fn a_subflow_with_two_outputs_of_one_name_is_refused() {
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let sub = pipeline_file(
+        tmp.path(),
+        "twice.json",
+        json!([
+            node("in", "ctl.subflow.in", json!({})),
+            node("o1", "ctl.subflow.out", json!({ "port": "main" })),
+            node("o2", "ctl.subflow.out", json!({ "port": "main" })),
+        ]),
+        json!([main_edge("a", "in", "o1"), main_edge("b", "in", "o2")]),
+    );
+    let (r, _) = call_subflow(&engine, tmp.path(), &sub);
+    assert_eq!(r.status, "error");
+    assert!(r.error.unwrap_or_default().contains("two outputs called \"main\""));
+}
+
+#[test]
+fn a_tagged_column_inside_a_subflow_is_masked_in_its_preview() {
+    // Masking reads tags by node id, so it has to see the expanded graph: a
+    // secret declared on a step inside the sub-flow stays masked in the call.
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut keep = node("keep", "xf.filter", json!({ "predicate": "amount >= 10" }));
+    keep["data"]["schema"] = json!([
+        { "name": "id", "type": "int64" },
+        { "name": "amount", "type": "int64" },
+        { "name": "token", "type": "string", "tags": ["secret"] }
+    ]);
+    let sub = pipeline_file(
+        tmp.path(),
+        "secret.json",
+        json!([node("in", "ctl.subflow.in", json!({})), keep, node("out", "ctl.subflow.out", json!({}))]),
+        json!([main_edge("a", "in", "keep"), main_edge("b", "keep", "out")]),
+    );
+    let csv = write_file(tmp.path(), "in.csv", "id,amount,token
+1,5,sk-a
+2,10,sk-b
+");
+    let out = out_path(tmp.path(), "out.csv");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("s", "src.csv", json!({ "path": csv, "hasHeader": true })),
+            node("call", "ctl.subflow", json!({ "subflowRef": sub })),
+            node("k", "snk.csv", json!({ "path": out, "hasHeader": true })),
+        ]),
+        json!([main_edge("e1", "s", "call"), main_edge("e2", "call", "k")]),
+    ));
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    let p = r.preview.iter().find(|p| p.node_id == "call__keep").expect("a preview for the sub-flow's step");
+    assert_eq!(p.rows[0]["token"], "***", "{:?}", p.rows[0]);
+}
+
+#[test]
+fn a_pipeline_that_calls_a_subflow_compiles_without_running() {
+    // validate compiles without running, so compiling has to expand the call too.
+    let tmp = tempfile::tempdir().unwrap();
+    let sub = doubling_subflow(tmp.path(), None);
+    let d = doc(
+        json!([
+            node("s", "src.csv", json!({ "path": "in.csv", "hasHeader": true })),
+            node("call", "ctl.subflow", json!({ "subflowRef": sub })),
+            node("k", "snk.csv", json!({ "path": "out.csv", "hasHeader": true })),
+        ]),
+        json!([main_edge("e1", "s", "call"), main_edge("e2", "call", "k")]),
+    );
+    let compiled = duckle_duckdb_engine::plan::compile(&d).expect("compiles");
+    let ids: Vec<&str> = compiled.stages.iter().map(|s| s.node_id.as_str()).collect();
+    assert!(ids.contains(&"call__keep") && ids.contains(&"call"), "{:?}", ids);
+}
+
+#[test]
+fn a_subflow_finds_a_subflow_it_calls_by_id_as_a_run_job_does() {
+    // The picker stores a pipeline id. A run rewrites the caller's own ids to
+    // paths, but a sub-flow's file is read inside the engine, so an id in it
+    // has to be found the way a Run Job's child is found.
+    let _env = env_guard();
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    let pipelines = ws.join("pipelines");
+    std::fs::create_dir_all(&pipelines).unwrap();
+    doubling_subflow(&pipelines, None); // pipelines/double.json: the id "double"
+    let outer = pipeline_file(
+        &pipelines,
+        "outer.json",
+        json!([
+            node("in", "ctl.subflow.in", json!({})),
+            node("inner", "ctl.subflow", json!({ "subflowRef": "double" })),
+            node("out", "ctl.subflow.out", json!({})),
+        ]),
+        json!([main_edge("a", "in", "inner"), main_edge("b", "inner", "out")]),
+    );
+    std::env::set_var("DUCKLE_WORKSPACE", ws);
+    let (r, out) = call_subflow(&engine, ws, &outer);
+    std::env::remove_var("DUCKLE_WORKSPACE");
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    assert_eq!(count(&format!("read_csv_auto('{}')", out)), 2);
+}
+
+#[test]
+fn a_subflow_gets_the_workspace_variables_a_run_job_child_gets() {
+    // A run puts the caller's own ${...} in before the engine sees it. A
+    // sub-flow's file is read inside the engine, so it gets them there, as a
+    // Run Job's child does: the workspace's contexts, and ${workspace}.
+    let _env = env_guard();
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    write_file(ws, "repository.json", r#"[{"id":"ctx","name":"local","type":"context"}]"#);
+    std::fs::create_dir_all(ws.join("contexts")).unwrap();
+    write_file(&ws.join("contexts"), "ctx.json", r#"{"variables":[{"key":"minAmount","value":"10"}]}"#);
+    let sub = pipeline_file(
+        ws,
+        "vars.json",
+        json!([
+            node("in", "ctl.subflow.in", json!({})),
+            node("keep", "xf.filter", json!({ "predicate": "amount >= ${minAmount}" })),
+            node("where", "xf.addcol", json!({ "name": "ws", "type": "string", "expression": "'${workspace}'" })),
+            node("out", "ctl.subflow.out", json!({})),
+        ]),
+        json!([main_edge("a", "in", "keep"), main_edge("b", "keep", "where"), main_edge("c", "where", "out")]),
+    );
+    std::env::set_var("DUCKLE_WORKSPACE", ws);
+    let (r, out) = call_subflow(&engine, ws, &sub);
+    std::env::remove_var("DUCKLE_WORKSPACE");
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    let rows = duckdb_json(&format!("SELECT id, ws FROM read_csv_auto('{}') ORDER BY id", out));
+    let root = ws.to_string_lossy().replace('\\', "/");
+    assert_eq!(rows, vec![json!({ "id": 2, "ws": root }), json!({ "id": 3, "ws": root })]);
+}
+
+#[test]
+fn a_subflow_in_a_batch_item_gets_the_items_variables() {
+    // What a job is handed flows on to what it runs: a batch item's (or a For
+    // Each child's) variables reach the steps of a sub-flow it calls, as they
+    // reach its own.
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let sub = pipeline_file(
+        tmp.path(),
+        "min.json",
+        json!([
+            node("in", "ctl.subflow.in", json!({})),
+            node("keep", "xf.filter", json!({ "predicate": "amount >= ${MIN}" })),
+            node("out", "ctl.subflow.out", json!({})),
+        ]),
+        json!([main_edge("a", "in", "keep"), main_edge("b", "keep", "out")]),
+    );
+    let csv = write_file(tmp.path(), "in.csv", "id,amount\n1,5\n2,10\n3,20\n");
+    let out = out_path(tmp.path(), "out.csv");
+    let child = pipeline_file(
+        tmp.path(),
+        "child.json",
+        json!([
+            node("s", "src.csv", json!({ "path": csv, "hasHeader": true })),
+            node("call", "ctl.subflow", json!({ "subflowRef": sub })),
+            node("k", "snk.csv", json!({ "path": out, "hasHeader": true })),
+        ]),
+        json!([main_edge("e1", "s", "call"), main_edge("e2", "call", "k")]),
+    );
+    let vars: std::collections::BTreeMap<String, String> = [("MIN".to_string(), "20".to_string())].into();
+    engine.run_batch_item(&child, &vars, None).expect("the item runs");
+    assert_eq!(count(&format!("read_csv_auto('{}')", out)), 1);
+}
+
+#[test]
+fn a_subflow_with_no_sample_compiles_but_will_not_run_on_its_own() {
+    // A sub-flow is a whole pipeline, and every check that compiles without
+    // running (validate, a release, a trust score) reads it like any other. Run
+    // on its own, an input with no sample has no rows to give, so the run is
+    // refused before anything executes.
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let sub = doubling_subflow(tmp.path(), None);
+    let d: duckle_duckdb_engine::PipelineDoc =
+        serde_json::from_str(&std::fs::read_to_string(&sub).unwrap()).unwrap();
+    duckle_duckdb_engine::plan::compile(&d).expect("a sub-flow compiles on its own");
+    let r = engine.execute_pipeline(&d);
+    assert_eq!(r.status, "error");
+    let err = r.error.unwrap_or_default();
+    assert!(err.contains("give the input a sample file"), "say how to run it on its own: {err}");
+}
+
+#[test]
+fn a_subflow_branch_its_input_does_not_feed_runs_without_a_sample() {
+    // Run to here on a branch the input does not feed reads nothing from it.
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let csv = write_file(tmp.path(), "side.csv", "id\n1\n2\n");
+    let d = doc(
+        json!([
+            node("in", "ctl.subflow.in", json!({})),
+            node("out", "ctl.subflow.out", json!({})),
+            node("side", "src.csv", json!({ "path": csv, "hasHeader": true })),
+            node("tidy", "xf.filter", json!({ "predicate": "id > 1" })),
+        ]),
+        json!([main_edge("a", "in", "out"), main_edge("b", "side", "tidy")]),
+    );
+    let r = engine.execute_pipeline_with_events(&d, Some("tidy"), None, |_| {});
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+}
+
+#[test]
+fn a_subflow_runs_on_its_own_from_its_sample() {
+    // Opened and run by itself, the input reads its sample file; through a
+    // call the sample is never read.
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let sample = write_file(tmp.path(), "sample.csv", "id,amount\n1,5\n2,10\n3,20\n");
+    let sub = doubling_subflow(tmp.path(), Some(&sample));
+    let text = std::fs::read_to_string(&sub).unwrap();
+    let alone: duckle_duckdb_engine::PipelineDoc = serde_json::from_str(&text).unwrap();
+    let r = engine.execute_pipeline(&alone);
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    assert_eq!(preview_rows_of(&r, "out"), Some(2), "the output shows what would leave the sub-flow");
+}
+
+// ---------------------------------------------------------------------------
 // src.generate: believable fake rows, compiled to SQL.
 // ---------------------------------------------------------------------------
 
@@ -26863,10 +31758,42 @@ fn a_bad_generator_says_which_column_is_wrong() {
 }
 
 #[test]
+fn a_generators_columns_do_not_move_in_lockstep() {
+    // Each column draws from a hash of the row and a salt of its own. DuckDB's
+    // two-argument hash(i, salt) kept the row's low bits tied across salts, so
+    // columns with the same power-of-two number of values moved in lockstep: a
+    // 4-region pick and a 4-way status pick gave every order in one region the
+    // same status. Over 1,000 rows two independent 4-value columns show all 16
+    // pairs, and two booleans all 4; in lockstep they show 4 and 2.
+    let engine = engine_or_skip!();
+    let rows = generated_rows(&engine, json!({
+        "rowCount": 1000, "seed": "independence",
+        "columns": [
+            { "name": "region", "generator": "pick", "values": ["n", "s", "e", "w"] },
+            { "name": "status", "generator": "pick", "values": ["a", "b", "c", "d"] },
+            { "name": "flag", "generator": "boolean" },
+            { "name": "other", "generator": "boolean" },
+        ],
+    }));
+    let picks: std::collections::BTreeSet<(String, String)> = rows
+        .iter()
+        .map(|r| (r["region"].to_string(), r["status"].to_string()))
+        .collect();
+    assert_eq!(picks.len(), 16, "two 4-value columns should show every pair: {:?}", picks);
+    let flags: std::collections::BTreeSet<(String, String)> = rows
+        .iter()
+        .map(|r| (r["flag"].to_string(), r["other"].to_string()))
+        .collect();
+    assert_eq!(flags.len(), 4, "two booleans should show every pair: {:?}", flags);
+}
+
+#[test]
 fn the_rows_for_a_seed_are_pinned() {
     // The promise a test leans on: one seed, one set of rows. Two things could break it
     // without any code here changing, a DuckDB upgrade moving hash() and a new `fake` moving
     // its lists. Either one fails this, and then it is a decision rather than a surprise.
+    // Moved once on purpose: the salt went into the hashed value so that columns stop
+    // moving in lockstep (a_generators_columns_do_not_move_in_lockstep).
     let engine = engine_or_skip!();
     let rows = generated_rows(&engine, json!({
         "rowCount": 3, "seed": "pin",
@@ -26881,8 +31808,8 @@ fn the_rows_for_a_seed_are_pinned() {
         Value::from(rows),
         json!([
             { "id": "ff6a876d-fd18-4fca-b6bb-96c016b186b9", "who": "Joanny Turner", "city": "Elizabethport", "age": 34 },
-            { "id": "b951f6c2-68a9-4d69-b080-e76f8300c41a", "who": "Mozell Crooks", "city": "Kundeborough", "age": 85 },
-            { "id": "e27f879b-d67a-4a8c-abae-96363dd303ff", "who": "Sierra Herman", "city": "Elyssaland", "age": 81 },
+            { "id": "6a02a728-a24c-4efa-a813-c8a12df3c009", "who": "Diamond Botsford", "city": "Lake Rocio Mantemouth", "age": 34 },
+            { "id": "31a62fe9-06f2-4978-848f-36ed0602a825", "who": "Stephan Muller", "city": "Rosariostad", "age": 80 },
         ])
     );
 }
@@ -27016,6 +31943,214 @@ fn run_events_catch_assertions_the_run_carried_on_past() {
     assert_eq!(row("bad")["status"], "failed");
     assert_eq!(row("bad")["kind"], "assert");
     assert!(row("bad")["message"].as_str().unwrap().contains("small amounts"));
+}
+
+// ---------------------------------------------------------------------------
+// #256: how the HTTP sources space their requests, wait out a rate limit and
+// keep a session's cookies.
+// ---------------------------------------------------------------------------
+
+/// One scripted HTTP response: status, extra headers, body. `{port}` in a
+/// header value or the body becomes the script's own port, so a page can link
+/// to the next one.
+type Scripted = (u16, Vec<(&'static str, String)>, String);
+
+/// Serve `responses` in order on 127.0.0.1, one connection each. Each request
+/// is read whole and sent down the channel with the moment it arrived.
+fn http_script(responses: Vec<Scripted>) -> (u16, std::sync::mpsc::Receiver<(std::time::Instant, String)>) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind http script");
+    let port = listener.local_addr().unwrap().port();
+    let count = responses.len();
+    std::thread::spawn(move || {
+        let fill = |t: &str| t.replace("{port}", &port.to_string());
+        for (i, stream) in incoming_bounded(&listener, count).enumerate() {
+            let Ok(mut stream) = stream else { break };
+            let arrived = std::time::Instant::now();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            let head_end = loop {
+                if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break Some(p + 4);
+                }
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break None,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            };
+            if let Some(head_end) = head_end {
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_lowercase();
+                let len = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while buf.len() < head_end + len {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+            }
+            let _ = tx.send((arrived, String::from_utf8_lossy(&buf).to_string()));
+            let (status, headers, body) = &responses[i];
+            let body = fill(body);
+            let mut resp = format!("HTTP/1.1 {} Scripted\r\nContent-Type: application/json\r\n", status);
+            for (k, v) in headers {
+                resp.push_str(&format!("{}: {}\r\n", k, fill(v)));
+            }
+            resp.push_str(&format!("Content-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body));
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    (port, rx)
+}
+
+/// src.rest -> snk.csv against `port`; returns the run and the CSV path.
+fn rest_run(engine: &DuckdbEngine, port: u16, extra: Value) -> (duckle_duckdb_engine::RunResult, String, tempfile::TempDir) {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "out.csv");
+    let mut props = json!({ "url": format!("http://127.0.0.1:{}/p1", port), "responsePath": "/items" });
+    for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+        props[k] = v;
+    }
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("s", "src.rest", props),
+            node("k", "snk.csv", json!({ "path": out, "hasHeader": true })),
+        ]),
+        json!([main_edge("e1", "s", "k")]),
+    ));
+    (r, out, tmp)
+}
+
+/// A page of rows with these ids, linking to `next` (with `{port}` filled in).
+fn items(ids: &[u32], next: Option<&str>) -> String {
+    let rows: Vec<Value> = ids.iter().map(|i| json!({ "id": i })).collect();
+    json!({ "items": rows, "next": next }).to_string()
+}
+
+#[test]
+fn src_rest_waits_out_a_rate_limit_as_the_server_asks() {
+    // A 429 is the server saying "not now": the request was not acted on, so it
+    // is sent again after the wait the server names, rather than failing a run
+    // that has already paid for every page before it.
+    let engine = engine_or_skip!();
+    let (port, rx) = http_script(vec![
+        (429, vec![("Retry-After", "1".into())], "slow down".into()),
+        (200, vec![], items(&[1, 2], None)),
+    ]);
+    let (r, out, _tmp) = rest_run(&engine, port, json!({}));
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    assert_eq!(count(&format!("read_csv_auto('{}')", out)), 2);
+    let seen: Vec<_> = rx.try_iter().collect();
+    assert_eq!(seen.len(), 2, "the request is sent once more");
+    let waited = seen[1].0.duration_since(seen[0].0);
+    assert!(waited >= std::time::Duration::from_millis(950), "waited only {waited:?} of the 1 s asked");
+}
+
+#[test]
+fn src_rest_gives_up_when_a_rate_limit_does_not_lift() {
+    let engine = engine_or_skip!();
+    let refusals = (0..6).map(|_| (429, vec![("Retry-After", "0".into())], "slow down".into())).collect();
+    let (port, rx) = http_script(refusals);
+    let (r, _out, _tmp) = rest_run(&engine, port, json!({}));
+    assert_eq!(r.status, "error");
+    assert!(r.error.unwrap_or_default().contains("429"), "say what the server answered");
+    assert_eq!(rx.try_iter().count(), 6, "the first try and five more");
+}
+
+#[test]
+fn src_rest_does_not_send_a_request_again_after_a_server_error() {
+    // A 500 may have been acted on, so sending it again could do twice what
+    // was meant once. Only "not now" answers are retried.
+    let engine = engine_or_skip!();
+    let (port, rx) = http_script(vec![(500, vec![], "boom".into()), (200, vec![], items(&[1], None))]);
+    let (r, _out, _tmp) = rest_run(&engine, port, json!({}));
+    assert_eq!(r.status, "error", "a 500 fails the run");
+    assert!(r.error.unwrap_or_default().contains("500"));
+    assert_eq!(rx.try_iter().count(), 1);
+}
+
+#[test]
+fn src_rest_keeps_to_its_requests_per_second() {
+    let engine = engine_or_skip!();
+    let (port, rx) = http_script(vec![
+        (200, vec![], items(&[1], Some("http://127.0.0.1:{port}/p2"))),
+        (200, vec![], items(&[2], Some("http://127.0.0.1:{port}/p3"))),
+        (200, vec![], items(&[3], None)),
+    ]);
+    let (r, out, _tmp) = rest_run(
+        &engine,
+        port,
+        json!({ "paginationType": "nextUrl", "nextUrlPath": "/next", "httpRequestsPerSecond": 4 }),
+    );
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    assert_eq!(count(&format!("read_csv_auto('{}')", out)), 3);
+    let seen: Vec<_> = rx.try_iter().collect();
+    assert_eq!(seen.len(), 3);
+    // These are arrivals at a test server whose accept loop polls, so on a loaded
+    // runner its stamps carry scheduling noise that a 20 ms margin did not cover.
+    // Half the pace still tells a paced walk from an unpaced one, whose requests
+    // land milliseconds apart; the exact spacing is pinned, without a clock, by
+    // HttpWalk's own tests.
+    for pair in seen.windows(2) {
+        let gap = pair[1].0.duration_since(pair[0].0);
+        assert!(gap >= std::time::Duration::from_millis(125), "4 a second is 250 ms apart, got {gap:?}");
+    }
+}
+
+#[test]
+fn src_rest_keeps_the_cookies_a_server_sets_only_when_asked() {
+    // A session cookie set on the first page is what the next page needs.
+    // Kept only when the node asks, and only for that node's run.
+    let engine = engine_or_skip!();
+    for keep in [true, false] {
+        let (port, rx) = http_script(vec![
+            (
+                200,
+                vec![("Set-Cookie", "sid=abc; Path=/; HttpOnly".into())],
+                items(&[1], Some("http://127.0.0.1:{port}/p2")),
+            ),
+            (200, vec![], items(&[2], None)),
+        ]);
+        let (r, _out, _tmp) = rest_run(
+            &engine,
+            port,
+            json!({ "paginationType": "nextUrl", "nextUrlPath": "/next", "httpKeepCookies": keep }),
+        );
+        assert_eq!(r.status, "ok", "{:?}", r.error);
+        let seen: Vec<String> = rx.try_iter().map(|(_, req)| req.to_lowercase()).collect();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1].contains("cookie: sid=abc"), keep, "keep={keep}, the second request:\n{}", seen[1]);
+    }
+}
+
+#[test]
+fn src_html_waits_out_a_rate_limit_too() {
+    let engine = engine_or_skip!();
+    let page = "<table id=\"t\"><tr><td>a</td></tr><tr><td>b</td></tr></table>";
+    let (port, rx) = http_script(vec![
+        (429, vec![("Retry-After", "0".into())], "slow down".into()),
+        (200, vec![], page.into()),
+    ]);
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "out.csv");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("s", "src.html", json!({ "path": format!("http://127.0.0.1:{}/page", port), "rowSelector": "table#t" })),
+            node("k", "snk.csv", json!({ "path": out, "hasHeader": true })),
+        ]),
+        json!([main_edge("e1", "s", "k")]),
+    ));
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    assert_eq!(rx.try_iter().count(), 2);
 }
 
 /// What a run streams about its plan: every stage in `Started.plan`, numbered
