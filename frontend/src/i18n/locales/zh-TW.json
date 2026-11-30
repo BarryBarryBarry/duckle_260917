@@ -516,7 +516,7 @@
       "quota": "模型服務的額度已用完，請求被拒絕。請儲值，或在「設定 → AI assistant」中換一個模型後，傳送「繼續」接著完成。\n\n{{raw}}",
       "apiKey": "模型服務拒絕了 API Key，請在「設定 → AI assistant」中檢查。\n\n{{raw}}",
       "rateLimit": "模型服務限流了，請稍後再試。\n\n{{raw}}",
-      "llmNotConfigured": "Agent 使用「設定 → AI assistant」中的 External OpenAI 模型，目前未啟用。請選擇 External OpenAI，並填寫 Base URL 和模型後重試。",
+      "llmNotConfigured": "Agent 使用「設定 → AI 助理」中的外部大模型端點，目前未啟用。請選擇外部大模型端點，並填寫 Base URL 和模型後重試。",
       "runtimeIncomplete": "Agent 執行環境不完整，請關閉面板後重新安裝。",
       "startFailed": "Agent 無法啟動：{{raw}}",
       "noWorkspace": "請先開啟一個工作區。",
@@ -563,7 +563,7 @@
       "body": "首次使用需要下載 Node.js 執行環境和 Agent（約 75 MB 下載，解壓縮後約 350 MB），安裝在 Otter ETL agent 自己的資料目錄中。",
       "install": "安裝",
       "reinstall": "重新安裝",
-      "foot": "Agent 使用「設定 → AI assistant」中的 External OpenAI 模型。"
+      "foot": "Agent 使用「設定 → AI 助理」中的外部大模型端點。"
     },
     "ds": {
       "button": "資料來源",
@@ -763,7 +763,7 @@
     },
     "ai": {
       "helpDuckie": "選擇 Duckie 的執行方式：透過 ACP 使用 DeepSeek Harness + duckle-mcp（預設）、外部 OpenAI 相容端點，或內建的本機 Qwen 模型。",
-      "help": "選擇 AI 功能使用的模型：外部 OpenAI 相容端點（Agent 需要使用此項），或內建的本機 Qwen 模型。",
+      "help": "選擇 AI 功能使用的模型：外部大模型端點（Agent 需要使用此項），或內建的本機 Qwen 模型。直接填寫服務商提供的位址即可，會自動辨識是 OpenAI 還是 Anthropic 相容格式。",
       "modeDsh": "DeepSeek Harness (DSH) + duckle-mcp",
       "dshCommandPlaceholder": "選填：覆寫 DSH 指令，例如 /opt/homebrew/bin/dsh 或 /Users/me/.dsh/.../bin.js",
       "dshCommandHelp": "留空則自動偵測 DSH。Otter ETL agent 會以 <code>--profile acp</code> 啟動它。",
@@ -772,15 +772,29 @@
       "dshProviderHelp": "同時設定 provider 與模型後，Otter ETL agent 會在 <code>session/new</code> 之後呼叫 ACP <code>session/set_config_option</code>。兩者皆留空則使用 ACP 設定檔的預設值。",
       "dshIdlePlaceholder": "DSH 閒置逾時（分鐘，預設 30，0 = 不限制）",
       "dshIdleHelp": "只要 DSH 仍在串流進度，Duckie 的這一輪就會持續等待；只有在 DSH 連續這麼多分鐘沒有任何輸出時才會取消。留空使用預設值（若已設定則使用 <code>DUCKLE_DSH_IDLE_TIMEOUT_SECS</code>），填 0 表示永不逾時。",
-      "modeOpenai": "外部 OpenAI 相容端點",
-      "baseUrlPlaceholder": "Base URL，例如 https://api.openai.com 或 https://dashscope.aliyuncs.com/compatible-mode/v1",
-      "modelPlaceholder": "模型，例如 gpt-4o-mini",
+      "modeOpenai": "外部大模型端點",
+      "baseUrlPlaceholder": "大模型位址，例如 https://api.deepseek.com 或 https://api.deepseek.com/anthropic",
+      "detectedOpenai": "已辨識為 OpenAI 相容格式（/chat/completions）。",
+      "detectedAnthropic": "已辨識為 Anthropic 相容格式（/v1/messages）。",
+      "modelPlaceholder": "模型，例如 deepseek-chat 或 claude-sonnet-4-5",
       "fetchModels": "取得模型清單",
       "fetching": "取得中...",
       "pickModel": "{{n}} 個模型 - 請選擇",
       "noModels": "該端點沒有列出任何模型。",
+      "modelListUnavailable": "該端點不提供模型清單，請手動填寫模型名稱，例如 deepseek-chat。",
+      "listError": {
+        "401": "API 金鑰缺少或無效。",
+        "403": "請求被拒絕：可能是金鑰沒有權限，或服務商不對目前地區開放。",
+        "404": "位址不正確，或該端點不提供模型清單。",
+        "429": "請求過於頻繁，或帳戶額度已用完。",
+        "5xx": "服務商暫時出錯，請稍後再試。",
+        "other": "請求失敗。",
+        "withReason": "取得模型清單失敗（HTTP {{code}}）：{{hint}}服務商回傳：{{reason}}",
+        "withoutReason": "取得模型清單失敗（HTTP {{code}}）：{{hint}}",
+        "network": "無法連線到該位址，請檢查位址、網路或代理設定。詳情：{{detail}}"
+      },
       "nonChatModels": "列出的 {{total}} 個模型中有 {{skipped}} 個不是對話模型，已被排除：嵌入、影像、轉錄與評估模型無法回答助理的問題。Jev 就是其中之一——它回傳的是結構化決策而非文字，可在 Classify 節點中使用。",
-      "apiKeyPlaceholder": "API 金鑰（以 Bearer token 方式傳送）",
+      "apiKeyPlaceholder": "API 金鑰",
       "modeLocal": "內建本機 Qwen（基於 llama.cpp）"
     },
     "signin": {

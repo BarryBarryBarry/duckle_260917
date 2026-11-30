@@ -350,7 +350,8 @@ pub struct ModelChoice {
 /// all, so offering it here would be offering a broken assistant. An endpoint
 /// that sends no `type` (OpenAI, Ollama, LM Studio, vLLM) is taken at its word.
 fn usable_for_chat(kind: Option<&str>) -> bool {
-    matches!(kind, None | Some("language") | Some("chat"))
+    // Anthropic's `/v1/models` tags every entry `"type": "model"`; all of them chat.
+    matches!(kind, None | Some("language") | Some("chat") | Some("model"))
 }
 
 /// Endpoints such as Aliyun Bailian list every model without a type, so an
@@ -426,9 +427,11 @@ pub fn parse_models(body: &serde_json::Value) -> Vec<ModelChoice> {
 /// Aliyun Bailian's `/compatible-mode/v1`, Zhipu's `/api/paas/v4`) is used as
 /// given; a bare host gets `/v1`, which is what OpenAI, DeepSeek, Ollama and
 /// most proxies serve. Appending `/v1` unconditionally turned the Aliyun URL
-/// into `.../compatible-mode/v1/v1/...`, a 404.
+/// into `.../compatible-mode/v1/v1/...`, a 404. A pasted full endpoint
+/// (`.../chat/completions`) is cut back to its root.
 pub fn openai_api_root(base_url: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
+    let trimmed = strip_suffix_ignore_case(trimmed, "/chat/completions").unwrap_or(trimmed);
     let last = trimmed.rsplit('/').next().unwrap_or("");
     let versioned =
         last.len() >= 2 && last.starts_with('v') && last[1..].chars().all(|c| c.is_ascii_digit());
@@ -439,13 +442,97 @@ pub fn openai_api_root(base_url: &str) -> String {
     }
 }
 
-/// List what an OpenAI-compatible endpoint offers, so a model can be picked
-/// rather than typed from memory.
+/// The wire format an external model endpoint speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiFormat {
+    /// OpenAI Chat Completions: `{root}/chat/completions`, `Authorization: Bearer`.
+    OpenAi,
+    /// Anthropic Messages: `{root}/v1/messages`, `x-api-key`.
+    Anthropic,
+}
+
+/// Sent on every Anthropic request; providers that mimic the API ignore it.
+const ANTHROPIC_VERSION: &str = "2023-06-01";
+/// Anthropic requires `max_tokens`. Large enough for a generated dive or
+/// pipeline, and within what current Claude and compatible models allow.
+const ANTHROPIC_MAX_TOKENS: u32 = 8192;
+
+impl ApiFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai",
+            Self::Anthropic => "anthropic",
+        }
+    }
+
+    /// The format a model address speaks, read from the address alone so it can
+    /// be pasted however the provider documents it:
+    /// - a full endpoint says so itself: `.../v1/messages` is Anthropic,
+    ///   `.../chat/completions` is OpenAI;
+    /// - Anthropic-compatible bases sit under `/anthropic` (DeepSeek, MiniMax,
+    ///   Kimi, Zhipu), optionally with `/v1`, or are Anthropic's own API;
+    /// - anything else is OpenAI-compatible, which most providers and local
+    ///   servers (Ollama, LM Studio, vLLM) speak.
+    pub fn detect(base_url: &str) -> Self {
+        let url = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
+        if url.ends_with("/chat/completions") {
+            return Self::OpenAi;
+        }
+        let root = anthropic_api_root(&url);
+        let host = root
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or(&root)
+            .split('/')
+            .next()
+            .unwrap_or("");
+        if url.ends_with("/v1/messages") || root.ends_with("/anthropic") || host == "api.anthropic.com" {
+            Self::Anthropic
+        } else {
+            Self::OpenAi
+        }
+    }
+}
+
+fn strip_suffix_ignore_case<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    let cut = s.len().checked_sub(suffix.len())?;
+    (s.is_char_boundary(cut) && s[cut..].eq_ignore_ascii_case(suffix)).then(|| &s[..cut])
+}
+
+/// The root an Anthropic client appends `/v1/messages` to, without a trailing
+/// slash. A pasted `/v1/messages` endpoint or a trailing `/v1` is cut back, so
+/// `https://api.deepseek.com/anthropic`, `.../anthropic/v1` and
+/// `.../anthropic/v1/messages` all work.
+pub fn anthropic_api_root(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let trimmed = strip_suffix_ignore_case(trimmed, "/messages").unwrap_or(trimmed);
+    strip_suffix_ignore_case(trimmed, "/v1").unwrap_or(trimmed).to_string()
+}
+
+/// A POST to `endpoint`: loopback directly, anything remote through the shared
+/// agent so it trusts the OS certificate store and uses the configured proxy.
+fn post_to(endpoint: &str) -> ureq::Request {
+    if is_loopback_endpoint(endpoint) {
+        ureq::post(endpoint)
+    } else {
+        duckle_duckdb_engine::tls::http_agent().post(endpoint)
+    }
+}
+
+/// List what an external endpoint offers, so a model can be picked rather than
+/// typed from memory.
 ///
 /// The key is optional on purpose: Vercel's AI Gateway answers this route
 /// unauthenticated, so the list can be browsed before a key exists. OpenAI
 /// requires one and says so in its own error, which is passed through.
-pub fn list_models(base_url: &str, api_key: Option<&str>) -> Result<Vec<ModelChoice>, String> {
+pub fn list_models(
+    base_url: &str,
+    api_key: Option<&str>,
+    format: ApiFormat,
+) -> Result<Vec<ModelChoice>, String> {
+    if format == ApiFormat::Anthropic {
+        return list_anthropic_models(base_url, api_key);
+    }
     let endpoint = format!("{}/models", openai_api_root(base_url));
     // Same split as chat: a remote host needs the shared agent for OS roots and
     // the configured proxy; loopback must not go through that proxy.
@@ -463,6 +550,71 @@ pub fn list_models(base_url: &str, api_key: Option<&str>) -> Result<Vec<ModelCho
         .map_err(|e| describe_http_error("list models", e))?
         .into_json()
         .map_err(|e| format!("list models: {}", e))?;
+    Ok(parse_models(&body))
+}
+
+/// Returned when no model list can be found; the UI shows its own wording.
+pub const MODEL_LIST_UNAVAILABLE: &str = "model_list_unavailable";
+
+/// Where the same provider's OpenAI-compatible API may sit, given its
+/// Anthropic-compatible root, most likely first. Providers place the two
+/// differently, so several are tried:
+/// - next to `/anthropic`: DeepSeek `https://api.deepseek.com/anthropic` -> `https://api.deepseek.com`;
+/// - the bare origin, for providers that nest `/anthropic` deeper;
+/// - known layouts: Aliyun Bailian `/apps/anthropic` -> `/compatible-mode/v1`,
+///   Zhipu `/api/anthropic` -> `/api/paas/v4`.
+fn openai_siblings(anthropic_root: &str) -> Vec<String> {
+    let Some(prefix) = strip_suffix_ignore_case(anthropic_root, "/anthropic") else {
+        return Vec::new();
+    };
+    let (scheme, rest) = anthropic_root.split_once("://").unwrap_or(("https", anthropic_root));
+    let host = rest.split('/').next().unwrap_or("");
+    let origin = format!("{scheme}://{host}");
+    let host = host.to_ascii_lowercase();
+    let mut out = vec![prefix.to_string(), origin.clone()];
+    if host.ends_with("aliyuncs.com") {
+        out.push(format!("{origin}/compatible-mode/v1"));
+    }
+    if host.ends_with("bigmodel.cn") {
+        out.push(format!("{origin}/api/paas/v4"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|u| seen.insert(u.to_ascii_lowercase()));
+    out
+}
+
+/// Anthropic's `GET /v1/models`. Anthropic-compatible providers usually do not
+/// serve it (DeepSeek and Bailian answer 404), but the same provider's
+/// OpenAI-compatible API does, with the same key and the same model names; see
+/// [`openai_siblings`]. When none lists anything, the model name has to be typed.
+fn list_anthropic_models(base_url: &str, api_key: Option<&str>) -> Result<Vec<ModelChoice>, String> {
+    let root = anthropic_api_root(base_url);
+    let endpoint = format!("{root}/v1/models");
+    let mut req = if is_loopback_endpoint(&endpoint) {
+        ureq::get(&endpoint)
+    } else {
+        duckle_duckdb_engine::tls::http_agent().get(&endpoint)
+    };
+    req = req
+        .timeout(Duration::from_secs(30))
+        .set("anthropic-version", ANTHROPIC_VERSION);
+    if let Some(key) = api_key.filter(|k| !k.trim().is_empty()) {
+        req = req.set("x-api-key", key);
+    }
+    let body: serde_json::Value = match req.call() {
+        Ok(resp) => resp.into_json().map_err(|e| format!("list models: {}", e))?,
+        Err(ureq::Error::Status(404, _)) => {
+            return openai_siblings(&root)
+                .iter()
+                .find_map(|sibling| {
+                    list_models(sibling, api_key, ApiFormat::OpenAi)
+                        .ok()
+                        .filter(|models| !models.is_empty())
+                })
+                .ok_or_else(|| MODEL_LIST_UNAVAILABLE.into());
+        }
+        Err(e) => return Err(describe_http_error("list models", e)),
+    };
     Ok(parse_models(&body))
 }
 
@@ -560,6 +712,116 @@ pub fn chat_stream<F: FnMut(ChatEvent)>(
     Ok(())
 }
 
+/// Anthropic Messages wants the system prompt apart, conversation turns that
+/// alternate starting with the user, and no empty text. History from the
+/// OpenAI-shaped chat may break each rule, so system turns join the system
+/// prompt, a leading assistant turn is dropped and same-role turns merge.
+fn anthropic_messages(history: &[ChatMessage]) -> (String, Vec<serde_json::Value>) {
+    let mut system = SYSTEM_PROMPT.to_string();
+    let mut turns: Vec<(&str, String)> = Vec::new();
+    for m in history {
+        let text = m.content.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let role = match m.role.as_str() {
+            "system" => {
+                system.push_str("\n\n");
+                system.push_str(text);
+                continue;
+            }
+            "assistant" => "assistant",
+            _ => "user",
+        };
+        if turns.is_empty() && role == "assistant" {
+            continue;
+        }
+        match turns.last_mut() {
+            Some((last, content)) if *last == role => {
+                content.push_str("\n\n");
+                content.push_str(text);
+            }
+            _ => turns.push((role, text.to_string())),
+        }
+    }
+    let messages = turns
+        .into_iter()
+        .map(|(role, content)| serde_json::json!({ "role": role, "content": content }))
+        .collect();
+    (system, messages)
+}
+
+/// The Anthropic Messages counterpart of [`chat_stream`]: `endpoint` is the
+/// full `/v1/messages` URL. Text deltas become tokens; thinking is not shown.
+pub fn chat_stream_anthropic<F: FnMut(ChatEvent)>(
+    endpoint: &str,
+    api_key: Option<&str>,
+    model: &str,
+    history: &[ChatMessage],
+    mut on_event: F,
+) -> Result<(), String> {
+    let (system, messages) = anthropic_messages(history);
+    if messages.is_empty() {
+        return Err("chat send: there is no user message to send".into());
+    }
+    let body = serde_json::json!({
+        "model": model,
+        "max_tokens": ANTHROPIC_MAX_TOKENS,
+        "system": system,
+        "messages": messages,
+        "stream": true,
+        "temperature": 0.2,
+    });
+    let mut req = post_to(endpoint)
+        .set("Content-Type", "application/json")
+        .set("anthropic-version", ANTHROPIC_VERSION)
+        .timeout(Duration::from_secs(300));
+    if let Some(key) = api_key {
+        req = req.set("x-api-key", key);
+    }
+    let resp = req
+        .send_string(&body.to_string())
+        .map_err(|e| describe_http_error("chat send", e))?;
+    read_anthropic_stream(BufReader::new(resp.into_reader()), &mut on_event)
+}
+
+/// Anthropic's SSE: `event:` lines name the event and the `data:` JSON repeats
+/// it as `type`, so only the data lines are read.
+fn read_anthropic_stream<R: BufRead, F: FnMut(ChatEvent)>(reader: R, on_event: &mut F) -> Result<(), String> {
+    for line in reader.lines() {
+        let Ok(line) = line else { break };
+        let Some(payload) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(payload.trim()) else {
+            continue;
+        };
+        match event.get("type").and_then(|v| v.as_str()) {
+            Some("content_block_delta") => {
+                let text = event
+                    .pointer("/delta/text")
+                    .filter(|_| event.pointer("/delta/type").and_then(|v| v.as_str()) == Some("text_delta"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if !text.is_empty() {
+                    on_event(ChatEvent::Token { text: text.to_string() });
+                }
+            }
+            Some("message_stop") => break,
+            Some("error") => {
+                let reason = event
+                    .pointer("/error/message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("the model reported an error");
+                return Err(format!("chat send: {reason}"));
+            }
+            _ => {}
+        }
+    }
+    on_event(ChatEvent::Done { reason: None });
+    Ok(())
+}
+
 /// Pull a JSON pipeline definition out of an assistant message.
 /// Looks for a ```json fenced code block and parses its contents
 /// as { nodes, edges }. Returns Err if no JSON block, parse fails,
@@ -636,6 +898,9 @@ mod tests {
         assert_eq!(root("https://open.bigmodel.cn/api/paas/v4"), "https://open.bigmodel.cn/api/paas/v4");
         // A path that merely starts with "v" is not a version.
         assert_eq!(root("https://gw.example.com/vendor"), "https://gw.example.com/vendor/v1");
+        // A pasted full endpoint.
+        assert_eq!(root("https://api.deepseek.com/v1/chat/completions"), "https://api.deepseek.com/v1");
+        assert_eq!(root("https://api.deepseek.com/chat/completions/"), "https://api.deepseek.com/v1");
     }
 
     use super::*;
@@ -741,5 +1006,240 @@ mod tests {
     fn extract_pipeline_errors_when_no_nodes() {
         let text = "```json\n{\"not_a_pipeline\": true}\n```";
         assert!(extract_pipeline(text).is_err());
+    }
+
+    #[test]
+    fn the_api_format_is_read_from_the_address() {
+        for url in [
+            "https://api.deepseek.com/anthropic",
+            "https://api.deepseek.com/Anthropic/",
+            "https://api.minimaxi.com/anthropic/v1",
+            "https://open.bigmodel.cn/api/anthropic",
+            "https://api.anthropic.com",
+            "https://api.anthropic.com/v1/messages",
+            "https://gateway.example.com/claude/v1/messages",
+        ] {
+            assert_eq!(ApiFormat::detect(url), ApiFormat::Anthropic, "{url}");
+        }
+        for url in [
+            "https://api.deepseek.com",
+            "https://api.openai.com/v1",
+            "http://localhost:11434",
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "https://api.deepseek.com/v1/chat/completions",
+            // A path that only mentions anthropic is not an Anthropic base.
+            "https://gateway.example.com/anthropic/chat/completions",
+        ] {
+            assert_eq!(ApiFormat::detect(url), ApiFormat::OpenAi, "{url}");
+        }
+        assert_eq!(anthropic_api_root(" https://api.deepseek.com/anthropic/v1/ "), "https://api.deepseek.com/anthropic");
+        assert_eq!(anthropic_api_root("https://api.anthropic.com/v1/messages"), "https://api.anthropic.com");
+    }
+
+    #[test]
+    fn anthropic_messages_alternate_and_start_with_the_user() {
+        let m = |role: &str, content: &str| ChatMessage { role: role.into(), content: content.into() };
+        let (system, messages) = anthropic_messages(&[
+            m("assistant", "Hi, I am the assistant."),
+            m("system", "Answer in Chinese."),
+            m("user", "one"),
+            m("user", "two"),
+            m("assistant", "  "),
+            m("assistant", "reply"),
+        ]);
+        assert!(system.starts_with(SYSTEM_PROMPT) && system.ends_with("Answer in Chinese."));
+        assert_eq!(
+            serde_json::Value::Array(messages),
+            serde_json::json!([
+                { "role": "user", "content": "one\n\ntwo" },
+                { "role": "assistant", "content": "reply" },
+            ])
+        );
+    }
+
+    #[test]
+    fn an_anthropic_stream_yields_its_text_and_skips_thinking() {
+        let sse = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hmm\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hel\"}}\n\n",
+            "event: ping\ndata: {\"type\":\"ping\"}\n\n",
+            "event: content_block_delta\ndata:{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"lo\"}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        );
+        let mut events = Vec::new();
+        read_anthropic_stream(sse.as_bytes(), &mut |e| events.push(e)).unwrap();
+        let text: String = events
+            .iter()
+            .filter_map(|e| match e {
+                ChatEvent::Token { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "Hello");
+        assert!(matches!(events.last(), Some(ChatEvent::Done { .. })));
+
+        let failed = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n";
+        let err = read_anthropic_stream(failed.as_bytes(), &mut |_| {}).unwrap_err();
+        assert!(err.contains("Overloaded"), "{err}");
+    }
+
+    #[test]
+    fn anthropic_model_listings_count_as_chat_models() {
+        let body = serde_json::json!({ "data": [
+            { "type": "model", "id": "claude-sonnet-4-5", "display_name": "Claude Sonnet 4.5" },
+        ]});
+        assert_eq!(parse_models(&body)[0].chat, true);
+    }
+
+    /// One-shot HTTP server: answers the first request with `status` and `body`
+    /// and hands back what it was sent (request line, lowercased headers, body).
+    fn serve_once(status: &str, content_type: &str, body: &str) -> (String, std::thread::JoinHandle<String>) {
+        let (url, handle) = serve_seq(vec![(status.to_string(), content_type.to_string(), body.to_string())]);
+        (url, std::thread::spawn(move || handle.join().unwrap().remove(0)))
+    }
+
+    /// Answers one request per entry in `replies`, in order, and hands back
+    /// every request it was sent.
+    fn serve_seq(replies: Vec<(String, String, String)>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            replies
+                .into_iter()
+                .map(|(status, content_type, body)| answer_one(&listener, &status, &content_type, &body))
+                .collect()
+        });
+        (url, handle)
+    }
+
+    fn answer_one(listener: &TcpListener, status: &str, content_type: &str, body: &str) -> String {
+        use std::io::Write;
+        let reply = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            let head_end = loop {
+                let n = stream.read(&mut chunk).unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break p + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..head_end]).to_lowercase();
+            let len = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            while buf.len() < head_end + len {
+                let n = stream.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            stream.write_all(reply.as_bytes()).unwrap();
+            format!("{head}{}", String::from_utf8_lossy(&buf[head_end..]))
+        }
+    }
+
+    #[test]
+    fn anthropic_chat_posts_to_v1_messages_with_the_anthropic_headers() {
+        let sse = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        let (url, server) = serve_once("200 OK", "text/event-stream", sse);
+        let endpoint = format!("{}/v1/messages", anthropic_api_root(&format!("{url}/anthropic/")));
+        let history = [ChatMessage { role: "user".into(), content: "hi".into() }];
+        let mut text = String::new();
+        chat_stream_anthropic(&endpoint, Some("sk-test"), "deepseek-flash", &history, |e| {
+            if let ChatEvent::Token { text: t } = e {
+                text.push_str(&t);
+            }
+        })
+        .unwrap();
+        assert_eq!(text, "ok");
+        let request = server.join().unwrap();
+        assert!(request.starts_with("post /anthropic/v1/messages "), "{request}");
+        assert!(request.contains("x-api-key: sk-test"), "{request}");
+        assert!(request.contains("anthropic-version: 2023-06-01"), "{request}");
+        assert!(!request.contains("authorization:"), "{request}");
+        let body: serde_json::Value = serde_json::from_str(&request[request.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        assert_eq!(body["model"], "deepseek-flash");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["max_tokens"], ANTHROPIC_MAX_TOKENS);
+        assert_eq!(body["messages"], serde_json::json!([{ "role": "user", "content": "hi" }]));
+        assert!(body["system"].as_str().unwrap().starts_with(SYSTEM_PROMPT));
+    }
+
+    #[test]
+    fn an_anthropic_endpoint_without_a_model_list_falls_back_to_the_providers_openai_list() {
+        let reply = |status: &str, body: &str| (status.to_string(), "application/json".to_string(), body.to_string());
+        let (url, server) = serve_seq(vec![
+            reply("404 Not Found", "{}"),
+            reply("200 OK", r#"{"object":"list","data":[{"id":"deepseek-flash","object":"model"}]}"#),
+        ]);
+        let models = list_models(&format!("{url}/anthropic"), Some("sk-test"), ApiFormat::Anthropic).unwrap();
+        assert_eq!(models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["deepseek-flash"]);
+        let requests = server.join().unwrap();
+        assert!(requests[0].starts_with("get /anthropic/v1/models "), "{}", requests[0]);
+        assert!(requests[0].contains("x-api-key: sk-test"), "{}", requests[0]);
+        assert!(requests[1].starts_with("get /v1/models "), "{}", requests[1]);
+        assert!(requests[1].contains("authorization: bearer sk-test"), "{}", requests[1]);
+    }
+
+    #[test]
+    fn the_openai_list_is_looked_for_where_each_provider_keeps_it() {
+        assert_eq!(openai_siblings("https://api.deepseek.com/anthropic"), ["https://api.deepseek.com"]);
+        assert_eq!(
+            openai_siblings("https://ws-x.cn-beijing.maas.aliyuncs.com/apps/anthropic"),
+            [
+                "https://ws-x.cn-beijing.maas.aliyuncs.com/apps",
+                "https://ws-x.cn-beijing.maas.aliyuncs.com",
+                "https://ws-x.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+            ]
+        );
+        assert_eq!(
+            openai_siblings("https://open.bigmodel.cn/api/anthropic"),
+            ["https://open.bigmodel.cn/api", "https://open.bigmodel.cn", "https://open.bigmodel.cn/api/paas/v4"]
+        );
+        assert!(openai_siblings("https://api.anthropic.com").is_empty());
+    }
+
+    #[test]
+    fn each_candidate_is_tried_in_order_before_asking_for_the_name() {
+        let reply = |status: &str, body: &str| (status.to_string(), "application/json".to_string(), body.to_string());
+        // Loopback is no known provider, so only the generic candidates are tried.
+        let (url, server) = serve_seq(vec![
+            reply("404 Not Found", "{}"), // /apps/anthropic/v1/models
+            reply("404 Not Found", ""),   // /apps/v1/models
+            reply("404 Not Found", ""),   // /v1/models
+        ]);
+        let err = list_models(&format!("{url}/apps/anthropic"), Some("sk-test"), ApiFormat::Anthropic).unwrap_err();
+        assert_eq!(err, MODEL_LIST_UNAVAILABLE);
+        let paths: Vec<String> = server
+            .join()
+            .unwrap()
+            .iter()
+            .map(|r| r.split_whitespace().nth(1).unwrap_or("").to_string())
+            .collect();
+        assert_eq!(paths, ["/apps/anthropic/v1/models", "/apps/v1/models", "/v1/models"]);
+    }
+
+    #[test]
+    fn no_model_list_anywhere_asks_for_the_model_name() {
+        let reply = |status: &str| (status.to_string(), "application/json".to_string(), "{}".to_string());
+        let (url, server) = serve_seq(vec![reply("404 Not Found"), reply("404 Not Found")]);
+        let err = list_models(&format!("{url}/anthropic"), Some("sk-test"), ApiFormat::Anthropic).unwrap_err();
+        assert_eq!(err, MODEL_LIST_UNAVAILABLE);
+        server.join().unwrap();
+        // Not under /anthropic: there is no sibling to ask.
+        let (url, server) = serve_once("404 Not Found", "application/json", "{}");
+        let err = list_models(&format!("{url}/v1/messages"), None, ApiFormat::Anthropic).unwrap_err();
+        assert_eq!(err, MODEL_LIST_UNAVAILABLE);
+        assert!(server.join().unwrap().starts_with("get /v1/models "));
     }
 }

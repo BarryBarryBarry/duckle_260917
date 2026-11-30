@@ -2176,6 +2176,23 @@ export async function settingsLoadContextVars(workspace: string): Promise<Record
 
 // ---- External AI endpoint for the Duckie assistant (#92) ----------------
 
+/** The wire format of the external endpoint. */
+export type AiApiFormat = 'openai' | 'anthropic';
+
+/** The format a model address speaks, by the same rule as the backend's
+ *  `ApiFormat::detect`: a pasted `.../v1/messages` or `.../chat/completions`
+ *  says so itself; a base under `/anthropic` (DeepSeek, MiniMax, Kimi, Zhipu)
+ *  or Anthropic's own API is Anthropic; anything else is OpenAI-compatible. */
+export function detectAiApiFormat(baseUrl: string): AiApiFormat {
+    const url = baseUrl.trim().replace(/\/+$/, '').toLowerCase();
+    if (url.endsWith('/chat/completions')) return 'openai';
+    const root = url.replace(/\/messages$/, '').replace(/\/v1$/, '');
+    const host = (root.split('://')[1] ?? root).split('/')[0];
+    return url.endsWith('/v1/messages') || root.endsWith('/anthropic') || host === 'api.anthropic.com'
+        ? 'anthropic'
+        : 'openai';
+}
+
 export type AiConfig = {
     mode: 'deepseek_harness' | 'openai_compatible' | 'local_qwen';
     baseUrl: string | null;

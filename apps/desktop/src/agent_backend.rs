@@ -4,6 +4,8 @@ use std::path::PathBuf;
 #[derive(Debug, Clone)]
 pub struct AgentLlm {
     pub provider: String,
+    /// Pi's API type for the provider: "openai-completions" or "anthropic-messages".
+    pub api: String,
     pub base_url: String,
     pub model: String,
     pub api_key: Option<String>,

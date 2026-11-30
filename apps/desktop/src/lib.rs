@@ -1797,7 +1797,8 @@ async fn ai_models(
         .or(saved.base_url)
         .ok_or_else(|| "set a base URL first".to_string())?;
     let key = api_key.filter(|k| !k.trim().is_empty()).or(saved.api_key);
-    tokio::task::spawn_blocking(move || llama_chat::list_models(&base, key.as_deref()))
+    let format = llama_chat::ApiFormat::detect(&base);
+    tokio::task::spawn_blocking(move || llama_chat::list_models(&base, key.as_deref(), format))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -1841,15 +1842,33 @@ async fn chat_send(
         let base = ai.base_url.clone().ok_or_else(|| {
             "AI mode is OpenAI-compatible but no base URL is configured".to_string()
         })?;
-        let endpoint = format!("{}/chat/completions", llama_chat::openai_api_root(&base));
-        let model = ai.model.unwrap_or_else(|| "gpt-4o-mini".to_string());
         let key = ai.api_key;
+        let format = ai.api_format;
+        let (endpoint, model) = match format {
+            llama_chat::ApiFormat::OpenAi => (
+                format!("{}/chat/completions", llama_chat::openai_api_root(&base)),
+                ai.model.unwrap_or_else(|| "gpt-4o-mini".to_string()),
+            ),
+            // Anthropic-compatible providers name their own models, so there is
+            // no sensible default to fall back on.
+            llama_chat::ApiFormat::Anthropic => (
+                format!("{}/v1/messages", llama_chat::anthropic_api_root(&base)),
+                ai.model.ok_or_else(|| "AI mode is Anthropic-compatible but no model is configured".to_string())?,
+            ),
+        };
         return tokio::task::spawn_blocking(move || {
-            if let Err(e) =
-                llama_chat::chat_stream(&endpoint, key.as_deref(), &model, &history, |evt| {
-                    let _ = on_event.send(evt);
-                })
-            {
+            let send = |evt| {
+                let _ = on_event.send(evt);
+            };
+            let sent = match format {
+                llama_chat::ApiFormat::OpenAi => {
+                    llama_chat::chat_stream(&endpoint, key.as_deref(), &model, &history, send)
+                }
+                llama_chat::ApiFormat::Anthropic => {
+                    llama_chat::chat_stream_anthropic(&endpoint, key.as_deref(), &model, &history, send)
+                }
+            };
+            if let Err(e) = sent {
                 let _ = on_event.send(ChatEvent::Error { message: e.clone() });
                 return Err(e);
             }

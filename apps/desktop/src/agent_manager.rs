@@ -393,12 +393,25 @@ fn resolve_agent_config(
 fn resolve_agent_llm(workspace: &str) -> Result<AgentLlm, String> {
     let cfg = app_settings::agent_llm_config(workspace)
         .ok_or_else(|| "agent_llm_not_configured".to_string())?;
-    Ok(AgentLlm {
+    Ok(agent_llm(cfg))
+}
+
+/// Pi's provider entry for the configured endpoint. An OpenAI-compatible base
+/// gets its version segment (`/v1`); an Anthropic one is passed bare, because
+/// Pi's Anthropic client appends `/v1/messages` itself.
+fn agent_llm(cfg: app_settings::AgentLlmConfig) -> AgentLlm {
+    use crate::llama_chat::{anthropic_api_root, openai_api_root, ApiFormat};
+    let (api, base_url) = match cfg.api_format {
+        ApiFormat::OpenAi => ("openai-completions", openai_api_root(&cfg.base_url)),
+        ApiFormat::Anthropic => ("anthropic-messages", anthropic_api_root(&cfg.base_url)),
+    };
+    AgentLlm {
         provider: "duckle".to_string(),
-        base_url: crate::llama_chat::openai_api_root(&cfg.base_url),
+        api: api.to_string(),
+        base_url,
         model: cfg.model,
         api_key: cfg.api_key,
-    })
+    }
 }
 
 fn write_pi_config(config: &AgentConfig) -> Result<(), String> {
@@ -436,7 +449,7 @@ fn write_models_config(config: &AgentConfig) -> Result<(), String> {
         config.llm.provider.clone(),
         json!({
             "baseUrl": config.llm.base_url,
-            "api": "openai-completions",
+            "api": config.llm.api,
             "apiKey": if config.llm.api_key.is_some() { "$DUCKLE_AGENT_API_KEY" } else { "duckle" },
             "models": [{ "id": config.llm.model }],
         }),
@@ -1344,6 +1357,7 @@ mod tests {
             mcp_bin: PathBuf::from("/bin/duckle-mcp"),
             llm: AgentLlm {
                 provider: "duckle".into(),
+                api: "openai-completions".into(),
                 base_url: "http://127.0.0.1:1/v1".into(),
                 model: "m1".into(),
                 api_key: Some("sk-secret".into()),
@@ -1365,6 +1379,27 @@ mod tests {
         assert!(agent_dir.join("agents/pipeline-checker.md").exists());
         assert!(agent_dir.join("skills/duckle-etl/SKILL.md").exists());
         assert!(agent_dir.join(PROCESS_TITLE_FILE).exists());
+    }
+
+    #[test]
+    fn an_anthropic_endpoint_reaches_pi_as_anthropic_messages_on_the_bare_root() {
+        use crate::llama_chat::ApiFormat;
+        let llm = |url: &str, api_format| {
+            agent_llm(app_settings::AgentLlmConfig {
+                base_url: url.into(),
+                api_format,
+                model: "deepseek-flash".into(),
+                api_key: Some("sk-1".into()),
+            })
+        };
+        let anthropic = llm("https://api.deepseek.com/anthropic/", ApiFormat::Anthropic);
+        assert_eq!(anthropic.api, "anthropic-messages");
+        assert_eq!(anthropic.base_url, "https://api.deepseek.com/anthropic");
+        let with_v1 = llm("https://api.deepseek.com/anthropic/v1", ApiFormat::Anthropic);
+        assert_eq!(with_v1.base_url, "https://api.deepseek.com/anthropic");
+        let openai = llm("https://api.deepseek.com", ApiFormat::OpenAi);
+        assert_eq!(openai.api, "openai-completions");
+        assert_eq!(openai.base_url, "https://api.deepseek.com/v1");
     }
 
     #[test]
@@ -1656,6 +1691,7 @@ mod agent_e2e {
             mcp_bin,
             llm: AgentLlm {
                 provider: "duckle".into(),
+                api: "openai-completions".into(),
                 base_url: spawn_fake_llm(ws.clone()),
                 model: "fake-model".into(),
                 api_key: Some("sk-test".into()),

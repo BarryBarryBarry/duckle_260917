@@ -8,6 +8,7 @@ import {
     settingsGetAi,
     settingsSetAi,
     aiModels,
+    detectAiApiFormat,
     type AiModelChoice,
     settingsGetMemoryLimit,
     settingsGetAllowUnsigned,
@@ -35,6 +36,40 @@ import { getIdleLockMinutes, IDLE_LOCK_CHOICES, setIdleLockMinutes } from '../au
 // With DSH hidden it cannot be picked, so a workspace still on it (the backend
 // default) shows, and saves as, the external endpoint the Agent uses.
 const DEFAULT_AI_MODE = DUCKIE_ENABLED ? 'deepseek_harness' : 'openai_compatible';
+
+/**
+ * A model-list failure in the user's language. The backend passes the
+ * provider's own words through as `list models: status code <n>: <reason>`
+ * (or a transport error without a status); the status picks the explanation
+ * and the provider's reason is kept after it, since it is often the clue.
+ */
+function describeModelListError(e: unknown, t: (key: string, opts?: Record<string, unknown>) => string): string {
+    const message = e instanceof Error ? e.message : String(e);
+    // The backend's code for "this provider lists no models anywhere".
+    if (message.includes('model_list_unavailable')) return t('settings.ai.modelListUnavailable');
+    const status = /status code (\d{3})(?::\s*(.*))?/s.exec(message);
+    if (status) {
+        const code = Number(status[1]);
+        const hint =
+            code === 401
+                ? t('settings.ai.listError.401')
+                : code === 403
+                  ? t('settings.ai.listError.403')
+                  : code === 404
+                    ? t('settings.ai.listError.404')
+                    : code === 429
+                      ? t('settings.ai.listError.429')
+                      : code >= 500
+                        ? t('settings.ai.listError.5xx')
+                        : t('settings.ai.listError.other');
+        const reason = status[2]?.trim();
+        return reason
+            ? t('settings.ai.listError.withReason', { code, hint, reason })
+            : t('settings.ai.listError.withoutReason', { code, hint });
+    }
+    const detail = message.replace(/^list models:\s*/, '');
+    return t('settings.ai.listError.network', { detail });
+}
 
 /**
  * App settings, grouped into collapsible categories so the panel stays simple
@@ -523,13 +558,24 @@ export function SettingsModal({
                         <input
                             type="text"
                             value={aiBaseUrl}
-                            onChange={e => setAiBaseUrl(e.target.value)}
+                            onChange={e => {
+                                setAiBaseUrl(e.target.value);
+                                setAiChoices(null);
+                                setAiListError('');
+                            }}
                             placeholder={t('settings.ai.baseUrlPlaceholder')}
                             disabled={!loaded || !workspace}
                             spellCheck={false}
                             autoComplete="off"
                             style={aiInput}
                         />
+                        {aiBaseUrl.trim() ? (
+                            <p style={{ ...help, marginTop: 4, marginBottom: 0 }}>
+                                {detectAiApiFormat(aiBaseUrl) === 'anthropic'
+                                    ? t('settings.ai.detectedAnthropic')
+                                    : t('settings.ai.detectedOpenai')}
+                            </p>
+                        ) : null}
                         <input
                             type="text"
                             value={aiModel}
@@ -552,7 +598,7 @@ export function SettingsModal({
                                         if (got.length === 0) setAiListError(t('settings.ai.noModels'));
                                     } catch (e) {
                                         setAiChoices(null);
-                                        setAiListError(e instanceof Error ? e.message : String(e));
+                                        setAiListError(describeModelListError(e, t));
                                     } finally {
                                         setAiListing(false);
                                     }

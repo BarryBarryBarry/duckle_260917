@@ -6,6 +6,7 @@
 //! variable (issue #80). Applied on startup and on every workspace switch.
 
 use crate::agent_manager;
+use crate::llama_chat::ApiFormat;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -89,11 +90,12 @@ pub struct AiConfig {
     pub harness_idle_timeout_secs: Option<u64>,
 }
 
-/// The model the Pi Agent uses: the External OpenAI endpoint from
+/// The model the Pi Agent uses: the external endpoint from
 /// Settings > AI assistant, shared with Duckie.
 #[derive(Debug, Clone)]
 pub struct AgentLlmConfig {
     pub base_url: String,
+    pub api_format: ApiFormat,
     pub model: String,
     pub api_key: Option<String>,
 }
@@ -102,6 +104,7 @@ pub struct AgentLlmConfig {
 pub struct AiProviderConfig {
     pub mode: String,
     pub base_url: Option<String>,
+    pub api_format: ApiFormat,
     pub model: Option<String>,
     pub api_key: Option<String>,
     pub harness_command: Option<String>,
@@ -422,13 +425,14 @@ pub fn settings_set_ai(
     Ok(())
 }
 
-/// None unless Settings > AI assistant uses External OpenAI with a base URL
-/// and a model.
+/// None unless Settings > AI assistant uses the external endpoint with a base
+/// URL and a model.
 pub fn agent_llm_config(workspace: &str) -> Option<AgentLlmConfig> {
     let ai = ai_config(workspace);
     match (ai.mode.as_str(), ai.base_url, ai.model) {
         ("openai_compatible", Some(base_url), Some(model)) => Some(AgentLlmConfig {
             base_url,
+            api_format: ai.api_format,
             model,
             api_key: ai.api_key,
         }),
@@ -442,6 +446,7 @@ pub fn ai_config(workspace: &str) -> AiProviderConfig {
         return AiProviderConfig {
             mode: "deepseek_harness".into(),
             base_url: None,
+            api_format: ApiFormat::OpenAi,
             model: None,
             api_key: None,
             harness_command: None,
@@ -462,6 +467,8 @@ pub fn ai_config(workspace: &str) -> AiProviderConfig {
     });
     AiProviderConfig {
         mode,
+        // The wire format follows from the address; there is nothing to pick.
+        api_format: base_url.as_deref().map(ApiFormat::detect).unwrap_or(ApiFormat::OpenAi),
         base_url,
         model: clean(s.ai_model),
         api_key: clean(s.ai_api_key),
@@ -560,7 +567,24 @@ mod tests {
         });
         let cfg = agent_llm_config(&ws.path().to_string_lossy()).unwrap();
         assert_eq!(cfg.base_url, "https://api.deepseek.com");
+        assert_eq!(cfg.api_format, ApiFormat::OpenAi);
         assert_eq!(cfg.model, "deepseek-chat");
         assert_eq!(cfg.api_key.as_deref(), Some("sk-1"));
+    }
+
+    /// The Agent's wire format follows the saved address.
+    #[test]
+    fn agent_api_format_follows_the_address() {
+        let format_of = |url: &str| {
+            let ws = workspace_with(AppSettings {
+                ai_mode: Some("openai_compatible".into()),
+                ai_base_url: Some(url.into()),
+                ai_model: Some("m".into()),
+                ..Default::default()
+            });
+            agent_llm_config(&ws.path().to_string_lossy()).unwrap().api_format
+        };
+        assert_eq!(format_of("https://api.deepseek.com/anthropic"), ApiFormat::Anthropic);
+        assert_eq!(format_of("https://api.deepseek.com"), ApiFormat::OpenAi);
     }
 }
