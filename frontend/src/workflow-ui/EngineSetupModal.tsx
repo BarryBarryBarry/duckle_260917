@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
+import { ENGINE_SETUP_OPTIONAL_ENGINES } from '../features';
 import { Boxes, CheckCircle2, Cpu, Download, Loader2, Workflow } from 'lucide-react';
 import {
     dbtInstall,
@@ -118,23 +119,27 @@ export default function EngineSetupModal({ onReady }: Props) {
                         </div>
                     ) : (
                         <div className="engine-list">
-                            {engines.map(e => (
-                                <EngineRow
-                                    key={e.id}
-                                    engine={e}
-                                    progress={progress[e.id]}
-                                    installing={installing === e.id}
+                            {engines
+                                .filter(e => ENGINE_SETUP_OPTIONAL_ENGINES || e.id === 'duckdb')
+                                .map(e => (
+                                    <EngineRow
+                                        key={e.id}
+                                        engine={e}
+                                        progress={progress[e.id]}
+                                        installing={installing === e.id}
+                                        disabled={installing !== null}
+                                        onInstall={() => install(e.id)}
+                                    />
+                                ))}
+                            {ENGINE_SETUP_OPTIONAL_ENGINES || dbtError ? (
+                                <DbtRow
+                                    installed={dbtInstalled}
+                                    busy={dbtBusy}
+                                    error={dbtError}
                                     disabled={installing !== null}
-                                    onInstall={() => install(e.id)}
+                                    onInstall={() => void installDbt()}
                                 />
-                            ))}
-                            <DbtRow
-                                installed={dbtInstalled}
-                                busy={dbtBusy}
-                                error={dbtError}
-                                disabled={installing !== null}
-                                onInstall={() => void installDbt()}
-                            />
+                            ) : null}
                         </div>
                     )}
                     {error ? <div className="modal-engine-error">{error}</div> : null}

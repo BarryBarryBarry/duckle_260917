@@ -12,6 +12,7 @@
 // ${ENV:NAME}, is shown, because it says where the value comes from.
 // Compiled SQL is left out on purpose: it is built from resolved values.
 import type { Edge, Node } from '@xyflow/react';
+import type { TFunction } from 'i18next';
 import type { DuckleNodeData, NoteData } from './pipeline-types';
 import type { ConnectionPayload, ContextPayload, RepoItem } from './repo-types';
 import type { Field } from './workflow-ui/fields/types';
@@ -22,6 +23,7 @@ import { resolveOutputSchema } from './schema-resolve';
 import { deriveNodeSubtitle } from './node-subtitle';
 import { discoverParams, pipelineRunFields } from './run-resolve';
 import { isSecretPairName, isSecretPropKey } from './secret-keys';
+import { componentSummary } from './i18n/component-text';
 
 export type DocInput = {
     /** The pipeline's name, as the project tree shows it. */
@@ -32,11 +34,29 @@ export type DocInput = {
     /** The context whose values the page shows for the variables the pipeline reads. */
     contextId?: string | null;
     generatedAt: Date;
+    /** Translates the page's own text (`pipelineDoc.*`); without it the page is in English. */
+    t?: TFunction;
+    /** The page's `lang`, the UI language it was written in. */
+    lang?: string;
 };
 
 type Step = Node<DuckleNodeData>;
 
-const WITHHELD = '<span class="withheld">secret, not included</span>';
+/**
+ * The page's own text in the UI language. English is written at each call and is
+ * what a locale without the key shows, as componentSummary does for palette
+ * text. Values are HTML-escaped by the caller: the app's i18next does not escape.
+ * Set per call by pipelineDocument, which builds the page synchronously.
+ */
+let docT: TFunction | undefined;
+function tx(key: string, en: string, vars: Record<string, string | number> = {}): string {
+    if (docT) return docT(`pipelineDoc.${key}`, { ...vars, defaultValue: en });
+    return en.replace(/\{\{(\w+)\}\}/g, (_, k: string) => String(vars[k] ?? ''));
+}
+
+const withheld = () => `<span class="withheld">${tx('withheld', 'secret, not included')}</span>`;
+const missingConnection = (id: unknown) =>
+    `<span class="missing">${tx('missingConnection', 'missing connection {{id}}', { id: esc(id) })}</span>`;
 
 const esc = (s: unknown) =>
     String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
@@ -73,14 +93,14 @@ function redact(value: unknown): unknown {
         entries.map(([k, v]) => {
             const secret =
                 sensitiveName(k) || (k === 'value' && typeof pairName === 'string' && sensitiveName(pairName));
-            return [k, secret && !isReference(v) ? '(secret, not included)' : redact(v)];
+            return [k, secret && !isReference(v) ? `(${tx('withheld', 'secret, not included')})` : redact(v)];
         }),
     );
 }
 
 /** A value as the page shows it, with any credential inside it withheld. */
 function shown(value: unknown): string {
-    if (typeof value === 'boolean') return value ? 'Yes' : 'No';
+    if (typeof value === 'boolean') return value ? tx('yes', 'Yes') : tx('no', 'No');
     if (typeof value === 'number') return esc(value);
     if (typeof value === 'string') {
         const text = esc(scrub(value));
@@ -90,7 +110,7 @@ function shown(value: unknown): string {
         const rows = value
             .map(({ key, value: v }) => {
                 const name = String(key ?? '');
-                const cell = sensitiveName(name) && !isReference(v) ? WITHHELD : shown(v);
+                const cell = sensitiveName(name) && !isReference(v) ? withheld() : shown(v);
                 return `<tr><td><code>${esc(scrub(name))}</code></td><td>${cell}</td></tr>`;
             })
             .join('');
@@ -104,11 +124,11 @@ function shown(value: unknown): string {
 
 function settingCell(key: string, value: unknown, field: Field | undefined, repo: RepoItem[]): string {
     if ((field && isSecretField(field)) || isSecretPropKey(key)) {
-        return isReference(value) ? `<code>${esc(value)}</code>` : WITHHELD;
+        return isReference(value) ? `<code>${esc(value)}</code>` : withheld();
     }
     if (field?.kind === 'connection-ref') {
         const conn = repo.find(i => i.id === value && i.type === 'connection');
-        return conn ? esc(conn.name) : `<span class="missing">missing connection ${esc(value)}</span>`;
+        return conn ? esc(conn.name) : missingConnection(value);
     }
     const option = field?.options?.find(o => String(o.value) === String(value));
     return option ? esc(option.label) : shown(value);
@@ -225,10 +245,20 @@ function diagram(steps: Step[], edges: Edge[], notes: Node<NoteData>[]): string 
         )
         .join('');
     return (
-        `<svg class="diagram" viewBox="${minX} ${minY} ${width} ${height}" role="img" aria-label="Pipeline diagram">` +
+        `<svg class="diagram" viewBox="${minX} ${minY} ${width} ${height}" role="img" aria-label="${tx('diagramAria', 'Pipeline diagram')}">` +
         links + noteShapes + stepShapes + '</svg>'
     );
 }
+
+/** A node kind as the canvas names it (node.source, ...). */
+function kindLabel(kind: string): string {
+    const en = kind.charAt(0).toUpperCase() + kind.slice(1);
+    return esc(docT ? docT(`node.${kind}`, { defaultValue: en }) : en);
+}
+
+/** A component's description, as its translated palette summary when the UI has one. */
+const description = (id: string | undefined, en: string | undefined) =>
+    docT && id ? componentSummary(docT, id, en) : en;
 
 const table = (head: string[], rows: string[][]) =>
     `<table><tr>${head.map(h => `<th>${h}</th>`).join('')}</tr>` +
@@ -236,6 +266,15 @@ const table = (head: string[], rows: string[][]) =>
     '</table>';
 
 export function pipelineDocument(input: DocInput): string {
+    docT = input.t;
+    try {
+        return render(input);
+    } finally {
+        docT = undefined;
+    }
+}
+
+function render(input: DocInput): string {
     const doc = (input.pipeline ?? {}) as { nodes?: Step[]; edges?: Edge[]; notes?: Node<NoteData>[] };
     const nodes = doc.nodes ?? [];
     const edges = doc.edges ?? [];
@@ -245,11 +284,14 @@ export function pipelineDocument(input: DocInput): string {
     const labelOf = (id: string) => nodes.find(n => n.id === id)?.data.label || id;
     const stepLink = (id: string) => `<a href="#step-${esc(id)}">${esc(labelOf(id))}</a>`;
 
+    // `n`, not `count`: i18next would look for plural keys a locale need not carry.
     const counts = [
-        `${nodes.length} step${nodes.length === 1 ? '' : 's'}`,
-        `${edges.length} link${edges.length === 1 ? '' : 's'}`,
-        ...(notes.length ? [`${notes.length} note${notes.length === 1 ? '' : 's'}`] : []),
-    ].join(', ');
+        tx(nodes.length === 1 ? 'stepCountOne' : 'stepCount', nodes.length === 1 ? '1 step' : '{{n}} steps', { n: nodes.length }),
+        tx(edges.length === 1 ? 'linkCountOne' : 'linkCount', edges.length === 1 ? '1 link' : '{{n}} links', { n: edges.length }),
+        ...(notes.length
+            ? [tx(notes.length === 1 ? 'noteCountOne' : 'noteCount', notes.length === 1 ? '1 note' : '{{n}} notes', { n: notes.length })]
+            : []),
+    ].join(tx('listSeparator', ', '));
     const when = input.generatedAt.toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
 
     const ends = (kind: string) =>
@@ -261,15 +303,15 @@ export function pipelineDocument(input: DocInput): string {
             })
             .join('');
     const overview =
-        `<section id="overview"><h2>Overview</h2>` +
-        `<h3>Reads from</h3><ul>${ends('source') || '<li class="muted">Nothing</li>'}</ul>` +
-        `<h3>Writes to</h3><ul>${ends('sink') || '<li class="muted">Nothing</li>'}</ul></section>`;
+        `<section id="overview"><h2>${tx('overview', 'Overview')}</h2>` +
+        `<h3>${tx('readsFrom', 'Reads from')}</h3><ul>${ends('source') || `<li class="muted">${tx('nothing', 'Nothing')}</li>`}</ul>` +
+        `<h3>${tx('writesTo', 'Writes to')}</h3><ul>${ends('sink') || `<li class="muted">${tx('nothing', 'Nothing')}</li>`}</ul></section>`;
 
     const picture = diagram(nodes, edges, notes);
-    const diagramSection = picture ? `<section id="diagram"><h2>Diagram</h2>${picture}</section>` : '';
+    const diagramSection = picture ? `<section id="diagram"><h2>${tx('diagram', 'Diagram')}</h2>${picture}</section>` : '';
 
     const notesSection = notes.length
-        ? `<section id="notes"><h2>Notes</h2>${notes
+        ? `<section id="notes"><h2>${tx('notes', 'Notes')}</h2>${notes
               .map(n => `<blockquote>${esc(scrub(n.data?.text ?? '')).replace(/\n/g, '<br>')}</blockquote>`)
               .join('')}</section>`
         : '';
@@ -282,45 +324,45 @@ export function pipelineDocument(input: DocInput): string {
             const out = edges.filter(e => e.source === s.id);
             const via = (e: Edge, id: string) => stepLink(id) + (linkType(e) === 'main' ? '' : ` <span class="muted">(${esc(linkType(e))})</span>`);
             const links = [
-                into.length ? `Reads from ${into.map(e => via(e, e.source)).join(', ')}.` : '',
-                out.length ? `Feeds ${out.map(e => via(e, e.target)).join(', ')}.` : '',
+                into.length ? tx('stepReadsFrom', 'Reads from {{steps}}.', { steps: into.map(e => via(e, e.source)).join(tx('listSeparator', ', ')) }) : '',
+                out.length ? tx('stepFeeds', 'Feeds {{steps}}.', { steps: out.map(e => via(e, e.target)).join(tx('listSeparator', ', ')) }) : '',
             ].filter(Boolean).join(' ');
             const rows = settings(s, repo);
             const columns = resolveOutputSchema(s.id, nodes, edges);
             return (
                 `<section class="step" id="step-${esc(s.id)}">` +
                 `<h3>${i + 1}. ${esc(s.data.label || s.id)}</h3>` +
-                `<p class="muted">${esc(manifest?.label ?? s.data.componentId ?? 'Unknown component')} · <code>${esc(s.data.componentId ?? '')}</code> · ${esc(kind.charAt(0).toUpperCase() + kind.slice(1))}</p>` +
-                (s.data.disabled ? '<p class="off-note">Disabled: skipped when the pipeline runs.</p>' : '') +
-                (manifest?.description ? `<p>${esc(manifest.description)}</p>` : '') +
+                `<p class="muted">${manifest?.label || s.data.componentId ? esc(manifest?.label ?? s.data.componentId) : tx('unknownComponent', 'Unknown component')} · <code>${esc(s.data.componentId ?? '')}</code> · ${kindLabel(kind)}</p>` +
+                (s.data.disabled ? `<p class="off-note">${tx('disabledStep', 'Disabled: skipped when the pipeline runs.')}</p>` : '') +
+                (description(s.data.componentId, manifest?.description) ? `<p>${esc(description(s.data.componentId, manifest?.description))}</p>` : '') +
                 (links ? `<p>${links}</p>` : '') +
                 (rows.length
-                    ? `<h4>Settings</h4>${table(['Setting', 'Value'], rows.map(r => [esc(r.label), r.html]))}`
-                    : '<p class="muted">No settings.</p>') +
+                    ? `<h4>${tx('settings', 'Settings')}</h4>${table([tx('setting', 'Setting'), tx('value', 'Value')], rows.map(r => [esc(r.label), r.html]))}`
+                    : `<p class="muted">${tx('noSettings', 'No settings.')}</p>`) +
                 (columns.length
-                    ? `<h4>Columns it produces</h4>${table(['Column', 'Type', 'Nullable'], columns.map(c => [`<code>${esc(c.name)}</code>`, esc(c.type), c.nullable ? 'Yes' : 'No']))}`
+                    ? `<h4>${tx('columns', 'Columns it produces')}</h4>${table([tx('column', 'Column'), tx('type', 'Type'), tx('nullable', 'Nullable')], columns.map(c => [`<code>${esc(c.name)}</code>`, esc(c.type), c.nullable ? tx('yes', 'Yes') : tx('no', 'No')]))}`
                     : '') +
                 '</section>'
             );
         })
         .join('');
-    const stepsSection = `<section id="steps"><h2>Steps</h2>${stepSections || '<p class="muted">This pipeline has no steps.</p>'}</section>`;
+    const stepsSection = `<section id="steps"><h2>${tx('steps', 'Steps')}</h2>${stepSections || `<p class="muted">${tx('noSteps', 'This pipeline has no steps.')}</p>`}</section>`;
 
     const users = new Map<string, string[]>();
     for (const s of ordered) for (const id of connectionsOf(s)) users.set(id, [...(users.get(id) ?? []), s.id]);
     const connectionsSection = users.size
-        ? `<section id="connections"><h2>Connections</h2>${table(
-              ['Connection', 'Kind', 'Used by'],
+        ? `<section id="connections"><h2>${tx('connections', 'Connections')}</h2>${table(
+              [tx('connection', 'Connection'), tx('kind', 'Kind'), tx('usedBy', 'Used by')],
               [...users].map(([id, stepIds]) => {
                   const conn = repo.find(i => i.id === id && i.type === 'connection');
                   const kind = (conn?.payload as ConnectionPayload | undefined)?.kind ?? '';
                   return [
-                      conn ? esc(conn.name) : `<span class="missing">missing connection ${esc(id)}</span>`,
+                      conn ? esc(conn.name) : missingConnection(id),
                       esc(kind),
-                      stepIds.map(stepLink).join(', '),
+                      stepIds.map(stepLink).join(tx('listSeparator', ', ')),
                   ];
               }),
-          )}<p class="muted">A saved connection's own settings are not included.</p></section>`
+          )}<p class="muted">${tx('connectionsNote', "A saved connection's own settings are not included.")}</p></section>`
         : '';
 
     const parameters = pipelineRunFields(input.pipeline).parameters ?? {};
@@ -332,33 +374,35 @@ export function pipelineDocument(input: DocInput): string {
         return pattern.test(JSON.stringify(s.data.properties ?? {}));
     };
     const variablesSection = variables.length
-        ? `<section id="variables"><h2>Context variables</h2><p class="muted">${
-              context ? `Values from the context ${esc(context.name)}.` : 'No context was selected, so no values are shown.'
+        ? `<section id="variables"><h2>${tx('variables', 'Context variables')}</h2><p class="muted">${
+              context
+                  ? tx('valuesFrom', 'Values from the context {{name}}.', { name: esc(context.name) })
+                  : tx('noContext', 'No context was selected, so no values are shown.')
           }</p>${table(
-              ['Variable', 'Value', 'Used by'],
+              [tx('variable', 'Variable'), tx('value', 'Value'), tx('usedBy', 'Used by')],
               variables.map(name => {
                   const v = values.find(x => x.key === name);
                   const value = !context
                       ? ''
                       : !v
-                        ? `<span class="missing">not set in ${esc(context.name)}</span>`
+                        ? `<span class="missing">${tx('notSetIn', 'not set in {{name}}', { name: esc(context.name) })}</span>`
                         : v.secret || isSecretPropKey(name)
-                          ? WITHHELD
+                          ? withheld()
                           : `<code>${esc(scrub(v.value))}</code>`;
-                  return [`<code>${esc(name)}</code>`, value, ordered.filter(s => mentions(s, name)).map(s => stepLink(s.id)).join(', ')];
+                  return [`<code>${esc(name)}</code>`, value, ordered.filter(s => mentions(s, name)).map(s => stepLink(s.id)).join(tx('listSeparator', ', '))];
               }),
           )}</section>`
         : '';
 
     const parameterRows = Object.entries(parameters);
     const parametersSection = parameterRows.length
-        ? `<section id="parameters"><h2>Parameters</h2>${table(
-              ['Parameter', 'Type', 'Default', 'Description'],
+        ? `<section id="parameters"><h2>${tx('parameters', 'Parameters')}</h2>${table(
+              [tx('parameter', 'Parameter'), tx('type', 'Type'), tx('default', 'Default'), tx('description', 'Description')],
               parameterRows.map(([name, spec]) => {
                   const secret = spec.type === 'secret' || isSecretPropKey(name);
-                  const fallback = isEmpty(spec.default) ? '' : secret ? WITHHELD : `<code>${esc(scrub(String(spec.default)))}</code>`;
+                  const fallback = isEmpty(spec.default) ? '' : secret ? withheld() : `<code>${esc(scrub(String(spec.default)))}</code>`;
                   return [
-                      `<code>${esc(name)}</code>${spec.required ? ' <span class="muted">required</span>' : ''}`,
+                      `<code>${esc(name)}</code>${spec.required ? ` <span class="muted">${tx('required', 'required')}</span>` : ''}`,
                       esc(spec.type ?? 'string'),
                       fallback,
                       esc(spec.description ?? ''),
@@ -368,31 +412,31 @@ export function pipelineDocument(input: DocInput): string {
         : '';
 
     const contents = [
-        ['overview', 'Overview'],
-        ...(picture ? [['diagram', 'Diagram']] : []),
-        ...(notes.length ? [['notes', 'Notes']] : []),
-        ['steps', 'Steps'],
-        ...(users.size ? [['connections', 'Connections']] : []),
-        ...(variables.length ? [['variables', 'Context variables']] : []),
-        ...(parameterRows.length ? [['parameters', 'Parameters']] : []),
+        ['overview', tx('overview', 'Overview')],
+        ...(picture ? [['diagram', tx('diagram', 'Diagram')]] : []),
+        ...(notes.length ? [['notes', tx('notes', 'Notes')]] : []),
+        ['steps', tx('steps', 'Steps')],
+        ...(users.size ? [['connections', tx('connections', 'Connections')]] : []),
+        ...(variables.length ? [['variables', tx('variables', 'Context variables')]] : []),
+        ...(parameterRows.length ? [['parameters', tx('parameters', 'Parameters')]] : []),
     ]
         .map(([id, title]) => `<a href="#${id}">${title}</a>`)
         .join(' · ');
 
     return `<!doctype html>
-<html lang="en">
+<html lang="${esc(input.lang ?? 'en')}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${esc(input.name)} - pipeline documentation</title>
+<title>${tx('pageTitle', '{{name}} - pipeline documentation', { name: esc(input.name) })}</title>
 <style>${STYLE}</style>
 </head>
 <body>
 <header><h1>${esc(input.name)}</h1>
-<p class="muted">Pipeline documentation generated by Otter ETL agent on ${when}. ${counts}.</p>
+<p class="muted">${tx('generated', 'Pipeline documentation generated by Otter ETL agent on {{when}}. {{counts}}.', { when, counts })}</p>
 <nav>${contents}</nav></header>
 ${overview}${diagramSection}${notesSection}${stepsSection}${connectionsSection}${variablesSection}${parametersSection}
-<footer class="muted">Generated from the pipeline file. Values under credential settings, auth headers, passwords inside URLs and connection strings, secret variables and parameters, and saved connections' settings are left out.</footer>
+<footer class="muted">${tx('footer', "Generated from the pipeline file. Values under credential settings, auth headers, passwords inside URLs and connection strings, secret variables and parameters, and saved connections' settings are left out.")}</footer>
 </body>
 </html>
 `;

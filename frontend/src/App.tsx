@@ -379,7 +379,7 @@ function seedTemplate(template: PipelineTemplate): PipelineState {
 const EMPTY_PIPELINE: PipelineState = { nodes: [], edges: [] };
 
 export default function App() {
-    const { t } = useTranslation();
+    const { t, i18n } = useTranslation();
     const { theme, toggle: toggleTheme } = useTheme();
     const [runtime, setRuntime] = useState<RuntimeState>('connecting');
     const [engine, setEngine] = useState<EngineId>(() =>
@@ -1930,10 +1930,12 @@ export default function App() {
                 repo,
                 contextId: activeContextId,
                 generatedAt: new Date(),
+                t,
+                lang: i18n.language,
             });
             await saveTextFile(`${item.name}-documentation.html`, html, [{ name: 'Web page', extensions: ['html'] }]);
         },
-        [repo, pipelineData, activeContextId],
+        [repo, pipelineData, activeContextId, t, i18n.language],
     );
 
     const uniquePipelineName = useCallback(

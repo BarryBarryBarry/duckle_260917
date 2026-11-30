@@ -42,3 +42,7 @@ export const REVIEW_PROMPT = false;
  *  the upstream Duckle releases, so in this build it would offer to replace the
  *  app with upstream Duckle. Off: no update check is made at all. */
 export const UPDATE_BANNER = false;
+/** SlothDB, the Duckie local model and dbt Fusion in the engine setup. Off:
+ *  only DuckDB is listed. dbt Fusion still installs on its own after a first
+ *  DuckDB install, and its row comes back if that install fails, to retry. */
+export const ENGINE_SETUP_OPTIONAL_ENGINES = false;
