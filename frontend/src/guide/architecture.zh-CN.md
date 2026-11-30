@@ -4,7 +4,7 @@
 >
 > 本指南随应用打包发布；工作区可以在 `guide/architecture.<语言>.md` 放一份自己的版本，打开时优先显示工作区里的那份。
 
-> **项目来源**：本项目基于开源项目 [Duckle](https://github.com/slothflowlabs/duckle)（MIT / Apache-2.0）二次开发，因此文中的 `duckle-*` 模块名和 `.duckle/` 目录沿用了原名。
+> **项目来源**：本项目基于开源项目 Duckle（MIT / Apache-2.0）二次开发，因此文中的 `duckle-*` 模块名和 `.duckle/` 目录沿用了原名。
 
 ![Otter ETL 整体架构](./images/architecture.zh-CN.svg)
 

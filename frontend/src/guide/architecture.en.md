@@ -4,7 +4,7 @@
 >
 > This guide ships with the app. A workspace can carry its own version at `guide/architecture.<lang>.md`, which is shown instead.
 
-> **Origin**: Built on the open-source [Duckle](https://github.com/slothflowlabs/duckle) (MIT / Apache-2.0), which is why `duckle-*` modules and the `.duckle/` folder keep its name.
+> **Origin**: Built on the open-source Duckle (MIT / Apache-2.0), which is why `duckle-*` modules and the `.duckle/` folder keep its name.
 
 ![Otter ETL architecture](./images/architecture.en.svg)
 
