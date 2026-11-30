@@ -49,6 +49,17 @@ struct ServeArgs {
     /// Console credential. Prefer DUCKLE_CONSOLE_TOKEN: an argument is visible
     /// to anyone who can list processes on the host.
     token: Option<String>,
+    /// Print the startup details; see [`verbose_startup`].
+    verbose: bool,
+}
+
+/// Whether to print the routine startup lines (address, workspace, engine,
+/// sign-in mode). They are off unless asked for with `--verbose` or
+/// `OTTER_VERBOSE=1`; warnings and the setup code always print.
+fn verbose_startup(flag: bool) -> bool {
+    flag || std::env::var("OTTER_VERBOSE")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
 }
 
 fn parse_serve_args() -> Result<ServeArgs, String> {
@@ -58,6 +69,7 @@ fn parse_serve_args() -> Result<ServeArgs, String> {
     let mut duckdb: Option<PathBuf> = None;
     let mut tick_secs: Option<u64> = None;
     let mut token: Option<String> = None;
+    let mut verbose = false;
     let mut it = std::env::args().skip(2);
     while let Some(arg) = it.next() {
         let mut take = |label: &str| it.next().ok_or_else(|| format!("{} needs a value", label));
@@ -71,6 +83,7 @@ fn parse_serve_args() -> Result<ServeArgs, String> {
             "--workspace" => workspace = Some(PathBuf::from(take("--workspace")?)),
             "--duckdb" => duckdb = Some(PathBuf::from(take("--duckdb")?)),
             "--token" => token = Some(take("--token")?),
+            "--verbose" => verbose = true,
             "--tick-interval" => {
                 tick_secs = Some(
                     take("--tick-interval")?
@@ -88,7 +101,8 @@ fn parse_serve_args() -> Result<ServeArgs, String> {
                      --workspace <dir>      Workspace root holding pipelines, runs/, logs/ (default: current dir)\n    \
                      --duckdb <path>        DuckDB CLI (default: DUCKLE_DUCKDB_BIN, sibling bin/duckdb, or PATH)\n    \
                      --tick-interval <secs> Scheduler poll cadence in seconds (default 15; also DUCKLE_TICK_INTERVAL)\n    \
-                     --token <secret>       Shared sign-in token (also DUCKLE_CONSOLE_TOKEN)\n\n\
+                     --token <secret>       Shared sign-in token (also DUCKLE_CONSOLE_TOKEN)\n    \
+                     --verbose              Print the startup details (also OTTER_VERBOSE=1)\n\n\
                      On 127.0.0.1 with no accounts the console is open, because reaching it\n\
                      means already being on the machine. On any other --host with no credential\n\
                      it starts UNCLAIMED: for 15 minutes anyone who can reach it can claim\n\
@@ -113,7 +127,7 @@ fn parse_serve_args() -> Result<ServeArgs, String> {
             .filter(|n| *n > 0)
             .unwrap_or(15),
     );
-    Ok(ServeArgs { host, port, workspace, duckdb, tick_interval, token })
+    Ok(ServeArgs { host, port, workspace, duckdb, tick_interval, token, verbose: verbose_startup(verbose) })
 }
 
 /// Bounds how many pipelines execute at once.
@@ -369,7 +383,7 @@ pub fn run() -> Result<(), String> {
         oidc: match crate::oidc::load(&workspace) {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("duckle-runner: {e}");
+                eprintln!("Otter ETL: {e}");
                 std::process::exit(2);
             }
         },
@@ -397,13 +411,15 @@ pub fn run() -> Result<(), String> {
         let listener = tokio::net::TcpListener::bind(&addr)
             .await
             .map_err(|e| format!("bind {}: {}", addr, e))?;
-        eprintln!("duckle-runner: management console on http://{}", addr);
-        eprintln!("duckle-runner: workspace {}", workspace.display());
-        eprintln!("duckle-runner: DuckDB {}", duckdb.display());
-        if console_open {
-            eprintln!("duckle-runner: no token set; reachable only from this machine");
-        } else {
-            eprintln!("duckle-runner: sign-in required");
+        if args.verbose {
+            eprintln!("Otter ETL: management console on http://{}", addr);
+            eprintln!("Otter ETL: workspace {}", workspace.display());
+            eprintln!("Otter ETL: DuckDB {}", duckdb.display());
+            if console_open {
+                eprintln!("Otter ETL: no token set; reachable only from this machine");
+            } else {
+                eprintln!("Otter ETL: sign-in required");
+            }
         }
         axum::serve(listener, console_router(state).into_make_service())
             .await
@@ -424,6 +440,8 @@ struct WebArgs {
     /// Editor credential. Prefer DUCKLE_CONSOLE_TOKEN over an argument, which
     /// anyone who can list processes on the host can read.
     token: Option<String>,
+    /// Print the startup details; see [`verbose_startup`].
+    verbose: bool,
 }
 
 fn parse_web_args() -> Result<WebArgs, String> {
@@ -433,6 +451,7 @@ fn parse_web_args() -> Result<WebArgs, String> {
     let mut duckdb: Option<PathBuf> = None;
     let mut dist: Option<PathBuf> = None;
     let mut token: Option<String> = None;
+    let mut verbose = false;
     let mut it = std::env::args().skip(2);
     while let Some(arg) = it.next() {
         let mut take = |label: &str| it.next().ok_or_else(|| format!("{} needs a value", label));
@@ -445,10 +464,11 @@ fn parse_web_args() -> Result<WebArgs, String> {
             "--duckdb" => duckdb = Some(PathBuf::from(take("--duckdb")?)),
             "--dist" => dist = Some(PathBuf::from(take("--dist")?)),
             "--token" => token = Some(take("--token")?),
+            "--verbose" => verbose = true,
             "-h" | "--help" => {
                 println!(
                     "duckle-runner web - serve the Otter ETL agent editor as a web app (spike)\n\n\
-                     USAGE:\n    duckle-runner web --dist <dir> [--host <ip>] [--port <n>] [--workspace <dir>] [--token <secret>]\n\n\
+                     USAGE:\n    duckle-runner web --dist <dir> [--host <ip>] [--port <n>] [--workspace <dir>] [--token <secret>] [--verbose]\n\n\
                      Same accounts and roles as `duckle-runner serve`: open on 127.0.0.1\n\
                      with no accounts, and UNCLAIMED on any other --host without a credential,\n\
                      claimable by anyone who reaches it for 15 minutes. Supply --token,\n\
@@ -466,6 +486,7 @@ fn parse_web_args() -> Result<WebArgs, String> {
         duckdb,
         dist: dist.ok_or("web mode needs --dist <frontend dist dir>")?,
         token,
+        verbose: verbose_startup(verbose),
     })
 }
 
@@ -579,23 +600,30 @@ pub fn run_web() -> Result<(), String> {
     });
     let addr = format!("{}:{}", args.host, args.port);
     let listener = TcpListener::bind(&addr).map_err(|e| format!("bind {}: {}", addr, e))?;
-    eprintln!("duckle-runner: web editor on http://{}", addr);
-    eprintln!("duckle-runner: workspace {}", workspace.display());
-    eprintln!("duckle-runner: serving {}", dist.display());
-    if console_open {
-        eprintln!("duckle-runner: no token set; reachable only from this machine");
-    } else {
-        eprintln!("duckle-runner: sign-in required");
+    if args.verbose {
+        eprintln!("Otter ETL: web editor on http://{}", addr);
+        eprintln!("Otter ETL: workspace {}", workspace.display());
+        eprintln!("Otter ETL: serving {}", dist.display());
+        if console_open {
+            eprintln!("Otter ETL: no token set; reachable only from this machine");
+        } else {
+            eprintln!("Otter ETL: sign-in required");
+        }
     }
     // A store that will not open is not a store with nothing in it. Saying nothing here
     // would be the exact failure this notice exists to prevent, so an unreadable one is
     // reported rather than counted as zero.
     match duckle_duckdb_engine::schedules::load(&workspace) {
         Ok(schedules) => {
-            eprintln!("{}", scheduler_notice(schedules.iter().filter(|s| s.enabled).count()))
+            // The plain note is a startup detail; a warning about schedules that will
+            // not run always prints.
+            let enabled = schedules.iter().filter(|s| s.enabled).count();
+            if enabled > 0 || args.verbose {
+                eprintln!("{}", scheduler_notice(enabled))
+            }
         }
         Err(e) => eprintln!(
-            "duckle-runner: WARNING: the schedule store could not be read ({e}). \
+            "Otter ETL: WARNING: the schedule store could not be read ({e}). \
              Whatever is in it will not run here either; the editor does not run schedules."
         ),
     }
@@ -605,11 +633,11 @@ pub fn run_web() -> Result<(), String> {
                 let st = state.clone();
                 std::thread::spawn(move || {
                     if let Err(e) = handle_web(s, &st) {
-                        eprintln!("duckle-runner: request error: {}", e);
+                        eprintln!("Otter ETL: request error: {}", e);
                     }
                 });
             }
-            Err(e) => eprintln!("duckle-runner: accept error: {}", e),
+            Err(e) => eprintln!("Otter ETL: accept error: {}", e),
         }
     }
     Ok(())
@@ -621,7 +649,7 @@ pub fn run_web() -> Result<(), String> {
 /// for a session that was never written fails on the next request with nothing
 /// to explain it, and the audit log would record a sign-in that never took.
 fn session_not_saved(why: &str) -> Reply {
-    eprintln!("duckle-runner: a sign-in was accepted but its session could not be saved: {why}");
+    eprintln!("Otter ETL: a sign-in was accepted but its session could not be saved: {why}");
     respond_err(
         "503 Service Unavailable",
         "the token was accepted, but the session could not be saved, so you are not signed in. Try again.",
@@ -1893,11 +1921,11 @@ fn header_host(s: &str) -> &str {
 /// are about to be silently ignored.
 fn scheduler_notice(enabled_schedules: usize) -> String {
     if enabled_schedules == 0 {
-        "duckle-runner: note: the editor does not run schedules; `duckle-runner serve` does"
+        "Otter ETL: note: the editor does not run schedules; `duckle-runner serve` does"
             .to_string()
     } else {
         format!(
-            "duckle-runner: WARNING: {} enabled schedule(s) in this workspace will NOT run. \
+            "Otter ETL: WARNING: {} enabled schedule(s) in this workspace will NOT run. \
              The editor does not run the scheduler. Restart with `duckle-runner serve` to \
              run them on a cron.",
             enabled_schedules
@@ -2650,7 +2678,7 @@ fn public_route(req: &Request, state: &State) -> Reply {
                 // Worth an audit line of its own: this is the moment the server acquired
                 // an owner, and it is the one event with nobody to attribute it to yet.
                 audit::record(&state.workspace, None, "console.claimed", label, audit::Outcome::Allowed);
-                eprintln!("duckle-runner: claimed by '{label}'; setup is closed");
+                eprintln!("Otter ETL: claimed by '{label}'; setup is closed");
                 respond_json(&json!({ "token": token, "label": label, "role": "admin" }))
             }
             // A refused claim is recorded too. Repeated lines here are someone
@@ -3534,7 +3562,7 @@ fn cancel_elsewhere(state: &State, run_id: &str) -> Option<(String, bool)> {
     let going = r.state == retry::QUEUED || r.state == retry::RUNNING;
     if going {
         if let Err(e) = retry::request_cancel(&state.workspace, run_id) {
-            eprintln!("duckle-runner: {run_id}: could not ask for it to stop: {e}");
+            eprintln!("Otter ETL: {run_id}: could not ask for it to stop: {e}");
         }
     }
     Some((receipt_pipeline(&r), !going))
@@ -3821,7 +3849,7 @@ fn legacy_schedules_path(workspace: &Path) -> PathBuf {
 /// indistinguishable from one that said there was nothing to do.
 fn load_schedules(state: &State) -> Result<Value, String> {
     let list = duckle_duckdb_engine::schedules::load(&state.workspace).inspect_err(|e| {
-        eprintln!("duckle-runner: {e}");
+        eprintln!("Otter ETL: {e}");
     })?;
     let mut out = serde_json::Map::new();
     for s in &list {
@@ -3945,10 +3973,10 @@ fn migrate_legacy_schedules(workspace: &Path) {
     });
     match outcome {
         Ok(_) => eprintln!(
-            "duckle-runner: imported schedules from {} into schedules.json",
+            "Otter ETL: imported schedules from {} into schedules.json",
             legacy.display()
         ),
-        Err(e) => eprintln!("duckle-runner: could not import {}: {e}", legacy.display()),
+        Err(e) => eprintln!("Otter ETL: could not import {}: {e}", legacy.display()),
     }
 }
 
@@ -4220,7 +4248,7 @@ fn run_scheduled(state: &State, id: &str, file: &str, params: &HashMap<String, S
     let _lock = match duckle_duckdb_engine::runlock::try_acquire(&state.workspace, id) {
         Some(l) => l,
         None => {
-            eprintln!("duckle-runner: scheduled {id} already running elsewhere, skipped");
+            eprintln!("Otter ETL: scheduled {id} already running elsewhere, skipped");
             return;
         }
     };
@@ -4229,7 +4257,7 @@ fn run_scheduled(state: &State, id: &str, file: &str, params: &HashMap<String, S
     match execute_one_with(state, file, "scheduled", &sourced(params, "schedule"), None, None) {
         Ok(v) => {
             let status = v.get("status").and_then(|s| s.as_str()).unwrap_or("?");
-            eprintln!("duckle-runner: scheduled {} -> {}", id, status);
+            eprintln!("Otter ETL: scheduled {} -> {}", id, status);
             record_schedule_outcome(
                 state,
                 id,
@@ -4239,7 +4267,7 @@ fn run_scheduled(state: &State, id: &str, file: &str, params: &HashMap<String, S
             );
         }
         Err(e) => {
-            eprintln!("duckle-runner: scheduled {} failed: {}", id, e);
+            eprintln!("Otter ETL: scheduled {} failed: {}", id, e);
             // A run that could not even start is still an outcome, and leaving
             // it out is what makes a schedule look like it never fired.
             record_schedule_outcome(state, id, "error", 0, Some(e.clone()));
@@ -4329,7 +4357,7 @@ fn pump_deliveries(state: &State) {
     let record_or_hold = |delivery: subscribe::Delivery| {
         if let Err(e) = subscribe::record(&state.workspace, delivery.clone()) {
             eprintln!(
-                "duckle-runner: the outcome of {} for {} could not be recorded ({e}); \
+                "Otter ETL: the outcome of {} for {} could not be recorded ({e}); \
                  holding it so the consumer is not run again",
                 delivery.event_id, delivery.pipeline_id
             );
@@ -4445,7 +4473,7 @@ fn pump_deliveries(state: &State) {
                     other => Some(format!("the consumer run finished {other}")),
                 };
                 eprintln!(
-                    "duckle-runner: {} triggered by {} -> {}",
+                    "Otter ETL: {} triggered by {} -> {}",
                     delivery.pipeline_id, delivery.event_id, status
                 );
             }
@@ -4453,7 +4481,7 @@ fn pump_deliveries(state: &State) {
                 delivery.state = DeliveryState::Failed;
                 delivery.last_error = Some(e.clone());
                 eprintln!(
-                    "duckle-runner: {} could not be triggered by {}: {e}",
+                    "Otter ETL: {} could not be triggered by {}: {e}",
                     delivery.pipeline_id, delivery.event_id
                 );
             }
@@ -4485,7 +4513,7 @@ fn record_schedule_outcome(
         }
     });
     if let Err(e) = outcome {
-        eprintln!("duckle-runner: could not record the run against its schedule: {e}");
+        eprintln!("Otter ETL: could not record the run against its schedule: {e}");
     }
 }
 
@@ -4523,7 +4551,7 @@ fn report_missing_pipeline(state: &State, id: &str) {
         "scheduled pipeline '{id}' has no pipeline file in the workspace; \
          it was probably renamed, moved or deleted"
     );
-    eprintln!("duckle-runner: {msg}");
+    eprintln!("Otter ETL: {msg}");
     record_schedule_outcome(state, id, "error", 0, Some(msg.clone()));
     alerts_notify(state, id, "error", 0, Some(msg));
 }
@@ -4784,7 +4812,7 @@ fn take_occurrence(
 ) -> bool {
     let key = cfg.get("id").and_then(Value::as_str).unwrap_or(schedule_id);
     duckle_duckdb_engine::occurrences::claim(&state.workspace, key, due).unwrap_or_else(|e| {
-        eprintln!("duckle-runner: schedule {schedule_id}: occurrence not claimed ({e}); firing anyway");
+        eprintln!("Otter ETL: schedule {schedule_id}: occurrence not claimed ({e}); firing anyway");
         true
     })
 }
@@ -4849,7 +4877,7 @@ fn catch_up_schedule(
         Ok(o) if o.is_empty() => return,
         Ok(o) => o,
         Err(e) => {
-            eprintln!("duckle-runner: schedule {schedule_id}: catch-up: {e}");
+            eprintln!("Otter ETL: schedule {schedule_id}: catch-up: {e}");
             return;
         }
     };
@@ -4871,7 +4899,7 @@ fn catch_up_schedule(
         let entry =
             occurrences::entry(schedule_id, &occ, zone_name, decision, None, &decided_at);
         if let Err(e) = occurrences::record(&state.workspace, &entry) {
-            eprintln!("duckle-runner: schedule {schedule_id}: occurrence not recorded ({e})");
+            eprintln!("Otter ETL: schedule {schedule_id}: occurrence not recorded ({e})");
         }
     }
     if to_run.is_empty() {
@@ -4905,7 +4933,7 @@ fn catch_up_schedule(
             // tick will derive them again once the current run is done. A
             // record here would decide them without running them.
             eprintln!(
-                "duckle-runner: scheduled {schedule_id} is still running; catching up {} occurrence(s) on a later tick",
+                "Otter ETL: scheduled {schedule_id} is still running; catching up {} occurrence(s) on a later tick",
                 to_run.len()
             );
             return;
@@ -4934,9 +4962,9 @@ fn catch_up_schedule(
                 &decided_at,
             );
             if let Err(e) = occurrences::record(&state.workspace, &entry) {
-                eprintln!("duckle-runner: schedule {id}: occurrence not recorded ({e})");
+                eprintln!("Otter ETL: schedule {id}: occurrence not recorded ({e})");
             }
-            eprintln!("duckle-runner: {id}: catching up {}", occ.at.to_rfc3339());
+            eprintln!("Otter ETL: {id}: catching up {}", occ.at.to_rfc3339());
             fire_schedule(&state, &id, &cfg, &pipes);
         }
     });
@@ -4972,7 +5000,7 @@ fn record_occurrence(
         decided_at: now.to_rfc3339(),
     };
     if let Err(e) = occurrences::record(&state.workspace, &entry) {
-        eprintln!("duckle-runner: schedule {schedule_id}: occurrence not recorded ({e})");
+        eprintln!("Otter ETL: schedule {schedule_id}: occurrence not recorded ({e})");
     }
 }
 
@@ -5012,7 +5040,7 @@ fn dispatch(
         if !held.insert(id.to_string()) {
             // Already going. The run lock would refuse the second one anyway,
             // but only after a thread had been spawned to find that out.
-            eprintln!("duckle-runner: scheduled {id} is still running, not started again");
+            eprintln!("Otter ETL: scheduled {id} is still running, not started again");
             return;
         }
     }
@@ -5142,14 +5170,14 @@ fn fire_plan(state: &State, plan_id: &str) {
     let plan = match duckle_duckdb_engine::plans::load(&state.workspace) {
         Ok(list) => list.into_iter().find(|p| p.id == plan_id),
         Err(e) => {
-            eprintln!("duckle-runner: scheduled plan '{plan_id}': {e}");
+            eprintln!("Otter ETL: scheduled plan '{plan_id}': {e}");
             return;
         }
     };
     let Some(plan) = plan else {
         // The same shape of problem as a schedule pointing at a deleted pipeline: said
         // once, on the tick, rather than silently doing nothing forever.
-        eprintln!("duckle-runner: schedule fires plan '{plan_id}', which does not exist");
+        eprintln!("Otter ETL: schedule fires plan '{plan_id}', which does not exist");
         return;
     };
     let outcome = duckle_duckdb_engine::plans::execute(&plan, |pipeline, values| {
@@ -5170,7 +5198,7 @@ fn fire_plan(state: &State, plan_id: &str) {
         .filter(|p| p.status != "skipped")
         .count();
     eprintln!(
-        "duckle-runner: plan '{}' {} ({} of {} pipelines ran)",
+        "Otter ETL: plan '{}' {} ({} of {} pipelines ran)",
         plan.id,
         outcome.status,
         ran,
@@ -5344,7 +5372,7 @@ fn spawn_scheduler(state: Arc<State>) {
                             // `Europe/Brussels` schedule at UTC because the
                             // name was misspelled is the bug this is fixing.
                             Err(e) => {
-                                eprintln!("duckle-runner: schedule {id}: {e}; not firing");
+                                eprintln!("Otter ETL: schedule {id}: {e}; not firing");
                                 cron_next.remove(id);
                             }
                             Ok(zone) => {

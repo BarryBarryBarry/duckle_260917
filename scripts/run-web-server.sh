@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the Duckle web editor natively (no Docker) so a browser on the LAN can
+# Run the Otter ETL web editor natively (no Docker) so a browser on the LAN can
 # open it at http://<ip>:<port>.
 #
 #   scripts/run-web-server.sh                      # 0.0.0.0:8080, ./workspace
@@ -81,6 +81,9 @@ case "$HOST" in
         (umask 077 && openssl rand -hex 16 >"$STATE/token")
       fi
       DUCKLE_CONSOLE_TOKEN="$(cat "$STATE/token")"
+      TOKEN_SOURCE="saved in $STATE/token"
+    else
+      TOKEN_SOURCE="from DUCKLE_CONSOLE_TOKEN"
     fi
     export DUCKLE_CONSOLE_TOKEN
     ;;
@@ -95,13 +98,14 @@ lan_ips() {
 }
 
 echo
-echo "Duckle web editor"
+echo "Otter ETL web editor"
 if [[ "$HOST" == 0.0.0.0 ]]; then
   for ip in $(lan_ips); do echo "  http://$ip:$PORT"; done
 fi
 echo "  http://127.0.0.1:$PORT"
-if [[ -n "${DUCKLE_CONSOLE_TOKEN:-}" ]]; then
-  echo "  sign-in token: $DUCKLE_CONSOLE_TOKEN"
+# The token itself is never echoed: terminals and logs are kept and shared.
+if [[ -n "${TOKEN_SOURCE:-}" ]]; then
+  echo "  sign-in token: $TOKEN_SOURCE"
 fi
 echo
 

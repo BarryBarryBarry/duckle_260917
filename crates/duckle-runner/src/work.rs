@@ -259,7 +259,7 @@ pub fn run() -> Result<i32, String> {
                 ));
             }
             Err(why) => eprintln!(
-                "duckle-runner: could not verify that locks exclude here ({why}). Proceeding, but two workers on this filesystem are unproven."
+                "Otter ETL: could not verify that locks exclude here ({why}). Proceeding, but two workers on this filesystem are unproven."
             ),
         }
         if check_only {
@@ -292,7 +292,7 @@ pub fn run() -> Result<i32, String> {
         let (items, unreadable) = batch::read(&path).map_err(|e| e.to_string())?;
         if unreadable > 0 {
             eprintln!(
-                "duckle-runner: {} line(s) of {} could not be read and were skipped",
+                "Otter ETL: {} line(s) of {} could not be read and were skipped",
                 unreadable,
                 path.display()
             );
@@ -335,7 +335,7 @@ pub fn run() -> Result<i32, String> {
             };
 
             let label = item.item.clone().unwrap_or_else(|| item.index.to_string());
-            eprintln!("duckle-runner: running {} item {}", batch_id, label);
+            eprintln!("Otter ETL: running {} item {}", batch_id, label);
             let started = chrono::Utc::now();
             let outcome = engine.run_batch_item(&item.child, &item.vars, item.item.as_deref());
             let (status, error) = match outcome {
@@ -345,7 +345,7 @@ pub fn run() -> Result<i32, String> {
                 }
                 Err(e) => {
                     failed += 1;
-                    eprintln!("duckle-runner: {} item {} failed: {}", batch_id, label, e);
+                    eprintln!("Otter ETL: {} item {} failed: {}", batch_id, label, e);
                     ("error", Some(e.to_string()))
                 }
             };
@@ -365,7 +365,7 @@ pub fn run() -> Result<i32, String> {
                 // loudly, because the consequence is that another worker will
                 // run this item again.
                 eprintln!(
-                    "duckle-runner: {} item {} ran but could not be recorded ({}); \
+                    "Otter ETL: {} item {} ran but could not be recorded ({}); \
                      it will be run again",
                     batch_id, label, e
                 );

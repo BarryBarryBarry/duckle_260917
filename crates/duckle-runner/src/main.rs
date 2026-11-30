@@ -555,7 +555,7 @@ fn run_with(args: Args) -> Result<bool, String> {
     // same saved state.
     let _run_lock = duckle_duckdb_engine::runlock::claim_for_run(&workspace, &name)?;
 
-    eprintln!("duckle-runner: {} (workspace {})", pipeline.display(), workspace.display());
+    eprintln!("Otter ETL: {} (workspace {})", pipeline.display(), workspace.display());
     // No canvas here, so per-node preview rows have nobody to show them to:
     // a headless run reads them off the wire only to drop them.
     // Run only as far as one node, and SHOW what it produced. Without the rows there is
@@ -899,7 +899,7 @@ pub(crate) fn apply_env_pass(doc: &mut PipelineDoc, workspace: &Path, env_path: 
                 Some(v) => v,
                 None => {
                     if warned.borrow_mut().insert(name.to_string()) {
-                        eprintln!("duckle-runner: ${{ENV:{}}} is unresolved (set it in the environment or secrets.env)", name);
+                        eprintln!("Otter ETL: ${{ENV:{}}} is unresolved (set it in the environment or secrets.env)", name);
                     }
                     caps[0].to_string()
                 }
@@ -925,7 +925,7 @@ fn run_artifact(payload: Vec<u8>) -> ExitCode {
     let root = match selfextract::extract_to_cache(&payload) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("duckle-runner: {e}");
+            eprintln!("Otter ETL: {e}");
             return ExitCode::from(2);
         }
     };
@@ -948,7 +948,7 @@ fn run_artifact(payload: Vec<u8>) -> ExitCode {
     let pipeline = match find_pipeline_json(&root) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("duckle-runner: {e}");
+            eprintln!("Otter ETL: {e}");
             return ExitCode::from(2);
         }
     };
@@ -983,7 +983,7 @@ fn run_artifact(payload: Vec<u8>) -> ExitCode {
     let _run_lock = match duckle_duckdb_engine::runlock::claim_for_run(&ws_root, &name) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("duckle-runner: {e}");
+            eprintln!("Otter ETL: {e}");
             return ExitCode::from(2);
         }
     };
@@ -1016,14 +1016,14 @@ fn run_artifact(payload: Vec<u8>) -> ExitCode {
     let text = match std::fs::read_to_string(&pipeline) {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("duckle-runner: read {}: {}", pipeline.display(), e);
+            eprintln!("Otter ETL: read {}: {}", pipeline.display(), e);
             return ExitCode::from(2);
         }
     };
     let mut doc: PipelineDoc = match serde_json::from_str(&text) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("duckle-runner: parse {}: {}", pipeline.display(), e);
+            eprintln!("Otter ETL: parse {}: {}", pipeline.display(), e);
             return ExitCode::from(2);
         }
     };
@@ -1033,11 +1033,11 @@ fn run_artifact(payload: Vec<u8>) -> ExitCode {
     // workspace works, and an unresolvable ref fails with a clear error here
     // rather than a downstream auth failure.
     if let Err(e) = duckle_secrets::resolve_connection_refs(&ws_root, &mut doc.nodes) {
-        eprintln!("duckle-runner: {e}");
+        eprintln!("Otter ETL: {e}");
         return ExitCode::from(2);
     }
     if let Err(e) = apply_env_pass(&mut doc, &root, &env_file) {
-        eprintln!("duckle-runner: {e}");
+        eprintln!("Otter ETL: {e}");
         return ExitCode::from(2);
     }
     // #145: the build ships ${workspace} / ${projectroot} / ${date} as
@@ -1046,7 +1046,7 @@ fn run_artifact(payload: Vec<u8>) -> ExitCode {
     // cross-OS artifact resolves correct paths instead of the build host's.
     context::apply_workspace_context_then_time(&mut doc, &ws_root);
 
-    eprintln!("duckle-runner: {} (artifact, workspace {})", pipeline.display(), ws_root.display());
+    eprintln!("Otter ETL: {} (artifact, workspace {})", pipeline.display(), ws_root.display());
     // No canvas here, so per-node preview rows have nobody to show them to:
     // a headless run reads them off the wire only to drop them.
     let engine = DuckdbEngine::new(duckdb).without_previews();
@@ -1325,7 +1325,7 @@ fn run_quickstart() -> ExitCode {
     };
     for stream in [&output.stdout, &output.stderr] {
         for line in String::from_utf8_lossy(stream).lines() {
-            if line.starts_with("duckle-runner: ") && line.contains("(workspace") {
+            if line.starts_with("Otter ETL: ") && line.contains("(workspace") {
                 continue;
             }
             println!("{line}");
@@ -2400,7 +2400,7 @@ fn main() -> ExitCode {
             Ok(Some(payload)) => return run_artifact(payload),
             Ok(None) => {}
             Err(e) => {
-                eprintln!("duckle-runner: {e}");
+                eprintln!("Otter ETL: {e}");
                 return ExitCode::from(2);
             }
         }
@@ -2412,7 +2412,7 @@ fn main() -> ExitCode {
         return match build::run() {
             Ok(()) => ExitCode::from(0),
             Err(e) => {
-                eprintln!("duckle-runner: {e}");
+                eprintln!("Otter ETL: {e}");
                 ExitCode::from(2)
             }
         };
@@ -2658,7 +2658,7 @@ fn main() -> ExitCode {
         return match serve::run() {
             Ok(()) => ExitCode::from(0),
             Err(e) => {
-                eprintln!("duckle-runner: {e}");
+                eprintln!("Otter ETL: {e}");
                 ExitCode::from(2)
             }
         };
@@ -2668,7 +2668,7 @@ fn main() -> ExitCode {
         return match serve::run_web() {
             Ok(()) => ExitCode::from(0),
             Err(e) => {
-                eprintln!("duckle-runner: {e}");
+                eprintln!("Otter ETL: {e}");
                 ExitCode::from(2)
             }
         };
@@ -2679,7 +2679,7 @@ fn main() -> ExitCode {
         return match run_review() {
             Ok(code) => ExitCode::from(code as u8),
             Err(e) => {
-                eprintln!("duckle-runner: {e}");
+                eprintln!("Otter ETL: {e}");
                 ExitCode::from(2)
             }
         };
@@ -2689,7 +2689,7 @@ fn main() -> ExitCode {
         return match catalog_cmd::run() {
             Ok(code) => ExitCode::from(code as u8),
             Err(e) => {
-                eprintln!("duckle-runner: {e}");
+                eprintln!("Otter ETL: {e}");
                 ExitCode::from(2)
             }
         };
@@ -2699,7 +2699,7 @@ fn main() -> ExitCode {
         return match audit::run() {
             Ok(code) => ExitCode::from(code as u8),
             Err(e) => {
-                eprintln!("duckle-runner: {e}");
+                eprintln!("Otter ETL: {e}");
                 ExitCode::from(2)
             }
         };
@@ -2709,7 +2709,7 @@ fn main() -> ExitCode {
         return match import::run() {
             Ok(code) => ExitCode::from(code as u8),
             Err(e) => {
-                eprintln!("duckle-runner: {e}");
+                eprintln!("Otter ETL: {e}");
                 ExitCode::from(2)
             }
         };
@@ -2719,7 +2719,7 @@ fn main() -> ExitCode {
         return match work::run() {
             Ok(code) => ExitCode::from(code as u8),
             Err(e) => {
-                eprintln!("duckle-runner: {e}");
+                eprintln!("Otter ETL: {e}");
                 ExitCode::from(2)
             }
         };
@@ -2729,7 +2729,7 @@ fn main() -> ExitCode {
         return match console_auth::run() {
             Ok(code) => ExitCode::from(code as u8),
             Err(e) => {
-                eprintln!("duckle-runner: {e}");
+                eprintln!("Otter ETL: {e}");
                 ExitCode::from(2)
             }
         };
@@ -2739,7 +2739,7 @@ fn main() -> ExitCode {
         return match branch::run() {
             Ok(code) => ExitCode::from(code as u8),
             Err(e) => {
-                eprintln!("duckle-runner: {e}");
+                eprintln!("Otter ETL: {e}");
                 ExitCode::from(2)
             }
         };
@@ -2749,7 +2749,7 @@ fn main() -> ExitCode {
         return match drift::run() {
             Ok(code) => ExitCode::from(code as u8),
             Err(e) => {
-                eprintln!("duckle-runner: {e}");
+                eprintln!("Otter ETL: {e}");
                 ExitCode::from(2)
             }
         };
@@ -2758,7 +2758,7 @@ fn main() -> ExitCode {
         Ok(true) => ExitCode::from(0),
         Ok(false) => ExitCode::from(1),
         Err(e) => {
-            eprintln!("duckle-runner: {e}");
+            eprintln!("Otter ETL: {e}");
             ExitCode::from(2)
         }
     }

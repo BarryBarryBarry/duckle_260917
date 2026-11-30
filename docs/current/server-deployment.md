@@ -78,12 +78,12 @@ cd ~/Library/Application\ Support/io.duckle.app/server
 Wait for this line:
 
 ```text
-duckle-runner: NOT SET UP. This console is reachable on 0.0.0.0 and has no
+Otter ETL: NOT SET UP. This console is reachable on 0.0.0.0 and has no
 accounts, so for the next 15 minutes anyone who can reach it can claim it
 and become its administrator.
 ```
 
-That line is how you know it worked.
+That line is how you know it worked. The routine startup details (address, workspace, engine) are hidden by default; add `--verbose` or set `OTTER_VERBOSE=1` to print them.
 
 > **The one thing that catches people out.** It must be `--host 0.0.0.0`, not `127.0.0.1`. A server that only answers on loopback is treated as already yours, replies `410` to setup, and can never be claimed from the studio. You still *connect* to `127.0.0.1` in the next step; only the bind address matters.
 

@@ -262,7 +262,7 @@ impl Console {
             // see the terminal or `docker logs` is the operator; whoever can only
             // reach the port is not.
             eprintln!(
-                "duckle-runner: NOT SET UP. This console is reachable on {host} and has no \
+                "Otter ETL: NOT SET UP. This console is reachable on {host} and has no \
                  accounts, so for the next {} minutes it can be claimed by someone holding \
                  the setup code below. Open it now and finish setup, or stop it and start \
                  again with DUCKLE_CONSOLE_TOKEN set.\n\

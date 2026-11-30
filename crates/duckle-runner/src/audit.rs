@@ -83,12 +83,12 @@ pub fn record(
     let line = match serde_json::to_string(&entry) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("duckle-runner: could not encode an audit entry: {e}");
+            eprintln!("Otter ETL: could not encode an audit entry: {e}");
             return;
         }
     };
     if let Err(e) = append(workspace, &line) {
-        eprintln!("duckle-runner: could not write the audit log: {e}");
+        eprintln!("Otter ETL: could not write the audit log: {e}");
     }
 }
 
