@@ -1843,6 +1843,9 @@ function AssistantBubble({
 }) {
     const { t } = useTranslation();
     const hasStatus = turn.tools.length > 0 || turn.subagents.length > 0 || turn.skills.length > 0;
+    // The step-by-step log is collapsed until asked for; the header keeps the count.
+    const [showLog, setShowLog] = useState(false);
+    const steps = turn.skills.length + turn.tools.length;
     return (
         <div className="chat-bubble chat-bubble-assistant">
             <div className="chat-bubble-head">
@@ -1871,67 +1874,92 @@ function AssistantBubble({
                 </div>
             ) : null}
             {hasStatus ? (
-                <div className="chat-bubble-status" aria-live="polite">
-                    <div className="chat-status-heading">{live ? t('agent.run.progress') : t('agent.run.log')}</div>
-                    {turn.skills.map(skill => (
-                        <div key={`skill-${skill}`} className="chat-status-card chat-status-info">
-                            <div className="chat-status-main">
-                                <span className="chat-status-icon">
-                                    <Sparkles size={12} />
-                                </span>
-                                <div className="chat-status-copy">
-                                    <div className="chat-status-label">{t('agent.run.skill', { name: skill })}</div>
-                                </div>
-                            </div>
-                        </div>
-                    ))}
-                    {turn.tools.map(tool => {
-                        const tone = tool.isError ? 'error' : tool.result !== undefined ? 'done' : 'running';
-                        const subagent = turn.subagents.find(item => item.id === tool.id);
-                        return (
-                            <div
-                                key={tool.id}
-                                className={`chat-status-card chat-status-${tone} ${
-                                    tool.pipelineId ? 'chat-status-card-result' : ''
-                                }`}
-                            >
-                                <div className="chat-status-main">
-                                    <span className="chat-status-icon">
-                                        {tone === 'running' ? (
-                                            <Loader2 size={12} className="spin" />
-                                        ) : tone === 'error' ? (
-                                            <AlertCircle size={12} />
-                                        ) : subagent ? (
-                                            <Bot size={12} />
-                                        ) : tool.pipelineId ? (
-                                            <Workflow size={12} />
-                                        ) : (
-                                            <Wrench size={12} />
-                                        )}
-                                    </span>
-                                    <div className="chat-status-copy">
-                                        {tool.pipelineId ? <div className="chat-status-result-badge">{t('agent.run.result')}</div> : null}
-                                        <div className="chat-status-label">
-                                            {subagent ? t('agent.run.subagent', { task: subagent.task }) : humanizeTool(tool.name)}
+                <div
+                    className={`chat-bubble-status${showLog ? '' : ' chat-bubble-status-collapsed'}`}
+                    aria-live="polite"
+                >
+                    <div className="chat-status-heading chat-status-heading-row">
+                        <span>
+                            {live ? t('agent.run.progress') : t('agent.run.log')}
+                            <span className="chat-status-count">
+                                {' · '}
+                                {t('agent.run.steps', { count: steps })}
+                            </span>
+                            {live && !showLog ? <Loader2 size={11} className="spin chat-status-heading-spin" /> : null}
+                        </span>
+                        <button
+                            type="button"
+                            className="chat-status-toggle"
+                            onClick={() => setShowLog(v => !v)}
+                            aria-expanded={showLog}
+                        >
+                            {showLog ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                            {showLog ? t('agent.run.hideLog') : t('agent.run.showLog')}
+                        </button>
+                    </div>
+                    {showLog ? (
+                        <>
+                            {turn.skills.map(skill => (
+                                <div key={`skill-${skill}`} className="chat-status-card chat-status-info">
+                                    <div className="chat-status-main">
+                                        <span className="chat-status-icon">
+                                            <Sparkles size={12} />
+                                        </span>
+                                        <div className="chat-status-copy">
+                                            <div className="chat-status-label">{t('agent.run.skill', { name: skill })}</div>
                                         </div>
-                                        <ToolDetail
-                                            summary={tone === 'running' ? t('agent.run.params') : t('agent.run.details')}
-                                            value={tool.result ?? tool.partial ?? tool.args}
-                                        />
                                     </div>
                                 </div>
-                                {tool.pipelineId && onOpenPipeline ? (
-                                    <button
-                                        type="button"
-                                        className="chat-status-action"
-                                        onClick={() => onOpenPipeline(tool.pipelineId!)}
+                            ))}
+                            {turn.tools.map(tool => {
+                                const tone = tool.isError ? 'error' : tool.result !== undefined ? 'done' : 'running';
+                                const subagent = turn.subagents.find(item => item.id === tool.id);
+                                return (
+                                    <div
+                                        key={tool.id}
+                                        className={`chat-status-card chat-status-${tone} ${
+                                            tool.pipelineId ? 'chat-status-card-result' : ''
+                                        }`}
                                     >
-                                        {t('agent.run.open')}
-                                    </button>
-                                ) : null}
-                            </div>
-                        );
-                    })}
+                                        <div className="chat-status-main">
+                                            <span className="chat-status-icon">
+                                                {tone === 'running' ? (
+                                                    <Loader2 size={12} className="spin" />
+                                                ) : tone === 'error' ? (
+                                                    <AlertCircle size={12} />
+                                                ) : subagent ? (
+                                                    <Bot size={12} />
+                                                ) : tool.pipelineId ? (
+                                                    <Workflow size={12} />
+                                                ) : (
+                                                    <Wrench size={12} />
+                                                )}
+                                            </span>
+                                            <div className="chat-status-copy">
+                                                {tool.pipelineId ? <div className="chat-status-result-badge">{t('agent.run.result')}</div> : null}
+                                                <div className="chat-status-label">
+                                                    {subagent ? t('agent.run.subagent', { task: subagent.task }) : humanizeTool(tool.name)}
+                                                </div>
+                                                <ToolDetail
+                                                    summary={tone === 'running' ? t('agent.run.params') : t('agent.run.details')}
+                                                    value={tool.result ?? tool.partial ?? tool.args}
+                                                />
+                                            </div>
+                                        </div>
+                                        {tool.pipelineId && onOpenPipeline ? (
+                                            <button
+                                                type="button"
+                                                className="chat-status-action"
+                                                onClick={() => onOpenPipeline(tool.pipelineId!)}
+                                            >
+                                                {t('agent.run.open')}
+                                            </button>
+                                        ) : null}
+                                    </div>
+                                );
+                            })}
+                        </>
+                    ) : null}
                 </div>
             ) : null}
             {!live && turn.finishedAt && (turn.text || turn.usage) ? (

@@ -8765,6 +8765,43 @@ select.modal-select:focus {
     text-transform: uppercase;
     margin-bottom: 2px;
 }
+.chat-status-heading-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+.chat-status-count {
+    font-weight: 500;
+    letter-spacing: normal;
+    text-transform: none;
+}
+.chat-status-heading-spin {
+    margin-left: 6px;
+    vertical-align: -1px;
+}
+.chat-status-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 1px 6px;
+    border: 1px solid var(--border, rgba(0, 0, 0, 0.12));
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-2, inherit);
+    font-size: 0.73rem;
+    font-weight: 500;
+    letter-spacing: normal;
+    text-transform: none;
+    cursor: pointer;
+}
+.chat-status-toggle:hover {
+    background: var(--hover, rgba(0, 0, 0, 0.05));
+}
+/* Collapsed: only the heading row, so no timeline rail beside it. */
+.chat-bubble-status-collapsed::before {
+    display: none;
+}
 .chat-status-card {
     position: relative;
     display: flex;
