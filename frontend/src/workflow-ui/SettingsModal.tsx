@@ -21,7 +21,6 @@ import {
     DEFAULT_AGENT_ATTACHMENT_MAX_MB,
 } from '../tauri-bridge';
 import { loadPersisted, savePersisted } from '../persistence';
-import { openExternal } from '../tauri-io';
 import {
     DEFAULT_FONT_SIZE,
     MAX_FONT_SIZE,
@@ -696,11 +695,12 @@ export function SettingsModal({
                         <button
                             type="button"
                             style={btn}
-                            onClick={() =>
-                                void openExternal(
-                                    'https://github.com/slothflowlabs/duckle/blob/main/docs/current/client-server-architecture.md',
-                                )
-                            }
+                            onClick={() => {
+                                // Shown in the Guide tool window, read the same way as the manual:
+                                // the workspace's guide/architecture.<lang>.md first, else the bundled one.
+                                onClose();
+                                window.dispatchEvent(new CustomEvent('duckle:open-guide', { detail: 'architecture' }));
+                            }}
                         >
                             {t('settings.security.readGuide')}
                         </button>

@@ -1,37 +1,40 @@
-// The user guide shipped inside the app. Markdown and images under this folder
-// are bundled at build time, so updating the guide means rebuilding the app.
-// A workspace may carry its own guide in `<workspace>/guide/`, which is read
-// first and needs no rebuild.
-// A UI language with its own `manual.<lang>.md` gets that manual; any other
+// The guide documents shipped inside the app: the user guide (`manual.<lang>.md`)
+// and the architecture guide (`architecture.<lang>.md`). Markdown and images
+// under this folder are bundled at build time, so updating them means
+// rebuilding the app. A workspace may carry its own copies in
+// `<workspace>/guide/`, which are read first and need no rebuild.
+// A UI language with its own `<doc>.<lang>.md` gets that document; any other
 // Chinese variant gets Simplified Chinese, and everything else gets English.
 
-import { guideLoad } from '../tauri-bridge';
+import { guideLoad, type GuideDoc } from '../tauri-bridge';
+
+export type { GuideDoc };
 
 const CHINESE_LANG = 'zh-CN';
 const DEFAULT_LANG = 'en';
 
-const MANUALS = import.meta.glob<string>('./manual.*.md', { query: '?raw', import: 'default' });
+const DOCS = import.meta.glob<string>('./{manual,architecture}.*.md', { query: '?raw', import: 'default' });
 const IMAGES = import.meta.glob<string>('./images/**/*.{png,jpg,jpeg,gif,webp,svg}', {
     query: '?url',
     import: 'default',
     eager: true,
 });
 
-function manualKey(lang: string): string {
-    return `./manual.${lang}.md`;
+function docKey(doc: GuideDoc, lang: string): string {
+    return `./${doc}.${lang}.md`;
 }
 
-export function resolveManualLang(lang: string | undefined): string {
+export function resolveDocLang(doc: GuideDoc, lang: string | undefined): string {
     const isChinese = lang?.toLowerCase().startsWith('zh') ?? false;
     const candidates = [lang, isChinese ? CHINESE_LANG : undefined, DEFAULT_LANG, CHINESE_LANG].filter(
         (l): l is string => !!l,
     );
-    return candidates.find(l => manualKey(l) in MANUALS) ?? DEFAULT_LANG;
+    return candidates.find(l => docKey(doc, l) in DOCS) ?? DEFAULT_LANG;
 }
 
-export async function loadManual(lang: string | undefined): Promise<string> {
-    const load = MANUALS[manualKey(resolveManualLang(lang))];
-    if (!load) throw new Error(`No user guide for ${lang ?? DEFAULT_LANG}`);
+export async function loadBundledDoc(doc: GuideDoc, lang: string | undefined): Promise<string> {
+    const load = DOCS[docKey(doc, resolveDocLang(doc, lang))];
+    if (!load) throw new Error(`No ${doc} guide for ${lang ?? DEFAULT_LANG}`);
     return load();
 }
 
@@ -42,21 +45,25 @@ export type LoadedGuide = {
     source: 'workspace' | 'bundled';
 };
 
-/** The workspace's own guide (`<workspace>/guide/manual.<lang>.md`) when it has
- *  one, otherwise the manual bundled with the app. */
-export async function loadGuide(workspacePath: string | null, lang: string | undefined): Promise<LoadedGuide> {
+/** The workspace's own copy of `doc` (`<workspace>/guide/<doc>.<lang>.md`) when
+ *  it has one, otherwise the one bundled with the app. */
+export async function loadGuide(
+    workspacePath: string | null,
+    doc: GuideDoc,
+    lang: string | undefined,
+): Promise<LoadedGuide> {
     if (workspacePath) {
         try {
-            const own = await guideLoad(workspacePath, lang);
+            const own = await guideLoad(workspacePath, doc, lang);
             if (own) return { markdown: own.markdown, images: own.images ?? {}, source: 'workspace' };
         } catch (e) {
             console.warn('workspace guide unavailable, using the bundled one', e);
         }
     }
-    return { markdown: await loadManual(lang), images: {}, source: 'bundled' };
+    return { markdown: await loadBundledDoc(doc, lang), images: {}, source: 'bundled' };
 }
 
-/** Maps a manual's `./images/x.png` (or `images/x.png`) to its URL: a picture
+/** Maps a guide's `./images/x.png` (or `images/x.png`) to its URL: a picture
  *  shipped with the workspace guide first, then the bundled one; anything else
  *  (http links, data URLs) passes through unchanged. */
 export function resolveGuideImage(src: string | undefined, workspaceImages: Record<string, string> = {}): string | undefined {

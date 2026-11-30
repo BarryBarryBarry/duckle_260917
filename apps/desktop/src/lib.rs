@@ -853,8 +853,16 @@ fn run_history(workspace_path: String, pipeline_id: String) -> Result<Vec<RunRec
 // ---- The workspace's own user guide (guide/manual.<lang>.md) ------------
 
 #[tauri::command]
-fn guide_load(workspace_path: String, lang: Option<String>) -> Result<Option<serde_json::Value>, String> {
-    duckle_duckdb_engine::workspace_guide::load(std::path::Path::new(&workspace_path), lang.as_deref())
+fn guide_load(
+    workspace_path: String,
+    doc: Option<String>,
+    lang: Option<String>,
+) -> Result<Option<serde_json::Value>, String> {
+    duckle_duckdb_engine::workspace_guide::load(
+        std::path::Path::new(&workspace_path),
+        doc.as_deref(),
+        lang.as_deref(),
+    )
 }
 
 // ---- The Tests tab, on the file `duckle test` runs ----------------------

@@ -824,7 +824,9 @@
     "toc": "Contents",
     "backToTop": "Back to top",
     "zoomImage": "Click to enlarge",
-    "loadFailed": "Could not load the user guide: {{error}}"
+    "loadFailed": "Could not load the user guide: {{error}}",
+    "architectureTitle": "Architecture guide",
+    "loadFailedDoc": "Could not load {{name}}: {{error}}"
   },
   "settings": {
     "title": "Settings",

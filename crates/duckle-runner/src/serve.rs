@@ -1136,8 +1136,9 @@ fn dispatch_cmd(state: &WebState, who: &console_auth::Identity, cmd: &str, body:
         // its bundled manual otherwise.
         "guide_load" => {
             let args: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let doc = args.get("doc").and_then(Value::as_str);
             let lang = args.get("lang").and_then(Value::as_str);
-            match duckle_duckdb_engine::workspace_guide::load(&state.workspace, lang) {
+            match duckle_duckdb_engine::workspace_guide::load(&state.workspace, doc, lang) {
                 Ok(v) => respond_json(&v.unwrap_or(Value::Null)),
                 Err(e) => respond_err("400 Bad Request", &e),
             }

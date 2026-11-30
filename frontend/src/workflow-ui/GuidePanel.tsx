@@ -7,7 +7,7 @@ import { useTranslation } from 'react-i18next';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { ArrowUp, BookOpen, Loader2, Maximize2, Minimize2, X } from 'lucide-react';
-import { loadGuide, resolveGuideImage, slugifyHeading } from '../guide';
+import { loadGuide, resolveGuideImage, slugifyHeading, type GuideDoc } from '../guide';
 import { openExternal } from '../tauri-io';
 import { useMaximized } from './maximize';
 
@@ -27,12 +27,19 @@ export default function GuidePanel({
     open,
     onClose,
     workspacePath,
+    doc = 'manual',
+    reloadKey = 0,
 }: {
     open: boolean;
     onClose: () => void;
     workspacePath: string | null;
+    /** Which document to show: the user guide or the architecture guide. */
+    doc?: GuideDoc;
+    /** Changes whenever the document is asked for again, to re-read it. */
+    reloadKey?: number;
 }) {
     const { t, i18n } = useTranslation();
+    const title = doc === 'architecture' ? t('guide.architectureTitle') : t('guide.title');
     const [content, setContent] = useState<string | null>(null);
     const [images, setImages] = useState<Record<string, string>>({});
     const [error, setError] = useState<string | null>(null);
@@ -48,7 +55,7 @@ export default function GuidePanel({
         if (!open) return;
         let cancelled = false;
         setError(null);
-        loadGuide(workspacePath, i18n.language)
+        loadGuide(workspacePath, doc, i18n.language)
             .then(guide => {
                 if (cancelled) return;
                 setImages(guide.images);
@@ -60,7 +67,7 @@ export default function GuidePanel({
         return () => {
             cancelled = true;
         };
-    }, [open, workspacePath, i18n.language]);
+    }, [open, workspacePath, doc, reloadKey, i18n.language]);
 
     // Heading ids are assigned from the rendered DOM, so the table of contents
     // and in-guide `#anchor` links agree on one slug per heading.
@@ -139,15 +146,15 @@ export default function GuidePanel({
     );
 
     const maximizeLabel = maximized
-        ? t('panel.restoreSize', { name: t('guide.title') })
-        : t('panel.maximize', { name: t('guide.title') });
+        ? t('panel.restoreSize', { name: title })
+        : t('panel.maximize', { name: title });
 
     return (
-        <aside className={`guide-panel${maximized ? ' tool-maximized' : ''}`} aria-label={t('guide.title')}>
+        <aside className={`guide-panel${maximized ? ' tool-maximized' : ''}`} aria-label={title}>
             <header className="guide-panel-head">
                 <div className="guide-panel-title">
                     <BookOpen size={14} aria-hidden="true" />
-                    <span>{t('guide.title')}</span>
+                    <span>{title}</span>
                 </div>
                 <div className="guide-panel-actions">
                     <button
@@ -183,7 +190,7 @@ export default function GuidePanel({
 
             <div className="guide-panel-scroll" ref={scrollRef}>
                 {error ? (
-                    <div className="guide-panel-state">{t('guide.loadFailed', { error })}</div>
+                    <div className="guide-panel-state">{t('guide.loadFailedDoc', { name: title, error })}</div>
                 ) : content === null ? (
                     <div className="guide-panel-state">
                         <Loader2 size={16} className="spin" />

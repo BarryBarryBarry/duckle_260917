@@ -1,0 +1,124 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="1010" viewBox="0 0 1240 1010" font-family="-apple-system, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Segoe UI', sans-serif">
+<defs><marker id="ag" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#9a9aac"/></marker><marker id="ap" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#7a2ee0"/></marker></defs>
+<rect width="1240" height="1010" fill="#ffffff"/>
+<text x="620.0" y="38" text-anchor="middle" font-size="22" font-weight="700" fill="#1f1f2b">Otter ETL 整体架构（突出 Agent 能力）</text>
+<text x="620.0" y="60" text-anchor="middle" font-size="12" fill="#7a2ee0">紫色 = Agent 能力   虚线 = Agent 调用路径</text>
+<rect x="20" y="76" width="1200" height="92" rx="14" fill="#f4f4f8"/>
+<text x="36" y="98" font-size="13" font-weight="700" fill="#4a4a5a">① 入口</text>
+<rect x="40" y="104" width="270" height="52" rx="10" fill="#fff" stroke="#d4d4dc" stroke-width="1.2"/>
+<text x="175.0" y="128.0" text-anchor="middle" font-size="14" font-weight="700" fill="#1f1f2b">桌面版</text>
+<text x="175.0" y="147.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">Tauri · apps/desktop</text>
+<rect x="330" y="104" width="270" height="52" rx="10" fill="#fff" stroke="#d4d4dc" stroke-width="1.2"/>
+<text x="465.0" y="128.0" text-anchor="middle" font-size="14" font-weight="700" fill="#1f1f2b">Web 版</text>
+<text x="465.0" y="147.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">duckle-runner web</text>
+<rect x="620" y="104" width="270" height="52" rx="10" fill="#fff" stroke="#d4d4dc" stroke-width="1.2"/>
+<text x="755.0" y="128.0" text-anchor="middle" font-size="14" font-weight="700" fill="#1f1f2b">命令行</text>
+<text x="755.0" y="147.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">duckle-runner run / sql / build</text>
+<rect x="910" y="104" width="270" height="52" rx="10" fill="#f3ebff" stroke="#a46bf0" stroke-width="1.2"/>
+<text x="1045.0" y="128.0" text-anchor="middle" font-size="14" font-weight="700" fill="#1f1f2b">外部 MCP 客户端</text>
+<text x="1045.0" y="147.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">Claude Desktop / Code 等</text>
+<rect x="20" y="180" width="1200" height="104" rx="14" fill="#f4f4f8"/>
+<text x="36" y="202" font-size="13" font-weight="700" fill="#4a4a5a">② 前端（React + @xyflow）</text>
+<rect x="40" y="210" width="215" height="56" rx="10" fill="#fff" stroke="#d4d4dc" stroke-width="1.2"/>
+<text x="147.5" y="236.0" text-anchor="middle" font-size="14" font-weight="700" fill="#1f1f2b">画布编辑器</text>
+<text x="147.5" y="255.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">画布 · 计划 · 运行 · 历史</text>
+<rect x="270" y="210" width="215" height="56" rx="10" fill="#f3ebff" stroke="#a46bf0" stroke-width="1.2"/>
+<text x="377.5" y="236.0" text-anchor="middle" font-size="14" font-weight="700" fill="#1f1f2b">右侧工具栏</text>
+<text x="377.5" y="255.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">属性 · Agent · 手册</text>
+<rect x="500" y="210" width="215" height="56" rx="10" fill="#f3ebff" stroke="#a46bf0" stroke-width="1.2"/>
+<text x="607.5" y="236.0" text-anchor="middle" font-size="14" font-weight="700" fill="#1f1f2b">底部面板</text>
+<text x="607.5" y="255.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">问题 · 输出 · 让 Agent 诊断</text>
+<rect x="735" y="210" width="220" height="56" rx="10" fill="#eef4ff" stroke="#8fb0ea" stroke-width="1.2"/>
+<text x="845.0" y="236.0" text-anchor="middle" font-size="14" font-weight="700" fill="#1f1f2b">tauri-bridge.ts</text>
+<text x="845.0" y="255.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">唯一的 IPC 层</text>
+<rect x="970" y="210" width="210" height="56" rx="10" fill="#eef4ff" stroke="#8fb0ea" stroke-width="1.2"/>
+<text x="1075.0" y="236.0" text-anchor="middle" font-size="14" font-weight="700" fill="#1f1f2b">web-shim</text>
+<text x="1075.0" y="255.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">/api/cmd/* over HTTP</text>
+<rect x="20" y="298" width="760" height="430" rx="14" fill="#f7f1ff" stroke="#a46bf0" stroke-width="2"/>
+<text x="36" y="320" font-size="13" font-weight="700" fill="#6a1fd0">③ Agent 能力层（仅桌面版）</text>
+<rect x="40" y="334" width="350" height="58" rx="10" fill="#7a2ee0" stroke="#7a2ee0" stroke-width="1.2"/>
+<text x="215.0" y="361.0" text-anchor="middle" font-size="14" font-weight="700" fill="#fff">Otter ETL agent</text>
+<text x="215.0" y="380.0" text-anchor="middle" font-size="11.5" fill="#efe3ff">Pi 内核 · Node 内嵌 · 流式事件</text>
+<rect x="410" y="334" width="350" height="58" rx="10" fill="#fff" stroke="#a46bf0" stroke-width="1.2"/>
+<text x="585.0" y="361.0" text-anchor="middle" font-size="13" font-weight="700" fill="#1f1f2b">duckle-bridge.ts 安全策略</text>
+<text x="585.0" y="380.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">工具白名单 · 写操作需确认 · 路径限制在工作区</text>
+<rect x="40" y="406" width="230" height="54" rx="10" fill="#fff" stroke="#a46bf0" stroke-width="1.2"/>
+<text x="155.0" y="431.0" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1f1f2b">LLM</text>
+<text x="155.0" y="450.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">OpenAI 兼容端点（.duckle/settings.json）</text>
+<rect x="285" y="406" width="230" height="54" rx="10" fill="#fff" stroke="#a46bf0" stroke-width="1.2"/>
+<text x="400.0" y="431.0" text-anchor="middle" font-size="14" font-weight="700" fill="#1f1f2b">Skills</text>
+<text x="400.0" y="450.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">内置 duckle-etl + .duckle/skills</text>
+<rect x="530" y="406" width="230" height="54" rx="10" fill="#fff" stroke="#a46bf0" stroke-width="1.2"/>
+<text x="645.0" y="431.0" text-anchor="middle" font-size="13" font-weight="700" fill="#1f1f2b">子 Agent</text>
+<text x="645.0" y="450.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">pipeline-checker · run-debugger（只读）</text>
+<rect x="40" y="476" width="720" height="160" rx="10" fill="#ffffff" stroke="#7a2ee0" stroke-width="1.6"/>
+<text x="400" y="500" text-anchor="middle" font-size="14" font-weight="700" fill="#6a1fd0">duckle-mcp（MCP Server，stdio JSON-RPC）</text>
+<rect x="60" y="512" width="340" height="32" rx="7" fill="#f3ebff"/>
+<text x="72" y="533" font-size="11.5" fill="#3b2a5a">目录：list_components / get_component_schema</text>
+<rect x="415" y="512" width="340" height="32" rx="7" fill="#f3ebff"/>
+<text x="427" y="533" font-size="11.5" fill="#3b2a5a">编写：create / update / read / diff_pipeline</text>
+<rect x="60" y="556" width="340" height="32" rx="7" fill="#f3ebff"/>
+<text x="72" y="577" font-size="11.5" fill="#3b2a5a">检查：validate / verify / check_node_sql / trust_report</text>
+<rect x="415" y="556" width="340" height="32" rx="7" fill="#f3ebff"/>
+<text x="427" y="577" font-size="11.5" fill="#3b2a5a">血缘：pipeline_lineage / impact</text>
+<rect x="60" y="600" width="340" height="32" rx="7" fill="#f3ebff"/>
+<text x="72" y="621" font-size="11.5" fill="#3b2a5a">执行：run_pipeline / run_tests / backfill / read_run_logs</text>
+<rect x="415" y="600" width="340" height="32" rx="7" fill="#f3ebff"/>
+<text x="427" y="621" font-size="11.5" fill="#3b2a5a">连接：list_connections / create_connection</text>
+<text x="44" y="714" font-size="12" fill="#6a1fd0">上下文：工作区 · 选中连接(角色) · 附件 · 运行失败信息（不含密钥）</text>
+<rect x="800" y="298" width="420" height="430" rx="14" fill="#f4f4f8"/>
+<text x="816" y="320" font-size="13" font-weight="700" fill="#4a4a5a">③ 后端服务</text>
+<rect x="820" y="338" width="380" height="74" rx="10" fill="#ffffff" stroke="#d4d4dc" stroke-width="1.2"/>
+<text x="1010.0" y="373.0" text-anchor="middle" font-size="14" font-weight="700" fill="#1f1f2b">Tauri 命令</text>
+<text x="1010.0" y="392.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">apps/desktop/src/lib.rs</text>
+<rect x="820" y="434" width="380" height="74" rx="10" fill="#ffffff" stroke="#d4d4dc" stroke-width="1.2"/>
+<text x="1010.0" y="469.0" text-anchor="middle" font-size="14" font-weight="700" fill="#1f1f2b">duckle-runner serve / web</text>
+<text x="1010.0" y="488.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">登录 · RBAC · 审计 · 指标 · OIDC</text>
+<rect x="820" y="530" width="380" height="74" rx="10" fill="#ffffff" stroke="#d4d4dc" stroke-width="1.2"/>
+<text x="1010.0" y="565.0" text-anchor="middle" font-size="14" font-weight="700" fill="#1f1f2b">scheduler</text>
+<text x="1010.0" y="584.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">cron · 间隔 · 事件触发</text>
+<rect x="820" y="626" width="380" height="74" rx="10" fill="#ffffff" stroke="#d4d4dc" stroke-width="1.2"/>
+<text x="1010.0" y="661.0" text-anchor="middle" font-size="14" font-weight="700" fill="#1f1f2b">duckle-secrets</text>
+<text x="1010.0" y="680.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">AES-256-GCM 加密凭据</text>
+<rect x="20" y="742" width="1200" height="132" rx="14" fill="#f4f4f8"/>
+<text x="36" y="764" font-size="13" font-weight="700" fill="#4a4a5a">④ 执行层</text>
+<rect x="40" y="772" width="275" height="50" rx="10" fill="#ffffff" stroke="#d4d4dc" stroke-width="1.2"/>
+<text x="177.5" y="795.0" text-anchor="middle" font-size="13" font-weight="700" fill="#1f1f2b">workflow-engine</text>
+<text x="177.5" y="814.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">DAG 校验 · schema 传播 · 拓扑调度</text>
+<rect x="330" y="772" width="275" height="50" rx="10" fill="#ffffff" stroke="#d4d4dc" stroke-width="1.2"/>
+<text x="467.5" y="795.0" text-anchor="middle" font-size="13" font-weight="700" fill="#1f1f2b">execution-core</text>
+<text x="467.5" y="814.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">逻辑计划 · 引擎接口</text>
+<rect x="620" y="772" width="275" height="50" rx="10" fill="#ffffff" stroke="#d4d4dc" stroke-width="1.2"/>
+<text x="757.5" y="795.0" text-anchor="middle" font-size="13" font-weight="700" fill="#1f1f2b">transform / stream-engine</text>
+<text x="757.5" y="814.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">向量化算子 · 增量流</text>
+<rect x="910" y="772" width="275" height="50" rx="10" fill="#ffffff" stroke="#d4d4dc" stroke-width="1.2"/>
+<text x="1047.5" y="795.0" text-anchor="middle" font-size="13" font-weight="700" fill="#1f1f2b">connectors</text>
+<text x="1047.5" y="814.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">文件 · 数据库 · 流 · 对象存储</text>
+<rect x="40" y="830" width="1160" height="34" rx="10" fill="#eef9f1" stroke="#8cc9a0" stroke-width="1.2"/>
+<text x="620.0" y="852.0" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1f1f2b">引擎：DuckDB CLI（默认） · SlothDB · GPU(wgpu) · Lance sidecar</text>
+<rect x="20" y="888" width="1200" height="104" rx="14" fill="#f4f4f8"/>
+<text x="36" y="910" font-size="13" font-weight="700" fill="#4a4a5a">⑤ 工作区与存储</text>
+<rect x="40" y="920" width="220" height="50" rx="10" fill="#fffaf0" stroke="#e0c48a" stroke-width="1.2"/>
+<text x="150.0" y="950.0" text-anchor="middle" font-size="12.5" font-weight="400" fill="#1f1f2b">pipelines/*.json</text>
+<rect x="273" y="920" width="220" height="50" rx="10" fill="#fffaf0" stroke="#e0c48a" stroke-width="1.2"/>
+<text x="383.0" y="950.0" text-anchor="middle" font-size="12.5" font-weight="400" fill="#1f1f2b">runs/ · logs/ · output/</text>
+<rect x="506" y="920" width="220" height="50" rx="10" fill="#fffaf0" stroke="#e0c48a" stroke-width="1.2"/>
+<text x="616.0" y="950.0" text-anchor="middle" font-size="12.5" font-weight="400" fill="#1f1f2b">guide/ 手册与架构指南</text>
+<rect x="739" y="920" width="220" height="50" rx="10" fill="#fffaf0" stroke="#e0c48a" stroke-width="1.2"/>
+<text x="849.0" y="950.0" text-anchor="middle" font-size="12.5" font-weight="400" fill="#1f1f2b">.duckle/ 密钥 · 设置 · skills · 会话</text>
+<rect x="972" y="920" width="220" height="50" rx="10" fill="#fffaf0" stroke="#e0c48a" stroke-width="1.2"/>
+<text x="1082.0" y="950.0" text-anchor="middle" font-size="12.5" font-weight="400" fill="#1f1f2b">metadata：管道 · schema · 血缘</text>
+<line x1="295" y1="156" x2="295" y2="208" stroke="#9a9aac" stroke-width="1.8" marker-end="url(#ag)"/>
+<line x1="465" y1="156" x2="1070" y2="208" stroke="#9a9aac" stroke-width="1.8" marker-end="url(#ag)"/>
+<line x1="715" y1="238" x2="733" y2="238" stroke="#9a9aac" stroke-width="1.8" marker-end="url(#ag)"/>
+<line x1="948" y1="266" x2="948" y2="336" stroke="#9a9aac" stroke-width="1.8" marker-end="url(#ag)"/>
+<path d="M 1120 266 L 1120 308 L 1210 308 L 1210 471 L 1203 471" fill="none" stroke="#9a9aac" stroke-width="1.8" marker-end="url(#ag)"/>
+<line x1="377" y1="266" x2="215" y2="332" stroke="#7a2ee0" stroke-width="1.8" stroke-dasharray="6 5" marker-end="url(#ap)"/>
+<line x1="390" y1="363" x2="408" y2="363" stroke="#7a2ee0" stroke-width="1.8" stroke-dasharray="6 5" marker-end="url(#ap)"/>
+<line x1="155" y1="392" x2="155" y2="404" stroke="#7a2ee0" stroke-width="1.8" stroke-dasharray="6 5" marker-end="url(#ap)"/>
+<path d="M 760 363 L 772 363 L 772 506 L 764 506" fill="none" stroke="#7a2ee0" stroke-width="1.6" stroke-dasharray="6 5" marker-end="url(#ap)"/>
+<path d="M 1188 130 L 1225 130 L 1225 288 L 790 288 L 790 566 L 762 566" fill="none" stroke="#7a2ee0" stroke-width="1.6" stroke-dasharray="6 5" marker-end="url(#ap)"/>
+<line x1="590" y1="636" x2="590" y2="770" stroke="#7a2ee0" stroke-width="1.8" stroke-dasharray="6 5" marker-end="url(#ap)"/>
+<line x1="1010" y1="728" x2="1010" y2="770" stroke="#9a9aac" stroke-width="1.8" marker-end="url(#ag)"/>
+<line x1="620" y1="864" x2="620" y2="918" stroke="#9a9aac" stroke-width="1.8" marker-end="url(#ag)"/>
+</svg>

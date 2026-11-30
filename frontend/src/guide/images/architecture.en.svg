@@ -1,0 +1,124 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="1010" viewBox="0 0 1240 1010" font-family="-apple-system, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Segoe UI', sans-serif">
+<defs><marker id="ag" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#9a9aac"/></marker><marker id="ap" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#7a2ee0"/></marker></defs>
+<rect width="1240" height="1010" fill="#ffffff"/>
+<text x="620.0" y="38" text-anchor="middle" font-size="22" font-weight="700" fill="#1f1f2b">Otter ETL architecture (Agent capabilities highlighted)</text>
+<text x="620.0" y="60" text-anchor="middle" font-size="12" fill="#7a2ee0">Purple = Agent capabilities   Dashed = Agent call path</text>
+<rect x="20" y="76" width="1200" height="92" rx="14" fill="#f4f4f8"/>
+<text x="36" y="98" font-size="13" font-weight="700" fill="#4a4a5a">① Entry points</text>
+<rect x="40" y="104" width="270" height="52" rx="10" fill="#fff" stroke="#d4d4dc" stroke-width="1.2"/>
+<text x="175.0" y="128.0" text-anchor="middle" font-size="14" font-weight="700" fill="#1f1f2b">Desktop</text>
+<text x="175.0" y="147.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">Tauri · apps/desktop</text>
+<rect x="330" y="104" width="270" height="52" rx="10" fill="#fff" stroke="#d4d4dc" stroke-width="1.2"/>
+<text x="465.0" y="128.0" text-anchor="middle" font-size="14" font-weight="700" fill="#1f1f2b">Web</text>
+<text x="465.0" y="147.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">duckle-runner web</text>
+<rect x="620" y="104" width="270" height="52" rx="10" fill="#fff" stroke="#d4d4dc" stroke-width="1.2"/>
+<text x="755.0" y="128.0" text-anchor="middle" font-size="14" font-weight="700" fill="#1f1f2b">CLI</text>
+<text x="755.0" y="147.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">duckle-runner run / sql / build</text>
+<rect x="910" y="104" width="270" height="52" rx="10" fill="#f3ebff" stroke="#a46bf0" stroke-width="1.2"/>
+<text x="1045.0" y="128.0" text-anchor="middle" font-size="14" font-weight="700" fill="#1f1f2b">External MCP clients</text>
+<text x="1045.0" y="147.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">Claude Desktop / Code, ...</text>
+<rect x="20" y="180" width="1200" height="104" rx="14" fill="#f4f4f8"/>
+<text x="36" y="202" font-size="13" font-weight="700" fill="#4a4a5a">② Frontend (React + @xyflow)</text>
+<rect x="40" y="210" width="215" height="56" rx="10" fill="#fff" stroke="#d4d4dc" stroke-width="1.2"/>
+<text x="147.5" y="236.0" text-anchor="middle" font-size="14" font-weight="700" fill="#1f1f2b">Canvas editor</text>
+<text x="147.5" y="255.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">Canvas · Plan · Run · History</text>
+<rect x="270" y="210" width="215" height="56" rx="10" fill="#f3ebff" stroke="#a46bf0" stroke-width="1.2"/>
+<text x="377.5" y="236.0" text-anchor="middle" font-size="14" font-weight="700" fill="#1f1f2b">Right tool strip</text>
+<text x="377.5" y="255.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">Properties · Agent · Guide</text>
+<rect x="500" y="210" width="215" height="56" rx="10" fill="#f3ebff" stroke="#a46bf0" stroke-width="1.2"/>
+<text x="607.5" y="236.0" text-anchor="middle" font-size="14" font-weight="700" fill="#1f1f2b">Bottom panel</text>
+<text x="607.5" y="255.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">Problems · Output · Ask Agent</text>
+<rect x="735" y="210" width="220" height="56" rx="10" fill="#eef4ff" stroke="#8fb0ea" stroke-width="1.2"/>
+<text x="845.0" y="236.0" text-anchor="middle" font-size="14" font-weight="700" fill="#1f1f2b">tauri-bridge.ts</text>
+<text x="845.0" y="255.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">the single IPC layer</text>
+<rect x="970" y="210" width="210" height="56" rx="10" fill="#eef4ff" stroke="#8fb0ea" stroke-width="1.2"/>
+<text x="1075.0" y="236.0" text-anchor="middle" font-size="14" font-weight="700" fill="#1f1f2b">web-shim</text>
+<text x="1075.0" y="255.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">/api/cmd/* over HTTP</text>
+<rect x="20" y="298" width="760" height="430" rx="14" fill="#f7f1ff" stroke="#a46bf0" stroke-width="2"/>
+<text x="36" y="320" font-size="13" font-weight="700" fill="#6a1fd0">③ Agent layer (desktop only)</text>
+<rect x="40" y="334" width="350" height="58" rx="10" fill="#7a2ee0" stroke="#7a2ee0" stroke-width="1.2"/>
+<text x="215.0" y="361.0" text-anchor="middle" font-size="14" font-weight="700" fill="#fff">Otter ETL agent</text>
+<text x="215.0" y="380.0" text-anchor="middle" font-size="11.5" fill="#efe3ff">Pi runtime · embedded Node · streamed events</text>
+<rect x="410" y="334" width="350" height="58" rx="10" fill="#fff" stroke="#a46bf0" stroke-width="1.2"/>
+<text x="585.0" y="361.0" text-anchor="middle" font-size="13" font-weight="700" fill="#1f1f2b">duckle-bridge.ts policy</text>
+<text x="585.0" y="380.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">tool allowlist · confirm writes · paths kept in workspace</text>
+<rect x="40" y="406" width="230" height="54" rx="10" fill="#fff" stroke="#a46bf0" stroke-width="1.2"/>
+<text x="155.0" y="431.0" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1f1f2b">LLM</text>
+<text x="155.0" y="450.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">OpenAI-compatible API (settings.json)</text>
+<rect x="285" y="406" width="230" height="54" rx="10" fill="#fff" stroke="#a46bf0" stroke-width="1.2"/>
+<text x="400.0" y="431.0" text-anchor="middle" font-size="14" font-weight="700" fill="#1f1f2b">Skills</text>
+<text x="400.0" y="450.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">bundled duckle-etl + .duckle/skills</text>
+<rect x="530" y="406" width="230" height="54" rx="10" fill="#fff" stroke="#a46bf0" stroke-width="1.2"/>
+<text x="645.0" y="431.0" text-anchor="middle" font-size="13" font-weight="700" fill="#1f1f2b">Subagents (read-only)</text>
+<text x="645.0" y="450.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">pipeline-checker · run-debugger</text>
+<rect x="40" y="476" width="720" height="160" rx="10" fill="#ffffff" stroke="#7a2ee0" stroke-width="1.6"/>
+<text x="400" y="500" text-anchor="middle" font-size="14" font-weight="700" fill="#6a1fd0">duckle-mcp (MCP server, stdio JSON-RPC)</text>
+<rect x="60" y="512" width="340" height="32" rx="7" fill="#f3ebff"/>
+<text x="72" y="533" font-size="11.5" fill="#3b2a5a">Catalog: list_components / get_component_schema</text>
+<rect x="415" y="512" width="340" height="32" rx="7" fill="#f3ebff"/>
+<text x="427" y="533" font-size="11.5" fill="#3b2a5a">Author: create / update / read / diff_pipeline</text>
+<rect x="60" y="556" width="340" height="32" rx="7" fill="#f3ebff"/>
+<text x="72" y="577" font-size="11.5" fill="#3b2a5a">Check: validate / verify / check_node_sql / trust_report</text>
+<rect x="415" y="556" width="340" height="32" rx="7" fill="#f3ebff"/>
+<text x="427" y="577" font-size="11.5" fill="#3b2a5a">Lineage: pipeline_lineage / impact</text>
+<rect x="60" y="600" width="340" height="32" rx="7" fill="#f3ebff"/>
+<text x="72" y="621" font-size="11.5" fill="#3b2a5a">Run: run_pipeline / run_tests / backfill / read_run_logs</text>
+<rect x="415" y="600" width="340" height="32" rx="7" fill="#f3ebff"/>
+<text x="427" y="621" font-size="11.5" fill="#3b2a5a">Connections: list_connections / create_connection</text>
+<text x="44" y="714" font-size="12" fill="#6a1fd0">Context: workspace · chosen connections (role) · attachments · run failure (no secrets)</text>
+<rect x="800" y="298" width="420" height="430" rx="14" fill="#f4f4f8"/>
+<text x="816" y="320" font-size="13" font-weight="700" fill="#4a4a5a">③ Backend services</text>
+<rect x="820" y="338" width="380" height="74" rx="10" fill="#ffffff" stroke="#d4d4dc" stroke-width="1.2"/>
+<text x="1010.0" y="373.0" text-anchor="middle" font-size="14" font-weight="700" fill="#1f1f2b">Tauri commands</text>
+<text x="1010.0" y="392.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">apps/desktop/src/lib.rs</text>
+<rect x="820" y="434" width="380" height="74" rx="10" fill="#ffffff" stroke="#d4d4dc" stroke-width="1.2"/>
+<text x="1010.0" y="469.0" text-anchor="middle" font-size="14" font-weight="700" fill="#1f1f2b">duckle-runner serve / web</text>
+<text x="1010.0" y="488.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">sign-in · RBAC · audit · metrics · OIDC</text>
+<rect x="820" y="530" width="380" height="74" rx="10" fill="#ffffff" stroke="#d4d4dc" stroke-width="1.2"/>
+<text x="1010.0" y="565.0" text-anchor="middle" font-size="14" font-weight="700" fill="#1f1f2b">scheduler</text>
+<text x="1010.0" y="584.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">cron · interval · event triggers</text>
+<rect x="820" y="626" width="380" height="74" rx="10" fill="#ffffff" stroke="#d4d4dc" stroke-width="1.2"/>
+<text x="1010.0" y="661.0" text-anchor="middle" font-size="14" font-weight="700" fill="#1f1f2b">duckle-secrets</text>
+<text x="1010.0" y="680.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">AES-256-GCM credentials</text>
+<rect x="20" y="742" width="1200" height="132" rx="14" fill="#f4f4f8"/>
+<text x="36" y="764" font-size="13" font-weight="700" fill="#4a4a5a">④ Execution</text>
+<rect x="40" y="772" width="275" height="50" rx="10" fill="#ffffff" stroke="#d4d4dc" stroke-width="1.2"/>
+<text x="177.5" y="795.0" text-anchor="middle" font-size="13" font-weight="700" fill="#1f1f2b">workflow-engine</text>
+<text x="177.5" y="814.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">DAG checks · schema propagation · topo order</text>
+<rect x="330" y="772" width="275" height="50" rx="10" fill="#ffffff" stroke="#d4d4dc" stroke-width="1.2"/>
+<text x="467.5" y="795.0" text-anchor="middle" font-size="13" font-weight="700" fill="#1f1f2b">execution-core</text>
+<text x="467.5" y="814.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">logical plan · engine trait</text>
+<rect x="620" y="772" width="275" height="50" rx="10" fill="#ffffff" stroke="#d4d4dc" stroke-width="1.2"/>
+<text x="757.5" y="795.0" text-anchor="middle" font-size="13" font-weight="700" fill="#1f1f2b">transform / stream-engine</text>
+<text x="757.5" y="814.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">vectorized ops · incremental streams</text>
+<rect x="910" y="772" width="275" height="50" rx="10" fill="#ffffff" stroke="#d4d4dc" stroke-width="1.2"/>
+<text x="1047.5" y="795.0" text-anchor="middle" font-size="13" font-weight="700" fill="#1f1f2b">connectors</text>
+<text x="1047.5" y="814.0" text-anchor="middle" font-size="11.5" fill="#6b6b7b">files · databases · streams · object stores</text>
+<rect x="40" y="830" width="1160" height="34" rx="10" fill="#eef9f1" stroke="#8cc9a0" stroke-width="1.2"/>
+<text x="620.0" y="852.0" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1f1f2b">Engines: DuckDB CLI (default) · SlothDB · GPU (wgpu) · Lance sidecar</text>
+<rect x="20" y="888" width="1200" height="104" rx="14" fill="#f4f4f8"/>
+<text x="36" y="910" font-size="13" font-weight="700" fill="#4a4a5a">⑤ Workspace &amp; storage</text>
+<rect x="40" y="920" width="220" height="50" rx="10" fill="#fffaf0" stroke="#e0c48a" stroke-width="1.2"/>
+<text x="150.0" y="950.0" text-anchor="middle" font-size="12.5" font-weight="400" fill="#1f1f2b">pipelines/*.json</text>
+<rect x="273" y="920" width="220" height="50" rx="10" fill="#fffaf0" stroke="#e0c48a" stroke-width="1.2"/>
+<text x="383.0" y="950.0" text-anchor="middle" font-size="12.5" font-weight="400" fill="#1f1f2b">runs/ · logs/ · output/</text>
+<rect x="506" y="920" width="220" height="50" rx="10" fill="#fffaf0" stroke="#e0c48a" stroke-width="1.2"/>
+<text x="616.0" y="950.0" text-anchor="middle" font-size="12.5" font-weight="400" fill="#1f1f2b">guide/ manual &amp; architecture</text>
+<rect x="739" y="920" width="220" height="50" rx="10" fill="#fffaf0" stroke="#e0c48a" stroke-width="1.2"/>
+<text x="849.0" y="950.0" text-anchor="middle" font-size="12.5" font-weight="400" fill="#1f1f2b">.duckle/ keys · settings · chats</text>
+<rect x="972" y="920" width="220" height="50" rx="10" fill="#fffaf0" stroke="#e0c48a" stroke-width="1.2"/>
+<text x="1082.0" y="950.0" text-anchor="middle" font-size="12.5" font-weight="400" fill="#1f1f2b">metadata: schemas · lineage</text>
+<line x1="295" y1="156" x2="295" y2="208" stroke="#9a9aac" stroke-width="1.8" marker-end="url(#ag)"/>
+<line x1="465" y1="156" x2="1070" y2="208" stroke="#9a9aac" stroke-width="1.8" marker-end="url(#ag)"/>
+<line x1="715" y1="238" x2="733" y2="238" stroke="#9a9aac" stroke-width="1.8" marker-end="url(#ag)"/>
+<line x1="948" y1="266" x2="948" y2="336" stroke="#9a9aac" stroke-width="1.8" marker-end="url(#ag)"/>
+<path d="M 1120 266 L 1120 308 L 1210 308 L 1210 471 L 1203 471" fill="none" stroke="#9a9aac" stroke-width="1.8" marker-end="url(#ag)"/>
+<line x1="377" y1="266" x2="215" y2="332" stroke="#7a2ee0" stroke-width="1.8" stroke-dasharray="6 5" marker-end="url(#ap)"/>
+<line x1="390" y1="363" x2="408" y2="363" stroke="#7a2ee0" stroke-width="1.8" stroke-dasharray="6 5" marker-end="url(#ap)"/>
+<line x1="155" y1="392" x2="155" y2="404" stroke="#7a2ee0" stroke-width="1.8" stroke-dasharray="6 5" marker-end="url(#ap)"/>
+<path d="M 760 363 L 772 363 L 772 506 L 764 506" fill="none" stroke="#7a2ee0" stroke-width="1.6" stroke-dasharray="6 5" marker-end="url(#ap)"/>
+<path d="M 1188 130 L 1225 130 L 1225 288 L 790 288 L 790 566 L 762 566" fill="none" stroke="#7a2ee0" stroke-width="1.6" stroke-dasharray="6 5" marker-end="url(#ap)"/>
+<line x1="590" y1="636" x2="590" y2="770" stroke="#7a2ee0" stroke-width="1.8" stroke-dasharray="6 5" marker-end="url(#ap)"/>
+<line x1="1010" y1="728" x2="1010" y2="770" stroke="#9a9aac" stroke-width="1.8" marker-end="url(#ag)"/>
+<line x1="620" y1="864" x2="620" y2="918" stroke="#9a9aac" stroke-width="1.8" marker-end="url(#ag)"/>
+</svg>

@@ -607,17 +607,25 @@ export async function workspaceCatalogInspect(
     return await invoke<string[]>('workspace_catalog_inspect', { workspace, asset });
 }
 
-// ---- The workspace's own user guide: guide/manual.<lang>.md --------------
+// ---- The workspace's own guide documents: guide/<doc>.<lang>.md ----------
+
+/** `manual` is the user guide, `architecture` the architecture guide. */
+export type GuideDoc = 'manual' | 'architecture';
 
 export type WorkspaceGuide = {
+    doc: GuideDoc;
     lang: string;
     markdown: string;
     /** `images/...` as the manual references it -> a data URL. */
     images: Record<string, string>;
 };
 
-export async function guideLoad(workspacePath: string, lang: string | undefined): Promise<WorkspaceGuide | null> {
-    return await invoke<WorkspaceGuide | null>('guide_load', { workspacePath, lang: lang ?? null });
+export async function guideLoad(
+    workspacePath: string,
+    doc: GuideDoc,
+    lang: string | undefined,
+): Promise<WorkspaceGuide | null> {
+    return await invoke<WorkspaceGuide | null>('guide_load', { workspacePath, doc, lang: lang ?? null });
 }
 
 // ---- Pipeline tests: tests/<id>.test.json, the file `duckle test` runs ---

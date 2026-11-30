@@ -704,7 +704,9 @@
     "toc": "目錄",
     "backToTop": "回到頂部",
     "zoomImage": "點擊查看大圖",
-    "loadFailed": "使用手冊載入失敗：{{error}}"
+    "loadFailed": "使用手冊載入失敗：{{error}}",
+    "architectureTitle": "架構指南",
+    "loadFailedDoc": "{{name}}載入失敗：{{error}}"
   },
   "settings": {
     "title": "設定",

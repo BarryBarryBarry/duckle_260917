@@ -52,6 +52,7 @@ import ChatPanel from './workflow-ui/ChatPanel';
 import AgentChatPanel from './workflow-ui/AgentChatPanel';
 import { RIGHT_TOOL_WIDTH, RightToolStrip, SideToolWindow, type RightTool } from './workflow-ui/RightToolStrip';
 import GuidePanel, { GUIDE_WIDTH } from './workflow-ui/GuidePanel';
+import type { GuideDoc } from './guide';
 import GitPanel from './workflow-ui/GitPanel';
 import WindowControls from './workflow-ui/WindowControls';
 import WindowResizeHandles from './workflow-ui/WindowResizeHandles';
@@ -446,7 +447,36 @@ export default function App() {
             /* localStorage unavailable - non-fatal */
         }
     }, [rightTool]);
-    const toggleRightTool = useCallback((tool: RightTool) => setRightTool(cur => (cur === tool ? null : tool)), []);
+    // The Guide tool window shows either the user guide or the architecture
+    // guide. The tool strip always means the user guide; Settings asks for the
+    // architecture guide through `duckle:open-guide`.
+    const [guideDoc, setGuideDoc] = useState<GuideDoc>('manual');
+    // Bumped on every request to open a document, so asking again while it is
+    // already showing still re-reads it from disk.
+    const [guideReload, setGuideReload] = useState(0);
+    // Read through a ref rather than inside a setGuideDoc updater: React may run
+    // an updater more than once, and a toggle in it would then cancel itself out.
+    const guideDocRef = useRef(guideDoc);
+    guideDocRef.current = guideDoc;
+    const toggleRightTool = useCallback((tool: RightTool) => {
+        if (tool === 'guide' && guideDocRef.current !== 'manual') {
+            // Showing another document: switch to the manual instead of closing.
+            setGuideDoc('manual');
+            setRightTool('guide');
+            return;
+        }
+        setRightTool(cur => (cur === tool ? null : tool));
+    }, []);
+    useEffect(() => {
+        const onOpenGuide = (e: Event) => {
+            const doc = (e as CustomEvent<GuideDoc>).detail;
+            setGuideDoc(doc === 'architecture' ? 'architecture' : 'manual');
+            setGuideReload(n => n + 1);
+            setRightTool('guide');
+        };
+        window.addEventListener('duckle:open-guide', onOpenGuide);
+        return () => window.removeEventListener('duckle:open-guide', onOpenGuide);
+    }, []);
     const [showGitPanel, setShowGitPanel] = useState(false);
 
     useEffect(() => {
@@ -3017,7 +3047,13 @@ export default function App() {
                 ) : null}
                 {guidePanelMounted ? (
                     <SideToolWindow {...GUIDE_WIDTH} hidden={!showGuidePanel}>
-                        <GuidePanel open={showGuidePanel} onClose={() => setRightTool(null)} workspacePath={workspacePathState} />
+                        <GuidePanel
+                            open={showGuidePanel}
+                            onClose={() => setRightTool(null)}
+                            workspacePath={workspacePathState}
+                            doc={guideDoc}
+                            reloadKey={guideReload}
+                        />
                     </SideToolWindow>
                 ) : null}
                 <RightToolStrip

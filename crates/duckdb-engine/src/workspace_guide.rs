@@ -1,6 +1,8 @@
-//! A workspace's own user guide: `<workspace>/guide/manual.<lang>.md`, with its
-//! pictures under `<workspace>/guide/images/`. When a workspace has one, the
-//! Guide panel shows it in place of the manual bundled with the app.
+//! A workspace's own guide documents: `<workspace>/guide/<doc>.<lang>.md`, with
+//! their pictures under `<workspace>/guide/images/`. `<doc>` is one of [`DOCS`]:
+//! `manual` (the user guide) or `architecture` (the architecture guide). When a
+//! workspace has one, the Guide panel shows it in place of the one bundled with
+//! the app.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -9,26 +11,29 @@ use base64::Engine as _;
 use serde_json::{json, Map, Value};
 
 pub const GUIDE_DIR: &str = "guide";
+/// The documents a workspace may carry; anything else is refused.
+pub const DOCS: &[&str] = &["manual", "architecture"];
+pub const DEFAULT_DOC: &str = "manual";
 const CHINESE_LANG: &str = "zh-CN";
 const DEFAULT_LANG: &str = "en";
 /// Pictures past this size are left out rather than inlined into the reply.
 const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
 
-fn manual_path(dir: &Path, lang: &str) -> Option<PathBuf> {
+fn doc_path(dir: &Path, doc: &str, lang: &str) -> Option<PathBuf> {
     let valid = !lang.is_empty() && lang.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    let path = dir.join(format!("manual.{lang}.md"));
+    let path = dir.join(format!("{doc}.{lang}.md"));
     (valid && path.is_file()).then_some(path)
 }
 
 /// The same fallback as the bundled guide: the UI language, then Simplified
 /// Chinese for any Chinese variant, then English, then Simplified Chinese.
-fn resolve(dir: &Path, lang: Option<&str>) -> Option<(String, PathBuf)> {
+fn resolve(dir: &Path, doc: &str, lang: Option<&str>) -> Option<(String, PathBuf)> {
     let is_chinese = lang.is_some_and(|l| l.to_ascii_lowercase().starts_with("zh"));
     let candidates = [lang, is_chinese.then_some(CHINESE_LANG), Some(DEFAULT_LANG), Some(CHINESE_LANG)];
     candidates
         .into_iter()
         .flatten()
-        .find_map(|l| manual_path(dir, l).map(|p| (l.to_string(), p)))
+        .find_map(|l| doc_path(dir, doc, l).map(|p| (l.to_string(), p)))
 }
 
 fn mime_for(path: &Path) -> Option<&'static str> {
@@ -102,12 +107,16 @@ fn image_sources(markdown: &str) -> Vec<String> {
     found
 }
 
-/// The workspace's guide for `lang`, or `None` when it has none. The reply is
-/// `{ lang, markdown, images }`, `images` mapping each picture the manual
-/// references (`images/...`) to a data URL.
-pub fn load(workspace: &Path, lang: Option<&str>) -> Result<Option<Value>, String> {
+/// The workspace's `doc` (default `manual`) for `lang`, or `None` when it has
+/// none. The reply is `{ doc, lang, markdown, images }`, `images` mapping each
+/// picture the document references (`images/...`) to a data URL.
+pub fn load(workspace: &Path, doc: Option<&str>, lang: Option<&str>) -> Result<Option<Value>, String> {
+    let doc = doc.unwrap_or(DEFAULT_DOC);
+    if !DOCS.contains(&doc) {
+        return Err(format!("unknown guide document: {doc}"));
+    }
     let dir = workspace.join(GUIDE_DIR);
-    let Some((resolved, path)) = resolve(&dir, lang) else {
+    let Some((resolved, path)) = resolve(&dir, doc, lang) else {
         return Ok(None);
     };
     let raw = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -129,7 +138,7 @@ pub fn load(workspace: &Path, lang: Option<&str>) -> Result<Option<Value>, Strin
             images.insert(rel, Value::String(format!("data:{mime};base64,{}", B64.encode(bytes))));
         }
     }
-    Ok(Some(json!({ "lang": resolved, "markdown": markdown, "images": images })))
+    Ok(Some(json!({ "doc": doc, "lang": resolved, "markdown": markdown, "images": images })))
 }
 
 #[cfg(test)]
@@ -139,7 +148,7 @@ mod tests {
     #[test]
     fn no_guide_folder_means_none() {
         let ws = tempfile::tempdir().unwrap();
-        assert!(load(ws.path(), Some("zh-CN")).unwrap().is_none());
+        assert!(load(ws.path(), None, Some("zh-CN")).unwrap().is_none());
     }
 
     #[test]
@@ -154,7 +163,7 @@ mod tests {
         )
         .unwrap();
 
-        let got = load(ws.path(), Some("zh-TW")).unwrap().unwrap();
+        let got = load(ws.path(), None, Some("zh-TW")).unwrap().unwrap();
         assert_eq!(got["lang"], "zh-CN");
         assert!(got["markdown"].as_str().unwrap().starts_with("# 手册"));
         let images = got["images"].as_object().unwrap();
@@ -162,7 +171,21 @@ mod tests {
         assert!(images["images/a b.png"].as_str().unwrap().starts_with("data:image/png;base64,"));
 
         // English UI with only a Chinese manual still gets the workspace one.
-        assert_eq!(load(ws.path(), Some("en")).unwrap().unwrap()["lang"], "zh-CN");
+        assert_eq!(load(ws.path(), None, Some("en")).unwrap().unwrap()["lang"], "zh-CN");
+        // The manual is not the architecture guide.
+        assert!(load(ws.path(), Some("architecture"), Some("zh-CN")).unwrap().is_none());
+    }
+
+    #[test]
+    fn loads_the_architecture_guide_and_refuses_other_names() {
+        let ws = tempfile::tempdir().unwrap();
+        let dir = ws.path().join(GUIDE_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("architecture.en.md"), "# Arch").unwrap();
+        let got = load(ws.path(), Some("architecture"), Some("en")).unwrap().unwrap();
+        assert_eq!(got["doc"], "architecture");
+        assert_eq!(got["markdown"], "# Arch");
+        assert!(load(ws.path(), Some("../secret"), Some("en")).is_err());
     }
 
     #[test]
@@ -170,6 +193,6 @@ mod tests {
         let ws = tempfile::tempdir().unwrap();
         let dir = ws.path().join(GUIDE_DIR);
         std::fs::create_dir_all(&dir).unwrap();
-        assert!(manual_path(&dir, "../x").is_none());
+        assert!(doc_path(&dir, "manual", "../x").is_none());
     }
 }
